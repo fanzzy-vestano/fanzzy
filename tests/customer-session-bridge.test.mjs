@@ -33,6 +33,7 @@ test("checkout accepts the live login issuer only after server verification and 
     assert.equal(url, "https://issuer.invalid/functions/v1/customer-auth/session");
     assert.equal(init.headers.authorization, `Bearer ${token}`);
     assert.equal(init.cache, "no-store");
+    assert.equal(init.redirect, "manual", "Worker-compatible redirect handling must not forward the token elsewhere");
     return Response.json({ user: identity });
   })(original);
   assert.equal(reads, 1);

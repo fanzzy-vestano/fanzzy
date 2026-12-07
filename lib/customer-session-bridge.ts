@@ -13,7 +13,7 @@ export async function bridgeCustomerSession(request: Request, supabaseUrl: strin
   if (payload?.kind !== "session" || !phone || payload.id !== `phone:${phone}` || !Number.isFinite(payload.expiresAt) || Number(payload.expiresAt) <= Date.now()) return request;
   const response = await fetch(`${supabaseUrl.replace(/\/$/, "")}/functions/v1/customer-auth/session`, {
     headers: { authorization: `Bearer ${token}` }, cache: "no-store",
-    redirect: "error", signal: AbortSignal.timeout(8_000),
+    redirect: "manual", signal: AbortSignal.timeout(8_000),
   });
   if (!response.ok) throw new Error("We could not verify your sign-in. Please try again shortly.");
   const result = await response.json() as { user?: { id?: string; phone?: string } | null };
