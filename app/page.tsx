@@ -1,5 +1,6 @@
 "use client";
 import { checkoutRequest } from "../lib/checkout-request";
+import { requireOnlinePaymentAvailability } from "../lib/payment-availability";
 import { browserLocalStorage, browserSessionStorage } from "../lib/browser-storage";
 
 
@@ -818,7 +819,7 @@ const razorpayApiBaseUrl = (
   process.env.NEXT_PUBLIC_RAZORPAY_API_URL ?? ""
 ).replace(/\/$/, "");
 const razorpayApiUrl = (
-  path: "order" | "verify" | "reserve-stock" | "release-stock",
+  path: "order" | "verify" | "reserve-stock" | "release-stock" | "status",
 ) =>
   razorpayApiBaseUrl
     ? `${razorpayApiBaseUrl}/${path}`
@@ -5117,6 +5118,9 @@ export default function Home() {
       }
     };
     try {
+      if (paymentMethod === "online") {
+        await requireOnlinePaymentAvailability(razorpayApiUrl("status"));
+      }
       // Save before opening Razorpay so a completed payment can always be matched
       // in Admin Orders, even if the customer's browser closes during the callback.
       await persistPendingOrder(pendingOrder);

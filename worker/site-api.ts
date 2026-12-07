@@ -5,6 +5,7 @@ import * as customerCancelRoute from "../app/api/orders/cancel/route";
 import * as customerOffersRoute from "../app/api/offers/route";
 import * as adminOrdersRoute from "../app/api/admin/orders/route";
 import * as paymentOrderRoute from "../app/api/razorpay/order/route";
+import * as paymentStatusRoute from "../app/api/razorpay/status/route";
 import * as paymentVerifyRoute from "../app/api/razorpay/verify/route";
 import * as paymentWebhookRoute from "../app/api/razorpay/webhook/route";
 import { createAdminSessionCookie } from "../lib/admin-auth";
@@ -167,6 +168,7 @@ const routeRequest = async (request: Request, env: WorkerEnv): Promise<Response>
   if (path === "/" && request.method === "GET") return Response.json({ ok: true, service: "fanzzy-site-api" });
 
   if (path === "/razorpay/order" || path === "/order") return methodHandler(request, paymentOrderRoute);
+  if (path === "/razorpay/status" || path === "/status") return methodHandler(request, paymentStatusRoute);
   if (path === "/razorpay/verify" || path === "/verify") return methodHandler(request, paymentVerifyRoute);
   if (path === "/razorpay/webhook") return methodHandler(request, paymentWebhookRoute);
   if (["/razorpay/reserve-stock", "/razorpay/release-stock"].includes(path)) return paymentWorker.fetch(request, env);

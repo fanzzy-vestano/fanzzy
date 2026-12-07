@@ -23,8 +23,16 @@ function worker({ admin = true } = {}) {
   };
   new Function("exports", "require", "fetch", code)(exports, require, fetch);
   const env = { SUPABASE_URL: "https://db.invalid", SUPABASE_PUBLISHABLE_KEY: "public_fixture", ADMIN_LOGIN_EMAIL: "fanzzy@vestanoretail.com" };
-  return { calls, run: (path, authorized = false) => exports.default.fetch(new Request("https://worker.invalid" + path, { method: "POST", headers: { origin: "https://fanzzy.in", ...(authorized && { authorization: "Bearer fixture" }) } }), env) };
+  return { calls, run: (path, authorized = false, method = "POST") => exports.default.fetch(new Request("https://worker.invalid" + path, { method, headers: { origin: "https://fanzzy.in", ...(authorized && { authorization: "Bearer fixture" }) } }), env) };
 }
+
+test("public payment availability reaches the read-only route through either API base", async () => {
+  for (const path of ["/status", "/razorpay/status"]) {
+    const f = worker(); const response = await f.run(path, false, "GET");
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).route, "../app/api/razorpay/status/route");
+  }
+});
 
 test("live customer cancellation reaches the existing authenticated route with CORS", async () => {
   const f = worker(); const response = await f.run("/orders/cancel");

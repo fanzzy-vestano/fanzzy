@@ -28,11 +28,11 @@ for (const mode of ["normal", "full", "blocked"]) {
     assert.equal(fixture.state.opened, true);
     assert.equal(fixture.state.toasts.length, 0);
     assert.equal(fixture.savedOrders().length, 1);
-    assert.deepEqual(fixture.state.calls.map(call => call.route), ["/orders/pending", "/mock/reserve-stock", "/mock/order"]);
-    const first = fixture.state.calls[0];
+    assert.deepEqual(fixture.state.calls.map(call => call.route), ["/mock/status", "/orders/pending", "/mock/reserve-stock", "/mock/order"]);
+    const first = fixture.state.calls.find(call => call.route === "/orders/pending");
     assert.equal(first.headers["idempotency-key"], first.body.order.id);
     await fixture.submitCheckout();
-    assert.equal(fixture.state.calls.length, 3, "Second click must not start another payment");
+    assert.equal(fixture.state.calls.length, 4, "Second click must not start another payment");
     await fixture.completePayment();
     assert.equal(fixture.state.confirmation?.paymentStatus, "paid");
     assert.equal(fixture.state.paying, false);
@@ -52,6 +52,16 @@ test("COD confirms from the backend when browser storage is full", async () => {
   assert.equal(fixture.state.confirmation?.paymentStatus, "cod_pending");
   assert.equal(fixture.state.opened, false);
   assert.equal(fixture.state.paying, false);
+});
+
+test("unavailable online checkout stops before any order or stock write with blocked browser storage", async () => {
+  const fixture = createFixture(browser("blocked").window, { paymentAvailable: false });
+  await fixture.submitCheckout();
+  assert.deepEqual(fixture.state.calls.map(call => call.route), ["/mock/status"]);
+  assert.equal(fixture.savedOrders().length, 0);
+  assert.equal(fixture.state.opened, false);
+  assert.equal(fixture.state.paying, false);
+  assert.match(fixture.state.paymentError, /Online payment is temporarily unavailable/);
 });
 
 test("checkout waits for current offer validation before saving or contacting payment", async () => {
@@ -74,7 +84,7 @@ for (const options of [
     assert.equal(fixture.state.opened, false);
     assert.equal(fixture.state.paying, false);
     assert.equal(fixture.state.toasts.length, 1);
-    assert.deepEqual(fixture.state.calls.map(call => call.route), ["/orders/pending"]);
+    assert.deepEqual(fixture.state.calls.map(call => call.route), ["/mock/status", "/orders/pending"]);
   });
 }
 

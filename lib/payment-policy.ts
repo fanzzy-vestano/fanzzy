@@ -1,7 +1,7 @@
 type Environment = Record<string, string | undefined>;
 
-// This switch is deliberately absent from deployed configuration. Set it only
-// after account activation, transactional order storage and deployment review.
+// Enable this switch only after account activation, transactional order storage,
+// provider webhook setup and deployment review. All credential checks still apply.
 export function paymentConfigurationError(env: Environment): string | null {
   const test = env.FANZZY_ENV === "local-test" || env.NEXT_PUBLIC_FANZZY_ENV === "local-test";
   const key = env.RAZORPAY_KEY_ID || "";

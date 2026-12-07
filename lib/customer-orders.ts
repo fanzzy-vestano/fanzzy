@@ -5,7 +5,7 @@ import { checkoutRequest } from "./checkout-request";
 // Never merge browser order records or select an admin session for this view.
 export async function fetchCustomerOrders<T>() {
   try {
-    const response = await customerApiFetch("/orders", { credentials: "include", cache: "no-store" });
+    const response = await checkoutRequest(signal => customerApiFetch("/orders", { signal, credentials: "include", cache: "no-store" }));
     const body = await response.json() as { orders?: T[]; error?: string };
     if (!response.ok || !Array.isArray(body.orders)) throw new Error(body.error || "Orders are unavailable.");
     return { data: body.orders, error: null };

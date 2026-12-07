@@ -28,7 +28,7 @@ if (names.size || !effects.history || !effects.cart) throw Error("Missing checko
 const compile = source => ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
-const modules = Object.fromEntries(["browser-storage", "checkout-request", "customer-orders", "optional-browser-cache"].map(name => [name,
+const modules = Object.fromEntries(["browser-storage", "checkout-request", "payment-availability", "customer-orders", "optional-browser-cache"].map(name => [name,
   compile(readFileSync(new URL("lib/" + name + ".ts", root), "utf8")),
 ]));
 const checkoutCode = compile(declarations.join("\n") + "\nconst historyEffect = " + effects.history + ";\nconst cartEffect = " + effects.cart + ";");
@@ -43,6 +43,7 @@ function runtime(window, options = {}, modules, checkoutCode) {
     const route = String(url);
     const body = init.body ? JSON.parse(init.body) : {};
     state.calls.push({ route, method: init.method || "GET", body, headers: init.headers, cache: init.cache });
+    if (route === "/mock/status") return Response.json({ available: options.paymentAvailable !== false });
     if (route === "/orders/pending") {
       if (options.pendingNetworkError) throw Error("Backend connection failed");
       if (options.pendingStatus) return Response.json({ error: "Backend save rejected" }, { status: options.pendingStatus });
@@ -72,21 +73,22 @@ function runtime(window, options = {}, modules, checkoutCode) {
   };
   function loadModule(code) {
     const exports = {};
-    new Function("require", "exports", "window", code)(name => {
+    new Function("require", "exports", "window", "fetch", code)(name => {
       if (name === "./site-api-client") return { customerApiFetch: mockFetch };
       if (name === "./checkout-request") return checkoutRequests;
       if (name === "./browser-storage") return storage;
       throw Error("Unmocked import: " + name);
-    }, exports, window);
+    }, exports, window, mockFetch);
     return exports;
   }
   const checkoutRequests = loadModule(modules["checkout-request"]);
   const storage = loadModule(modules["browser-storage"]);
   const customerOrders = loadModule(modules["customer-orders"]);
+  const paymentAvailability = loadModule(modules["payment-availability"]);
   const cache = loadModule(modules["optional-browser-cache"]);
   const product = { id: "LOCAL-PRODUCT", name: "Local product", price: 9, stock: 5, quantity: 1, image: "/fixture.png" };
   const scope = {
-    window, Event, ...customerOrders, ...cache, ...checkoutRequests, ...storage,
+    window, Event, ...customerOrders, ...cache, ...checkoutRequests, ...storage, ...paymentAvailability,
     authUser: customer, isPaying: false, cartStockIssues: [], cartHasSoldOutItems: false,
     paymentSettings: { online: true, cod: true }, paymentMethod: options.paymentMethod || "online",
     checkoutForm: { name: "Local Test", phone: customer.phone, email: "local@example.invalid", address: "Fixture", landmark: "Fixture", pincode: "600001" },

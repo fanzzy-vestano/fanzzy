@@ -27,6 +27,20 @@ test("live checkout stays disabled until approval and complete production config
   assert.match(policy.paymentConfigurationError({ FANZZY_LIVE_PAYMENTS_ENABLED: "true", RAZORPAY_KEY_ID: "rzp_test_fixture", RAZORPAY_KEY_SECRET: "fixture" }), /Live Mode/);
   assert.match(policy.paymentConfigurationError({ FANZZY_ENV: "local-test", RAZORPAY_KEY_ID: "rzp_live_fixture", RAZORPAY_KEY_SECRET: "fixture" }), /Test Mode/);
 });
+
+test("an approved live deployment still requires Live Mode keys, its webhook secret and the exact production database", () => {
+  const ready = {
+    FANZZY_LIVE_PAYMENTS_ENABLED: "true", RAZORPAY_KEY_ID: "rzp_live_fixture", RAZORPAY_KEY_SECRET: "fixture",
+    RAZORPAY_WEBHOOK_SECRET: "webhook_fixture", SUPABASE_SERVICE_ROLE_KEY: "role_fixture",
+    SUPABASE_URL: "https://pdrcrkxeyqxqgpwfxqpu.supabase.co",
+  };
+  assert.equal(policy.paymentConfigurationError(ready), null);
+  for (const change of [
+    { FANZZY_LIVE_PAYMENTS_ENABLED: "false" }, { RAZORPAY_KEY_ID: "rzp_test_fixture" },
+    { RAZORPAY_KEY_SECRET: "" }, { RAZORPAY_WEBHOOK_SECRET: "" }, { SUPABASE_SERVICE_ROLE_KEY: "" },
+    { SUPABASE_URL: "https://another-project.invalid" },
+  ]) assert.equal(typeof policy.paymentConfigurationError({ ...ready, ...change }), "string");
+});
 test("captured INR payment must match saved amount, provider order and payment attempt", () => {
   assert.doesNotThrow(() => policy.assertCapturedPayment(captured, order));
   for (const change of [{ status: "authorized", captured: false }, { status: "failed" }, { currency: "USD" }, { amount: 100 }, { order_id: "order_other" }]) {
@@ -35,6 +49,15 @@ test("captured INR payment must match saved amount, provider order and payment a
   assert.throws(() => policy.assertCapturedPayment(captured, { ...order, razorpayPaymentId: "pay_other" }));
   assert.throws(() => policy.assertCapturedPayment(captured, { ...order, paymentMethod: "cod" }));
   assert.throws(() => policy.assertCapturedPayment(captured, { total: "₹1,499" }));
+});
+
+test("payment status publishes availability without credentials or provider requests", async () => {
+  for (const [env, available] of [[{}, false], [{ FANZZY_ENV: "local-test", RAZORPAY_KEY_ID: "rzp_test_fixture", RAZORPAY_KEY_SECRET: "fixture" }, true]]) {
+    const route = load("app/api/razorpay/status/route.ts", { "../../../../lib/payment-policy": policy }, { process: { env } });
+    const response = await route.GET();
+    assert.deepEqual(await response.json(), { available });
+    assert.equal(response.headers.get("cache-control"), "no-store");
+  }
 });
 
 test("payment verify rejects forged signatures before provider or storage access", async () => {
