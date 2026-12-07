@@ -92,3 +92,40 @@ test("variant identity correction upgrades existing databases without rewriting 
     assert.equal((await pool.query("select stock from products where sku='VARIANT'")).rows[0].stock, 5);
   } finally { await db.close(); }
 });
+
+test("historical POS repair restores the third unnamed option without any stock or payment change", async () => {
+  const { db, pool } = await fixture();
+  try {
+    await db.exec(read("supabase/migrations/20261207_repair_pos_bill_items.sql"));
+    await pool.query("insert into products(sku,name,price,stock,status,image) values ('BRACELET','Black bracelet set',99,0,'Published','base.jpg')");
+    const options = [1, 1, 0, 1].map((stock, index) => ({ name: "", stock, image: `option-${index + 1}.jpg` }));
+    await pool.query("insert into store_settings(key,value) values ('product_variants',$1)", [JSON.stringify({ BRACELET: options })]);
+    const rpc = async (action, id, data) => (await pool.query("select public.fanzzy_checkout($1,$2,'',$3::jsonb) value", [action, id, JSON.stringify(data)])).rows[0].value;
+    const bill = { id: "#FZ-POS-REPAIR001", status: "Processing", total: "₹99", paymentMethod: "online", posPaymentMethod: "UPI", posSale: true, paymentStatus: "pending", razorpayOrderId: "order_repair", inventoryAdjusted: false, fulfillmentMethod: "pickup", items: [] };
+    const other = { ...bill, id: "#FZ-POS-OTHER001", razorpayOrderId: "order_other" };
+    await rpc("admin_patch", "", { created: [bill, other] });
+    const payment = { id: "pay_repair", order_id: "order_repair", status: "captured", captured: true, currency: "INR", amount: 9900 };
+    const captured = await rpc("capture", bill.id, { payment, eventKey: "repair_capture", eventHash: "fixture" });
+    const before = await pool.query("select stock,(select value from store_settings where key='product_variants') variants from products where sku='BRACELET'");
+    const otherBefore = (await rpc("list", "", {})).find(order => order.id === other.id);
+    const repair = async items => (await pool.query("select public.repair_pos_bill_items($1,$2::jsonb) value", [bill.id, JSON.stringify(items)])).rows[0].value;
+    const items = [{ productId: "BRACELET", variantIndex: 2, quantity: 1, price: "₹99" }];
+    for (const invalid of [[], [{ ...items[0], quantity: 2 }], [{ ...items[0], variantIndex: 4 }], [{ ...items[0], variantIndex: undefined }], [{ ...items[0], productId: "MISSING" }]]) {
+      await assert.rejects(repair(invalid));
+    }
+    const result = await repair(items);
+    assert.equal(result.inventoryPreserved, true);
+    assert.deepEqual(result.order.items, [{ productId: "BRACELET", productName: "Black bracelet set", name: "Black bracelet set · Option 3", variantName: "Option 3", variantIndex: 2, image: "option-3.jpg", variantImage: "option-3.jpg", price: "₹99", quantity: 1 }]);
+    for (const key of ["paymentStatus", "inventoryAdjusted", "razorpayOrderId", "razorpayPaymentId", "fulfillmentReview", "status", "total"]) assert.deepEqual(result.order[key], captured[key], key);
+    assert.equal((await repair(items)).replayed, true);
+    await assert.rejects(repair([{ ...items[0], variantIndex: 1 }]), /already has item/);
+    const after = await pool.query("select stock,(select value from store_settings where key='product_variants') variants from products where sku='BRACELET'");
+    assert.deepEqual(after.rows, before.rows);
+    const orders = await rpc("list", "", {});
+    assert.deepEqual(orders.find(order => order.id === other.id), otherBefore);
+    await assert.rejects(pool.query("select repair_pos_bill_items($1,$2::jsonb)", [other.id, JSON.stringify(items)]), /captured POS payment/);
+    await pool.query("set role anon");
+    await assert.rejects(pool.query("select repair_pos_bill_items($1,$2::jsonb)", [bill.id, JSON.stringify(items)]), /permission denied/);
+    await pool.query("reset role");
+  } finally { await db.close(); }
+});

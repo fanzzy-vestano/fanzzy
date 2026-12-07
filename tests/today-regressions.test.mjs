@@ -88,3 +88,33 @@ test("double clicking POS completion starts only one stock request and releases 
   assert.equal(ref.current, false);
   assert.match(error, /Stock request failed/);
 });
+
+test("POS item repair sends the third unnamed option and updates Orders only after the server saves", async () => {
+  for (const succeeds of [true, false]) {
+    let finish;
+    const gate = new Promise(resolve => { finish = resolve; });
+    const messages = [], updates = [], calls = [];
+    const bill = { id: "#FZ-POS-REPAIR001", items: [], paymentStatus: "paid", inventoryAdjusted: false };
+    const canonical = { ...bill, items: [{ productId: "RING", variantName: "Option 3", quantity: 1, image: "third.jpg" }] };
+    const scope = {
+      selectedOrder: bill, draftProduct: { id: "uuid", sku: "RING", price: 99, variants: [{ name: "" }, { name: "" }, { name: "", image: "third.jpg" }] },
+      orderItemDraft: { productId: "uuid", variantName: "2", quantity: "1", price: "₹99" },
+      orderItemSavingRef: { current: false }, setOrderItemSaving() {},
+      checkoutRequest: callback => callback(new AbortController().signal),
+      adminApiFetch: async (path, init) => { calls.push({ path, body: JSON.parse(init.body) }); await gate; return succeeds ? Response.json({ repaired: true, order: canonical }) : Response.json({ error: "Server refused repair" }, { status: 409 }); },
+      normalizeOrderRecordForDisplay: order => order,
+      setSelectedOrder: update => updates.push(update(bill)), setOrders: update => updates.push(update([bill])), setOrderItemDraft() {},
+      onNotify: message => messages.push(message), window: { dispatchEvent() {} }, Event,
+    };
+    const save = handler("OrdersWorkspace", "addMissingOrderItem", scope);
+    const pending = save();
+    await save();
+    assert.equal(calls.length, 1, "double click cannot start a second repair");
+    assert.equal(updates.length, 0); assert.equal(messages.length, 0);
+    assert.deepEqual(calls[0], { path: "/admin/orders/repair-items", body: { orderId: bill.id, items: [{ productId: "RING", variantIndex: 2, quantity: 1, price: "₹99" }] } });
+    finish(); await pending;
+    assert.equal(scope.orderItemSavingRef.current, false);
+    if (succeeds) { assert.deepEqual(updates[0], canonical); assert.match(messages[0], /Stock was preserved/); }
+    else { assert.equal(updates.length, 0); assert.deepEqual(messages, ["Server refused repair"]); }
+  }
+});

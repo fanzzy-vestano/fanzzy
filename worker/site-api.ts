@@ -4,6 +4,7 @@ import * as websitePendingRoute from "../app/api/orders/pending/route";
 import * as customerCancelRoute from "../app/api/orders/cancel/route";
 import * as customerOffersRoute from "../app/api/offers/route";
 import * as adminOrdersRoute from "../app/api/admin/orders/route";
+import * as adminOrderItemRepairRoute from "../app/api/admin/orders/repair-items/route";
 import * as paymentOrderRoute from "../app/api/razorpay/order/route";
 import * as paymentStatusRoute from "../app/api/razorpay/status/route";
 import * as paymentVerifyRoute from "../app/api/razorpay/verify/route";
@@ -46,6 +47,7 @@ import * as delhiveryTrackingRoute from "../app/api/delhivery/track/route";
 import * as restorePaymentRoute from "../app/api/razorpay/restore-order-details/route";
 import * as syncPaymentsRoute from "../app/api/razorpay/sync-payments/route";
 import { assertLocalTestServerSafety, isLocalTestEnvironment } from "../lib/runtime-safety";
+import { bridgeCustomerSession } from "../lib/customer-session-bridge";
 
 type WorkerEnv = {
   [key: string]: string | undefined;
@@ -165,6 +167,10 @@ const routeRequest = async (request: Request, env: WorkerEnv): Promise<Response>
   const segments = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
   const path = `/${segments.join("/")}`;
 
+  if (!isLocalTestEnvironment(env) && ["/customer-auth/session", "/orders", "/orders/pending", "/orders/mobile/pending", "/orders/history", "/orders/cancel", "/orders/confirm-cod", "/offers", "/order", "/razorpay/order", "/reserve-stock", "/release-stock", "/razorpay/reserve-stock", "/razorpay/release-stock"].includes(path)) {
+    request = await bridgeCustomerSession(request, supabaseUrl(env));
+  }
+
   if (path === "/" && request.method === "GET") return Response.json({ ok: true, service: "fanzzy-site-api" });
 
   if (path === "/razorpay/order" || path === "/order") return methodHandler(request, paymentOrderRoute);
@@ -206,6 +212,7 @@ const routeRequest = async (request: Request, env: WorkerEnv): Promise<Response>
   if (path === "/orders/cancel") return methodHandler(request, customerCancelRoute);
   if (path === "/offers") return methodHandler(request, customerOffersRoute);
   if (path === "/admin/orders") return adminRoute(request, env, adminOrdersRoute);
+  if (path === "/admin/orders/repair-items") return adminRoute(request, env, adminOrderItemRepairRoute);
   if (path === "/orders/confirm-cod") return methodHandler(request, confirmCodRoute);
   if (path === "/orders/mobile/pending") return methodHandler(request, mobilePendingOrderRoute);
   if (path === "/orders/track") return methodHandler(request, orderTrackingRoute);

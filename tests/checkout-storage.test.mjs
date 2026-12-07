@@ -54,6 +54,21 @@ test("COD confirms from the backend when browser storage is full", async () => {
   assert.equal(fixture.state.paying, false);
 });
 
+test("an expired checkout session opens sign-in again without clearing the cart or contacting payment", async () => {
+  const fixture = createFixture(browser("normal").window, { pendingStatus: 401 });
+  let authOpen = false;
+  fixture.scope.setAuthOpen = value => { authOpen = value; };
+  await fixture.submitCheckout();
+  assert.equal(authOpen, true);
+  assert.equal(fixture.state.sessionCleared, true);
+  assert.equal(fixture.state.authUser, null);
+  assert.deepEqual(fixture.scope.cart, { "LOCAL-PRODUCT": 1 });
+  assert.equal(fixture.scope.browserLocalStorage.getItem("fanzzy-checkout-after-auth"), "1");
+  assert.equal(fixture.state.opened, false);
+  assert.match(fixture.state.paymentError, /Verify your phone number/);
+  assert.deepEqual(fixture.state.calls.map(call => call.route), ["/mock/status", "/orders/pending"]);
+});
+
 test("unavailable online checkout stops before any order or stock write with blocked browser storage", async () => {
   const fixture = createFixture(browser("blocked").window, { paymentAvailable: false });
   await fixture.submitCheckout();

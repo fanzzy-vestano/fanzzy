@@ -22,6 +22,49 @@ function handler(name, scope) {
 }
 const providerOrder = { id: "order_fixture", saleId: "#FZ-POS-FIXTURE001", keyId: "rzp_test_fixture", amount: 9900, currency: "INR" };
 
+function itemRepair({ admin = true, paymentChanges = {}, rpcError = false } = {}) {
+  const bill = { id: providerOrder.saleId, total: "₹99", paymentStatus: "paid", razorpayPaymentId: "pay_fixture", razorpayOrderId: "order_fixture", items: [], inventoryAdjusted: false };
+  const restored = { ...bill, items: [{ productId: "RING", variantName: "Option 3", quantity: 1 }] };
+  const calls = [];
+  const payment = { id: "pay_fixture", order_id: "order_fixture", amount: 9900, currency: "INR", status: "captured", captured: true, method: "upi", amount_refunded: 0, ...paymentChanges };
+  class CheckoutError extends Error { constructor(message, status = 409) { super(message); this.status = status; } }
+  const imports = {
+    "../../../../../lib/admin-auth": { isAdminSessionValid: () => admin },
+    "../../../../../lib/transactional-checkout": { CheckoutError, readTransactionalOrders: async () => [bill, { id: "PRIVATE-OTHER" }] },
+    "../../../../../lib/razorpay-provider": { razorpayRead: async path => { calls.push(path); return payment; } },
+    "../../../../../lib/checkout-http": { publicCheckoutOrder: order => order },
+  };
+  const exports = {};
+  const code = ts.transpileModule(readFileSync(new URL("../app/api/admin/orders/repair-items/route.ts", import.meta.url), "utf8"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  new Function("exports", "require", "fetch", "process", code)(exports, name => imports[name], async (url, init) => {
+    assert.equal(url, "https://db.invalid/rest/v1/rpc/repair_pos_bill_items");
+    calls.push(JSON.parse(init.body));
+    return rpcError ? Response.json({ message: "Items must match bill total" }, { status: 400 }) : Response.json({ order: restored, inventoryPreserved: true });
+  }, { env: { NEXT_PUBLIC_SUPABASE_URL: "https://db.invalid", SUPABASE_SERVICE_ROLE_KEY: "fixture-only" } });
+  return { bill, restored, calls, save: () => exports.POST(new Request("http://localhost/api/admin/orders/repair-items", { method: "POST", body: JSON.stringify({ orderId: bill.id, items: [{ productId: "RING", variantIndex: 2, quantity: 1, price: "₹99" }] }) })) };
+}
+
+test("POS repair requires admin access and a fully captured matching UPI payment", async () => {
+  const unauthorized = itemRepair({ admin: false });
+  assert.equal((await unauthorized.save()).status, 401); assert.equal(unauthorized.calls.length, 0);
+  for (const paymentChanges of [{ id: "pay_other" }, { order_id: "order_other" }, { amount: 100 }, { amount_refunded: 1 }, { captured: false }, { status: "authorized" }, { currency: "USD" }, { method: "card" }]) {
+    const fixture = itemRepair({ paymentChanges });
+    assert.equal((await fixture.save()).status, 409);
+    assert.equal(fixture.calls.length, 1, "unverified payment cannot reach the repair RPC");
+  }
+});
+
+test("POS repair returns only the saved bill and never reports an unsuccessful database save as repaired", async () => {
+  const fixture = itemRepair();
+  const response = await fixture.save();
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { repaired: true, order: fixture.restored, inventoryPreserved: true });
+  assert.equal(fixture.calls[1].p_items[0].variantIndex, 2);
+  const failed = await itemRepair({ rpcError: true }).save();
+  assert.equal(failed.status, 409);
+  assert.deepEqual(await failed.json(), { error: "Items must match bill total" });
+});
+
 function fixture({ saveError = false, restoreError = false, inventory = true } = {}) {
   const state = { orders: [], opened: 0, saved: 0, restores: 0, cartCleared: false, lastSale: null, events: [], error: "" };
   const window = {

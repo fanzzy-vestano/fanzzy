@@ -8,6 +8,7 @@ function worker({ admin = true } = {}) {
   const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   const exports = {}, calls = [];
   const require = name => {
+    if (name === "../lib/customer-session-bridge") return { bridgeCustomerSession: async request => request };
     if (name === "../lib/runtime-safety") return { assertLocalTestServerSafety() {}, isLocalTestEnvironment: () => false };
     if (name === "../lib/admin-auth") return { createAdminSessionCookie: () => "unit-admin=verified" };
     const run = async request => {

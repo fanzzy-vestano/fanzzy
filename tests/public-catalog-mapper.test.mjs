@@ -88,6 +88,14 @@ const baseInput = () => ({
   },
 });
 
+test("unnamed product options keep their positions and distinct checkout identities", () => {
+  const input = baseInput();
+  input.settings.productVariants = JSON.stringify({ "PUB-1": [{ name: "", image: "one.jpg" }, { name: " ", image: "two.jpg" }, { name: "", image: "three.jpg" }, { name: "Gold", image: "four.jpg" }] });
+  const product = buildPublicCatalogResponse(input).products.find(item => item.sku === "PUB-1");
+  assert.deepEqual(product.variants.map(item => item.name), ["Option 1", "Option 2", "Option 3", "Gold"]);
+  assert.equal(product.variants[2].image, "three.jpg");
+});
+
 const json = (value) => JSON.stringify(value);
 
 test("builds the stable public catalog response shape", () => {

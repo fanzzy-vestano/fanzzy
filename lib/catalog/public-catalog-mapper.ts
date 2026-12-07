@@ -311,7 +311,7 @@ const isPublicProduct = (row: Record<string, unknown>, vendors: Map<string, Publ
   return text(row.vendor_status) === "Approved" && row.public_vendor_visible === true && vendors.has(vendorId);
 };
 
-const mapVariant = (value: unknown, adjustments?: PublicImageAdjustments): PublicCatalogVariant | null => {
+const mapVariant = (value: unknown, adjustments?: PublicImageAdjustments, index = 0): PublicCatalogVariant | null => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const row = value as Record<string, unknown>;
   const name = text(row.name);
@@ -320,7 +320,7 @@ const mapVariant = (value: unknown, adjustments?: PublicImageAdjustments): Publi
   const stock = row.stock === undefined || row.stock === null || row.stock === "" ? undefined : wholeNumberOr(row.stock);
   if (!name && !size && !image) return null;
   return {
-    name: name || size || "Option",
+    name: name || size || `Option ${index + 1}`,
     size,
     image,
     stock,
@@ -356,7 +356,7 @@ export function buildPublicCatalogResponse(input: PublicCatalogMapperInput): Pub
       const savedAdjustments = settingForProduct(adjustmentsMap, row);
       const rawVariants = settingForProduct(variantMap, row) || [];
       const variants = Array.isArray(rawVariants)
-        ? rawVariants.map((variant, index) => mapVariant(variant, savedAdjustments?.variants?.[index] ? normalizePublicImageAdjustments(savedAdjustments.variants[index]) : undefined)).filter((variant): variant is PublicCatalogVariant => Boolean(variant))
+        ? rawVariants.map((variant, index) => mapVariant(variant, savedAdjustments?.variants?.[index] ? normalizePublicImageAdjustments(savedAdjustments.variants[index]) : undefined, index)).filter((variant): variant is PublicCatalogVariant => Boolean(variant))
         : [];
       const sizes = (settingForProduct(sizesMap, row) || []).filter((size): size is string => typeof size === "string" && Boolean(size.trim()));
       const sizeStock = Object.fromEntries(

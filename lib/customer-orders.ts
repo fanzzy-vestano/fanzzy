@@ -23,6 +23,10 @@ export async function savePendingCustomerOrder<T extends { id: string }>(order: 
     body: JSON.stringify({ order }),
   }));
   const body = await response.json() as { saved?: boolean; order?: T; error?: string };
+  if (response.status === 401) {
+    const error = new Error("Your sign-in has expired. Verify your phone number to continue checkout.");
+    throw Object.assign(error, { status: 401 });
+  }
   if (!response.ok || body.saved !== true || !body.order || body.order.id !== order.id) {
     throw new Error(body.error || "The order was not saved on the server. Checkout has stopped.");
   }

@@ -40,18 +40,8 @@ const readSessionPayload = (): CustomerAuthUser | null => {
   }
 };
 
-const readRememberedUser = (): CustomerAuthUser | null => {
-  if (typeof window === "undefined") return null;
-  try {
-    const stored = JSON.parse(browserLocalStorage.getItem(rememberedUserKey) || "null") as Partial<CustomerAuthUser> | null;
-    if (!stored || typeof stored.id !== "string" || !stored.id || typeof stored.phone !== "string" || !stored.phone) return null;
-    return { id: stored.id, phone: stored.phone };
-  } catch {
-    return null;
-  }
-};
-
-export const readStoredCustomerAuthUser = () => readSessionPayload() || readRememberedUser();
+export const readStoredCustomerAuthUser = () => readSessionPayload();
+export const readCustomerSessionToken = () => readToken("session");
 
 export const isExternalCustomerAuth = Boolean(externalCustomerAuthUrl);
 

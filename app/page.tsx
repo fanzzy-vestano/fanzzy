@@ -1,7 +1,7 @@
 "use client";
 import { checkoutRequest } from "../lib/checkout-request";
 import { requireOnlinePaymentAvailability } from "../lib/payment-availability";
-import { browserLocalStorage, browserSessionStorage } from "../lib/browser-storage";
+import { browserLocalStorage, browserSessionStorage, prepareBrowserStorage } from "../lib/browser-storage";
 
 
 /* eslint-disable react-hooks/set-state-in-effect, react/no-unescaped-entities */
@@ -57,6 +57,7 @@ import {
   customerAuthRequest,
   formatCustomerSmsPhone,
   readStoredCustomerAuthUser,
+  readCustomerSessionToken,
   saveCustomerAuthTokens,
   saveCustomerAuthUser,
 } from "../lib/customer-auth-client";
@@ -3239,12 +3240,17 @@ export default function Home() {
 
   useEffect(() => {
     let active = true;
-    const storedUser = readStoredCustomerAuthUser();
     const loadCustomerSession = async () => {
+      await prepareBrowserStorage();
+      if (!active) return;
+      const storedUser = readStoredCustomerAuthUser();
+      const initialToken = readCustomerSessionToken();
+      const isCurrentSession = () => active && initialToken === readCustomerSessionToken();
       try {
         const response = await customerAuthRequest("session", {
           cache: "no-store",
         });
+        if (!isCurrentSession()) return;
         if (!response.ok) {
           if (active && storedUser) {
             setAuthUser(storedUser);
@@ -3258,21 +3264,13 @@ export default function Home() {
         const result = (await response.json()) as {
           user?: CustomerAuthUser | null;
         };
-        if (!active) return;
+        if (!isCurrentSession()) return;
         const user = result.user || null;
         if (!user) {
-          // A valid browser token is the last known authenticated state. Do not
-          // erase it when the external session endpoint briefly returns an
-          // empty response during checkout or another network transition.
-          if (storedUser) {
-            setAuthUser(storedUser);
-            setCheckoutForm((current) => ({
-              ...current,
-              phone: current.phone || storedUser.phone,
-            }));
-            return;
-          }
+          // An explicit issuer rejection must not leave a remembered account
+          // looking signed in. Transient request failures retain valid tokens.
           setAuthUser(null);
+          void clearCustomerAuthTokens();
           return;
         }
         setAuthUser(user);
@@ -3285,7 +3283,10 @@ export default function Home() {
       } catch {
         // Keep a locally restorable session through temporary network/CORS failures.
         // The next successful session check will still validate the token server-side.
-        if (active && !storedUser) setAuthUser(null);
+        if (isCurrentSession()) {
+          setAuthUser(storedUser);
+          if (storedUser) setCheckoutForm(current => ({ ...current, phone: current.phone || storedUser.phone }));
+        }
       }
     };
     void loadCustomerSession();
@@ -5280,6 +5281,14 @@ export default function Home() {
     } catch (error) {
       setIsPaying(false);
       void releaseCheckoutStock();
+      if (error instanceof Error && "status" in error && error.status === 401) {
+        browserLocalStorage.setItem(checkoutAfterAuthKey, "1");
+        void clearCustomerAuthTokens();
+        setAuthUser(null);
+        setCheckoutOpen(false);
+        setAuthMessage(error.message);
+        setAuthOpen(true);
+      }
       setCheckoutPaymentError(error instanceof Error ? error.message : "Online payment could not start");
       announce(
         error instanceof Error
