@@ -1,6 +1,7 @@
 import paymentWorker from "./razorpay-api";
 import * as customerOrdersRoute from "../app/api/orders/route";
 import * as websitePendingRoute from "../app/api/orders/pending/route";
+import * as customerCancelRoute from "../app/api/orders/cancel/route";
 import * as customerOffersRoute from "../app/api/offers/route";
 import * as adminOrdersRoute from "../app/api/admin/orders/route";
 import * as paymentOrderRoute from "../app/api/razorpay/order/route";
@@ -34,6 +35,8 @@ import * as adminVendorReportsRoute from "../app/api/admin/vendor-reports/route"
 import * as adminDelhiveryConfigRoute from "../app/api/admin/delhivery/config/route";
 import * as adminDelhiveryCreateRoute from "../app/api/admin/delhivery/create/route";
 import * as adminReturnsRoute from "../app/api/admin/returns/route";
+import * as adminCancellationRefundsRoute from "../app/api/admin/cancelled-order-refunds/route";
+import * as adminOnlineRefundsRoute from "../app/api/admin/online-refunds/route";
 import * as confirmCodRoute from "../app/api/orders/confirm-cod/route";
 import * as mobilePendingOrderRoute from "../app/api/orders/mobile/pending/route";
 import * as orderTrackingRoute from "../app/api/orders/track/route";
@@ -198,6 +201,7 @@ const routeRequest = async (request: Request, env: WorkerEnv): Promise<Response>
 
   if (path === "/orders") return methodHandler(request, customerOrdersRoute);
   if (path === "/orders/pending") return methodHandler(request, websitePendingRoute);
+  if (path === "/orders/cancel") return methodHandler(request, customerCancelRoute);
   if (path === "/offers") return methodHandler(request, customerOffersRoute);
   if (path === "/admin/orders") return adminRoute(request, env, adminOrdersRoute);
   if (path === "/orders/confirm-cod") return methodHandler(request, confirmCodRoute);
@@ -223,6 +227,8 @@ const routeRequest = async (request: Request, env: WorkerEnv): Promise<Response>
   if (path === "/admin/delhivery/config") return adminRoute(request, env, adminDelhiveryConfigRoute);
   if (path === "/admin/delhivery/create") return adminRoute(request, env, adminDelhiveryCreateRoute);
   if (path === "/admin/returns") return adminRoute(request, env, adminReturnsRoute);
+  if (path === "/admin/cancelled-order-refunds") return adminRoute(request, env, adminCancellationRefundsRoute);
+  if (path === "/admin/online-refunds") return adminRoute(request, env, adminOnlineRefundsRoute);
   if (segments[0] === "admin" && segments[1] === "vendors" && segments.length === 3) {
     return adminRoute(request, env, adminVendorRoute, { params: Promise.resolve({ id: segments[2] }) });
   }

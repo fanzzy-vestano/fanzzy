@@ -42,6 +42,13 @@ create table if not exists fanzzy_private.checkout_outbox (
   unique(order_id, kind)
 );
 revoke all on all tables in schema fanzzy_private from public, anon, authenticated;
+alter table fanzzy_private.checkout_requests enable row level security;
+alter table fanzzy_private.reservations enable row level security;
+alter table fanzzy_private.payment_attempts enable row level security;
+alter table fanzzy_private.payments enable row level security;
+alter table fanzzy_private.callback_events enable row level security;
+alter table fanzzy_private.promotion_redemptions enable row level security;
+alter table fanzzy_private.checkout_outbox enable row level security;
 
 create or replace function fanzzy_private.money(v text) returns bigint
 language sql immutable strict set search_path = pg_catalog as $$
@@ -59,6 +66,9 @@ declare
   pv jsonb; candidate jsonb; vi integer; line_index integer; quantity integer; current_stock integer; delta integer;
   has_size boolean; has_variant boolean; available integer; aggregate integer; matches integer;
 begin
+  if mode<>'release' and (jsonb_typeof(o->'items') is distinct from 'array' or jsonb_array_length(o->'items') not between 1 and 200) then
+    raise exception 'Itemized bill is required before inventory can be updated';
+  end if;
   select value::jsonb into variants from public.store_settings where key='product_variants' for update;
   select value::jsonb into sizes from public.store_settings where key='product_size_stock' for update;
   select value::jsonb into types from public.store_settings where key='product_variant_type' for update;
@@ -250,7 +260,7 @@ begin
   perform pg_advisory_xact_lock(7192026,1019);
   perform set_config('fanzzy.checkout_rpc','on',true);
   insert into public.store_settings(key,value) values('orders','[]'),('product_variants','{}'),('product_size_stock','{}'),('product_variant_type','{}') on conflict(key) do nothing;
-  perform 1 from public.store_settings where key in ('orders','product_variants','product_size_stock','product_variant_type','payment_methods','delivery_charge','promotional_offers','marketing_records','agents','pickup_hubs') order by key for update;
+  perform 1 from public.store_settings where key in ('orders','product_variants','product_size_stock','product_variant_type','payment_methods','delivery_charge','promotional_offers','sales_promotions','marketing_records','agents','pickup_hubs') order by key for update;
   select value::jsonb into orders from public.store_settings where key='orders';
   if jsonb_typeof(orders)<>'array' then raise exception 'Saved order storage is invalid'; end if;
   if p_action='list' then return orders; end if;
@@ -584,6 +594,9 @@ begin
       insert into fanzzy_private.checkout_outbox(order_id,kind,state) values(p_order_id,'inventory_review','reconciliation') on conflict do nothing;
     end if;
   end if;
+  if p_order_id like '#FZ-POS-%' and o->>'paymentStatus'='paid' and o->>'inventoryAdjusted'='true' then
+    o:=o||jsonb_build_object('status','Delivered');
+  end if;
   orders:=jsonb_set(orders,array[index_no::text],o);
   update public.store_settings set value=orders::text,updated_at=now() where key='orders';
   return o;
@@ -603,11 +616,11 @@ do $$ declare policy record; begin
 end $$;
 alter table public.products enable row level security;
 alter table public.store_settings enable row level security;
-create policy "Fanzzy public catalog products" on public.products for select to anon,authenticated using(status in ('Published','Low stock'));
+create policy "Fanzzy public catalog products" on public.products for select to anon,authenticated using(status in ('Published','Low stock') and (vendor_id is null or (public_vendor_visible=true and vendor_status='Approved')));
 create policy "Fanzzy admin products" on public.products for all to authenticated
   using(auth.jwt()->>'email'='fanzzy@vestanoretail.com') with check(auth.jwt()->>'email'='fanzzy@vestanoretail.com');
 create policy "Fanzzy public settings projection" on public.store_settings for select to anon,authenticated
-  using(key in ('announcement','hero_image','hero_slides','hero_slide_duration','delivery_charge','pickup_hubs','payment_methods','collections','agents','category_catalog','product_variants','product_variant_type','product_sizes','product_size_stock','product_image_adjustments','promotional_offers','marketing_records','product_hsn_codes','product_bill_names') or key like 'vendor_categories:%');
+  using(key in ('announcement','hero_image','hero_slides','hero_slide_duration','delivery_charge','pickup_hubs','payment_methods','collections','agents','category_catalog','product_variants','product_variant_type','product_sizes','product_size_stock','product_image_adjustments','promotional_offers','sales_promotions','marketing_records','product_hsn_codes','product_bill_names') or key like 'vendor_categories:%');
 create policy "Fanzzy admin settings" on public.store_settings for all to authenticated
   using(key<>'orders' and auth.jwt()->>'email'='fanzzy@vestanoretail.com')
   with check(key<>'orders' and auth.jwt()->>'email'='fanzzy@vestanoretail.com');

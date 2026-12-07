@@ -5,6 +5,7 @@ import { browserLocalStorage, prepareBrowserStorage, flushBrowserStorage } from 
 import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ErrorInfo } from "react";
 import { Eye, Pencil, Printer, Trash2 } from "lucide-react";
 import { createPosCheckoutOrder, preparePosCheckout, readPosCheckoutStatus, type PosCheckoutOrder } from "../../lib/pos-upi-client";
+import { savePendingPosOrder, confirmSavedPosOrder } from "../../lib/pos-checkout";
 import DelhiveryPickupSelect from "./DelhiveryPickupSelect";
 import OffersDashboard from "./OffersManager";
 import { evaluateSalesPromotions, type SalesPromotion } from "../../lib/sales-promotions";
@@ -7757,6 +7758,7 @@ function OrdersWorkspace({
               <small className="order-list-products">Customer ID: {order.userId || "Legacy / guest"} · {order.customerName}</small>
               <small className="order-list-products">{Array.isArray(order.items) ? order.items.map((rawItem, itemIndex) => { const item = normalizeOrderItemForDisplay(rawItem, itemIndex); return getOrderedItemDisplayName(item, getOrderedProduct(item)); }).join(", ") || "No saved item details" : "No saved item details"}</small>
                <small className="order-list-products">Payment: {orderPaymentLabel(order)}{order.paymentMethod === "cod" ? " · Pay on delivery" : order.paymentStatus === "paid" ? " · Paid" : " · Pending"} · Inventory: {order.inventoryAdjusted === true ? "Updated" : "Pending"}</small>
+              {order.posSale && order.paymentStatus === "paid" && !order.items?.length && <small className="order-list-products">Needs review · Bill details missing · Stock unchanged</small>}
                <small className="order-list-products">Fulfilment: {orderFulfillmentLabel(order)}</small>
               {orderNeedsDelivery(order) && <small className="order-list-products">Delhivery: {order.delhiveryLiveStatus || (order.delhiveryAwb ? "Shipment created" : "Awaiting shipment")}</small>}
               {orderNeedsDelivery(order) && order.delhiveryAwb && <small className="order-list-products">Pickup: {order.delhiveryPickupRequestStatus === "created" ? `Scheduled${order.delhiveryPickupRequestId ? ` · ${order.delhiveryPickupRequestId}` : ""}` : order.delhiveryPickupRequestStatus === "covered" ? "Covered by an existing pickup" : order.delhiveryPickupRequestStatus === "pending" ? "Request in progress" : order.delhiveryPickupRequestStatus === "failed" ? "Pickup request failed" : "Waiting to schedule"}</small>}
@@ -7798,6 +7800,7 @@ function OrdersWorkspace({
                 {selectedOrder.customerName} ·{" "}
                 {formatOrderDate(selectedOrder.date)}{formatOrderTime(selectedOrder.createdAt) ? ` · ${formatOrderTime(selectedOrder.createdAt)}` : ""} · {selectedOrder.total}
               </p>
+              {selectedOrder.posSale && selectedOrder.paymentStatus === "paid" && !selectedOrder.items?.length && <p className="pos-error" role="status">Bill details missing. The payment was received, but the products and quantities are unknown. Stock has not been changed. Review the original bill before completing this sale.</p>}
               <section className="admin-refund-history">
                 <p className="eyebrow">REFUND HISTORY</p>
                 {selectedOrderRefunds.length ? <div>{selectedOrderRefunds.map((request) => {
@@ -9531,8 +9534,30 @@ function PosWorkspace({
       const result = await readPosCheckoutStatus(attempt.order);
       if (posUpiRef.current.attempt !== attempt) return;
       if (result.status === "paid") {
-        updatePosUpi({ status: "paid", attempt, paymentId: result.paymentId });
-        onNotify(`UPI payment received · ${result.paymentId}`);
+        const confirmed = await confirmSavedPosOrder<OrderRecord>(attempt.order.saleId, result.paymentId, async () => {
+          const response = await adminApiFetch("/razorpay/restore-order-details", {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ razorpayPaymentId: result.paymentId }), signal: AbortSignal.timeout(25_000),
+          });
+          const payload = await response.json() as { restored?: boolean; orderId?: string; error?: string };
+          if (!response.ok) throw new Error(payload.error || "Payment received; retry bill confirmation. Do not pay again.");
+          return payload;
+        }, fetchStoreOrders<OrderRecord>);
+        if (posUpiRef.current.attempt !== attempt) return;
+        browserLocalStorage.setItem("fanzzy-orders", JSON.stringify(confirmed.orders));
+        window.dispatchEvent(new Event("fanzzy-orders-updated"));
+        setCart({});
+        setDiscountValue("");
+        setPosCouponCode("");
+        setLockedPosPromotion(null);
+        setCustomerName("");
+        setCustomerPhone("");
+        setSaleDate(new Date().toISOString().slice(0, 10));
+        setLastProduct(null);
+        setLastSale(confirmed.order);
+        updatePosUpi({ status: "idle" });
+        onNotify(`${confirmed.order.id} sale completed · ${result.paymentId}`);
+        window.dispatchEvent(new Event("fanzzy-products-updated"));
       } else if (result.status === "review" || current.status === "review") {
         updatePosUpi({
           status: "review",
@@ -9572,6 +9597,10 @@ function PosWorkspace({
     const current = posUpiRef.current;
     if (!cartLines.length || upiAmount < 100 || checkoutBusy
       || !["idle", "ready", "error"].includes(current.status)) return;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(saleDate) || saleDate > new Date().toISOString().slice(0, 10)) {
+      setError("Enter a valid sale date that is not in the future.");
+      return;
+    }
     if (current.attempt && (current.attempt.order.amount !== upiAmount
       || current.attempt.cartFingerprint !== upiCartFingerprint)) {
       updatePosUpi({ ...current, status: "review", message: "This bill changed. Check the existing UPI payment before continuing." });
@@ -9591,6 +9620,26 @@ function PosWorkspace({
     let attempt = current.attempt;
     try {
       const order = attempt?.order ?? await createPosCheckoutOrder(upiAmount);
+      if (posUpiRef.current !== loading) return;
+
+      const pendingBill: OrderRecord = {
+        id: order.saleId, invoiceNumber: order.saleId.replace(/^#FZ-/, ""),
+        date: saleDate, createdAt: new Date().toISOString(), status: "Processing",
+        total: formatAdminCurrency(total), customerName: customerName.trim() || "Walk-in customer",
+        phone: customerPhone.trim(), address: "In-store POS sale", fulfillmentMethod: "pickup",
+        pickupHubName: "In-store POS", paymentMethod: "online", paymentStatus: "pending",
+        posPaymentMethod: "UPI", posSale: true, razorpayOrderId: order.id, inventoryAdjusted: false,
+        couponDiscount: discount,
+        coupon: appliedPosPromotion?.promotion ? appliedPosPromotion.promotion.name : discount > 0 ? "POS discount" : undefined,
+        items: cartLines.map(({ product, selection, quantity }) => ({
+          productId: product.sku, productName: product.name,
+          name: `${product.billName || product.name}${selection.variantName ? ` · ${selection.variantName}` : selection.size ? ` · Size ${selection.size}` : ""}`,
+          quantity, price: selection.price, image: selection.image,
+          variantName: selection.variantName, variantImage: selection.variantName ? selection.image : undefined, size: selection.size,
+        })),
+      };
+      const savedOrders = await savePendingPosOrder(pendingBill, fetchStoreOrders<OrderRecord>, saveStoreOrders);
+      browserLocalStorage.setItem("fanzzy-orders", JSON.stringify(savedOrders));
       if (posUpiRef.current !== loading) return;
 
       const openingAttempt: PosUpiAttempt = { order, cartFingerprint: upiCartFingerprint, openedAt: Date.now() };
@@ -9676,6 +9725,10 @@ function PosWorkspace({
 
   const completeSale = async () => {
     if (!cartLines.length || checkoutBusy || checkoutBusyRef.current) return;
+    if (paymentMethod === "UPI" && posUpi.attempt) {
+      await checkPosUpi(posUpi.attempt, posUpi.status === "paid");
+      return;
+    }
     if (paymentMethod === "UPI" && !upiPaymentConfirmed) {
       setError(posUpi.status === "paid"
         ? "The current bill does not match the confirmed UPI payment."

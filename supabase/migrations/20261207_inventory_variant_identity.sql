@@ -10,6 +10,9 @@ declare
   pv jsonb; candidate jsonb; vi integer; line_index integer; quantity integer; current_stock integer; delta integer;
   has_size boolean; has_variant boolean; available integer; aggregate integer; matches integer;
 begin
+  if mode<>'release' and (jsonb_typeof(o->'items') is distinct from 'array' or jsonb_array_length(o->'items') not between 1 and 200) then
+    raise exception 'Itemized bill is required before inventory can be updated';
+  end if;
   select value::jsonb into variants from public.store_settings where key='product_variants' for update;
   select value::jsonb into sizes from public.store_settings where key='product_size_stock' for update;
   select value::jsonb into types from public.store_settings where key='product_variant_type' for update;

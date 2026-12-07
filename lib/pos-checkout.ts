@@ -2,6 +2,7 @@ type PosOrder = {
   id: string;
   paymentStatus?: string;
   razorpayPaymentId?: string;
+  inventoryAdjusted?: boolean;
   items?: unknown[];
 };
 
@@ -22,6 +23,29 @@ export async function savePendingPosOrder<T extends PosOrder>(
   const error = await save(next);
   if (error) throw new Error("Could not save the selected products. Payment has not opened; please retry.");
   return next;
+}
+
+// The provider status alone is not a completed sale. Confirm the saved bill
+// through the server, then require the exact payment and inventory result.
+export async function confirmSavedPosOrder<T extends PosOrder>(
+  orderId: string,
+  paymentId: string,
+  restore: () => Promise<{ restored?: boolean; orderId?: string }>,
+  read: OrderReader<T>,
+) {
+  const restored = await restore();
+  if (!restored.restored || restored.orderId !== orderId) {
+    throw new Error("Payment received; bill confirmation needs a retry. Do not pay again.");
+  }
+  const remote = await read();
+  const order = remote.data?.find((candidate) => candidate.id === orderId);
+  if (remote.error || !order?.items?.length || order.paymentStatus !== "paid" || order.razorpayPaymentId !== paymentId) {
+    throw new Error("Payment received; waiting for the saved POS bill. Check Orders and do not pay again.");
+  }
+  if (order.inventoryAdjusted !== true) {
+    throw new Error("Payment received and saved in Orders. Inventory needs review; do not pay again.");
+  }
+  return { order, orders: remote.data! };
 }
 
 export type PosPaymentResponse = {

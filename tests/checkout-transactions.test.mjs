@@ -38,6 +38,41 @@ test("online promotion claims remain atomic across overlapping orders", async ()
   finally { await db.close(); }
 });
 
+test("POS captures and missing-bill review preserve inventory across replay and existing POS RPCs", async () => {
+  const { db, pool } = await fixture();
+  try {
+    await db.exec(read("supabase/migrations/20261207_pos_checkout_compatibility.sql"));
+    await pool.query("insert into products(sku,name,price,stock,status) values ('POS-RING','Fixture ring',99,5,'Published')");
+    const rpc = async (action, id, data) => (await pool.query("select public.fanzzy_checkout($1,$2,'',$3::jsonb) value", [action, id, JSON.stringify(data)])).rows[0].value;
+    const bill = { id: "#FZ-POS-SAVED001", status: "Processing", total: "₹99", paymentMethod: "online", posPaymentMethod: "UPI", posSale: true, paymentStatus: "pending", razorpayOrderId: "order_pos", inventoryAdjusted: false, fulfillmentMethod: "pickup", items: [{ productId: "POS-RING", name: "Ring", quantity: 1, price: "₹99" }] };
+    await rpc("admin_patch", "", { created: [bill] });
+    const payment = { id: "pay_pos", order_id: "order_pos", status: "captured", captured: true, currency: "INR", amount: 9900 };
+    for (const eventKey of ["callback", "webhook", "callback"]) {
+      const saved = await rpc("capture", bill.id, { payment, eventKey, eventHash: eventKey });
+      assert.equal(saved.status, "Delivered"); assert.equal(saved.inventoryAdjusted, true);
+      assert.equal(saved.razorpayPaymentId, payment.id);
+    }
+    assert.equal((await pool.query("select stock from products where sku='POS-RING'")).rows[0].stock, 4);
+    const missing = { ...bill, id: "#FZ-POS-MISSING001", razorpayOrderId: "order_missing", items: [] };
+    await rpc("admin_patch", "", { created: [missing] });
+    const reviewed = await rpc("capture", missing.id, { payment: { ...payment, id: "pay_missing", order_id: "order_missing" }, eventKey: "missing", eventHash: "missing" });
+    assert.equal(reviewed.paymentStatus, "paid"); assert.equal(reviewed.inventoryAdjusted, false);
+    assert.equal(reviewed.status, "Processing"); assert.deepEqual(reviewed.items, []);
+    assert.equal((await pool.query("select stock from products where sku='POS-RING'")).rows[0].stock, 4);
+    const cash = { ...bill, id: "#FZ-POS-CASH001", posPaymentMethod: "Cash" };
+    const cashResult = (await pool.query("select public.commit_pos_sale($1::jsonb) value", [JSON.stringify(cash)])).rows[0].value;
+    assert.equal(cashResult.order.paymentStatus, "cod_collected");
+    assert.equal((await pool.query("select stock from products where sku='POS-RING'")).rows[0].stock, 3);
+    await pool.query("insert into products(sku,name,price,stock,status) values ('PRIVATE-DRAFT','Draft fixture',99,1,'Draft')");
+    await pool.query("insert into store_settings(key,value) values ('sales_promotions','[]')");
+    await pool.query("set role anon");
+    assert.equal((await pool.query("select sku from products where sku='PRIVATE-DRAFT'")).rows.length, 0);
+    assert.equal((await pool.query("select value from store_settings where key='sales_promotions'")).rows.length, 1);
+    assert.equal((await pool.query("select value from store_settings where key='orders'")).rows.length, 0);
+    await pool.query("reset role");
+  } finally { await db.close(); }
+});
+
 test("variant identity correction upgrades existing databases without rewriting stock or changing access", async () => {
   const { db, pool } = await fixture({ legacy: true });
   try {
