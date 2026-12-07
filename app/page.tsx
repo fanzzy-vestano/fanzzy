@@ -1,4 +1,7 @@
 "use client";
+import { checkoutRequest } from "../lib/checkout-request";
+import { browserLocalStorage, browserSessionStorage } from "../lib/browser-storage";
+
 
 /* eslint-disable react-hooks/set-state-in-effect, react/no-unescaped-entities */
 
@@ -17,6 +20,7 @@ import {
   useState,
 } from "react";
 import { fetchHomepageSettings } from "../lib/homepage-settings";
+import { createCatalogRefreshQueue, withCatalogTimeout } from "../lib/catalog-refresh";
 import { onlineRefundChoices } from "../lib/online-refund-selection";
 import { evaluateSalesPromotions, parseSalesPromotions, type SalesPromotion } from "../lib/sales-promotions";
 import { calculateWebsiteSalesPromotion, websitePromotionClock, websiteProductOffer } from "../lib/website-sales-promotions";
@@ -313,7 +317,7 @@ const readOverlayProduct = (): Product | null => {
   );
   if (!productId) return null;
   try {
-    const stored = window.sessionStorage.getItem("fanzzy-overlay-product");
+    const stored = browserSessionStorage.getItem("fanzzy-overlay-product");
     const product = stored
       ? normalizeStoredProduct(JSON.parse(stored), 0)
       : null;
@@ -384,11 +388,6 @@ const dedupeStorefrontCategories = (categories: StorefrontCategory[]) => {
     seen.add(key);
     return true;
   });
-};
-const isTestCategory = (name: string) => name.trim().toLowerCase() === "test";
-const isRingsCategory = (name: string) => {
-  const key = categoryFilterKey(name);
-  return key === "ring" || key === "rings";
 };
 const isLuxuryProductCategory = (category: string) =>
   /\s*·\s*lx\s*$/i.test(category.trim());
@@ -497,14 +496,13 @@ const matchesCatalogCategory = (
 const persistStorefrontProductCache = (catalog: Product[]) => {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem("fanzzy-products", JSON.stringify(catalog));
-    return;
+    if (browserLocalStorage.setItem("fanzzy-products", JSON.stringify(catalog))) return;
   } catch {
     // Large data-URL images can exceed localStorage in a test browser. Keep
     // the complete product list cached while dropping only those heavy blobs.
   }
   try {
-    window.localStorage.setItem(
+    browserLocalStorage.setItem(
       "fanzzy-products",
       JSON.stringify(
         catalog.map((product) => ({
@@ -522,6 +520,18 @@ const persistStorefrontProductCache = (catalog: Product[]) => {
     );
   } catch {
     // Supabase remains the source of truth when browser storage is full.
+  }
+};
+const readCachedStorefrontProducts = (): Product[] => {
+  try {
+    const parsed: unknown = JSON.parse(browserLocalStorage.getItem("fanzzy-products") || "[]");
+    if (!Array.isArray(parsed)) return [];
+    return filterCatalogProducts(parsed, "general")
+      .filter((product) => !isDemoProduct(product))
+      .map(normalizeStoredProduct)
+      .filter((product): product is Product => product !== null);
+  } catch {
+    return [];
   }
 };
 const demoProductNames = new Set([
@@ -776,9 +786,18 @@ const loadRazorpayCheckout = () =>
       ).Razorpay;
       if (existing) return resolve(existing);
       const script = document.createElement("script");
+      const fail = (message: string) => {
+        clearTimeout(timer);
+        script.onload = null;
+        script.onerror = null;
+        script.remove();
+        reject(new Error(message));
+      };
+      const timer = setTimeout(() => fail("Secure payment could not load. Check your connection and try again."), 15_000);
       script.src = "https://checkout.razorpay.com/v1/checkout.js";
       script.async = true;
       script.onload = () => {
+        clearTimeout(timer);
         const razorpay = (
           window as Window & {
             Razorpay?: new (
@@ -787,10 +806,10 @@ const loadRazorpayCheckout = () =>
           }
         ).Razorpay;
         if (razorpay) resolve(razorpay);
-        else reject(new Error("Razorpay checkout did not load"));
+        else fail("Razorpay checkout did not load");
       };
       script.onerror = () =>
-        reject(new Error("Razorpay checkout could not load"));
+        fail("Razorpay checkout could not load");
       document.body.appendChild(script);
     },
   );
@@ -856,7 +875,30 @@ function handleStorefrontAnchor(event: MouseEvent<HTMLElement>) {
   if (href === "#contact-details") target.focus({ preventScroll: true });
 }
 
+const scrollToPageAnchor = (event: { preventDefault(): void }, id: string) => {
+  event.preventDefault();
+  const target = document.getElementById(id);
+  if (!target) return;
+  const root = document.documentElement;
+  const previousScrollBehavior = root.style.scrollBehavior;
+  root.style.scrollBehavior = "auto";
+  window.scrollTo({left: 0, top: target.getBoundingClientRect().top + window.scrollY, behavior: "instant"});
+  root.style.scrollBehavior = previousScrollBehavior;
+};
 const blockedHeroImage = "photo-1599643478518-a784e5dc4c8f";
+const allowedHeroSlides = (value: unknown): string[] => Array.isArray(value)
+  ? value.filter((slide): slide is string => typeof slide === "string" && slide.trim().length > 0 && !slide.includes(blockedHeroImage)).slice(0, 4)
+  : [];
+const readCachedHeroSlides = (): string[] => {
+  try {
+    const slides = allowedHeroSlides(JSON.parse(browserLocalStorage.getItem("fanzzy-hero-slides") || "[]"));
+    if (slides.length) return slides;
+  } catch {
+    browserLocalStorage.removeItem("fanzzy-hero-slides");
+  }
+  const legacy = browserLocalStorage.getItem("fanzzy-hero-image");
+  return legacy && !legacy.includes(blockedHeroImage) ? [legacy] : [];
+};
 const initialHeroSlides: string[] = [];
 const defaultHeroSlideDuration = 5.2;
 const defaultDeliveryCharge: DeliveryCharge = {
@@ -1085,12 +1127,6 @@ const ordersAfterAuthKey = "fanzzy-orders-after-auth";
 const cartStorageKey = (userId: string) => `fanzzy-cart:${userId}`;
 const cartVariantsStorageKey = (userId: string) =>
   `fanzzy-cart-variants:${userId}`;
-const defaultImageAdjustments: ImageAdjustments = {
-  zoom: 1,
-  x: 0,
-  y: 0,
-  rotate: 0,
-};
 const normalizeImageAdjustments = (value: unknown): ImageAdjustments => {
   const source =
     value && typeof value === "object"
@@ -1474,6 +1510,8 @@ export default function Home() {
     [catalogProducts],
   );
   const [catalogLoading, setCatalogLoading] = useState(true);
+  const [catalogError, setCatalogError] = useState(false);
+  const [catalogRetry, setCatalogRetry] = useState(0);
   const [categoryRecords, setCategories] = useState(defaultCategories);
   const [vendorCategoryNames, setVendorCategoryNames] = useState<string[]>([]);
   // Product counts can update later without holding up category images.
@@ -1549,6 +1587,7 @@ export default function Home() {
   ]);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [isPaying, setIsPaying] = useState(false);
+  const [checkoutPaymentError, setCheckoutPaymentError] = useState("");
   const [authOpen, setAuthOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
@@ -1806,13 +1845,13 @@ export default function Home() {
     const loadDeliveryCharge = async () => {
       const remote = await fetchStoreSetting("deliveryCharge");
       const stored =
-        remote.value || window.localStorage.getItem("fanzzy-delivery-charge");
+        remote.value || browserLocalStorage.getItem("fanzzy-delivery-charge");
       if (active) setDeliveryCharge(parseDeliveryCharge(stored));
     };
     const refreshDeliveryCharge = () => {
       setDeliveryCharge(
         parseDeliveryCharge(
-          window.localStorage.getItem("fanzzy-delivery-charge"),
+          browserLocalStorage.getItem("fanzzy-delivery-charge"),
         ),
       );
       void loadDeliveryCharge().catch(() => undefined);
@@ -1871,13 +1910,13 @@ export default function Home() {
       const remote = await fetchStoreSetting("pickupHubs");
       const remoteHubs = parsePickupHubs(remote.value);
       const localHubs = parsePickupHubs(
-        window.localStorage.getItem("fanzzy-pickup-hubs"),
+        browserLocalStorage.getItem("fanzzy-pickup-hubs"),
       );
       if (active) setPickupHubs(remoteHubs.length ? remoteHubs : localHubs);
     };
     const refreshPickupHubs = () => {
       setPickupHubs(
-        parsePickupHubs(window.localStorage.getItem("fanzzy-pickup-hubs")),
+        parsePickupHubs(browserLocalStorage.getItem("fanzzy-pickup-hubs")),
       );
       void loadPickupHubs().catch(() => undefined);
     };
@@ -1900,7 +1939,7 @@ export default function Home() {
       // Load the shared catalog and its product settings together. Previously
       // these requests ran one by one, leaving an old cached list on screen
       // while the storefront waited for every product setting to finish.
-      const [remote, settings] = await Promise.all([
+      const [remote, settings] = await withCatalogTimeout(Promise.all([
         fetchCatalogProducts("public"),
         fetchStoreSettings([
           "productVariants",
@@ -1911,7 +1950,7 @@ export default function Home() {
           "productBillNames",
           "productSupplierNames",
         ]),
-      ]);
+      ]));
       const {
         productVariants: variantsRemote,
         productVariantType: variantTypeRemote,
@@ -2029,7 +2068,7 @@ export default function Home() {
         }
       }
       const localVariantsMap: Record<string, ProductVariant[]> = {};
-      const storedVariantCache = window.localStorage.getItem(
+      const storedVariantCache = browserLocalStorage.getItem(
         localProductVariantsKey,
       );
       if (storedVariantCache) {
@@ -2048,7 +2087,7 @@ export default function Home() {
           // Ignore malformed local variant cache.
         }
       }
-      const stored = window.localStorage.getItem("fanzzy-products");
+      const stored = browserLocalStorage.getItem("fanzzy-products");
       let localProducts: Product[] = [];
       if (stored) {
         try {
@@ -2120,7 +2159,7 @@ export default function Home() {
               });
           }
         } catch {
-          window.localStorage.removeItem("fanzzy-products");
+          browserLocalStorage.removeItem("fanzzy-products");
         }
       }
       if (!remote.error && remote.data !== null) {
@@ -2212,20 +2251,28 @@ export default function Home() {
         // devices that are offline or when Supabase has not been configured.
         setProducts(remoteWithLocalVariants);
         persistStorefrontProductCache(remoteWithLocalVariants);
+        setCatalogError(false);
         setCatalogLoading(false);
         return;
       }
       if (localProducts.length)
         setProducts(filterCatalogProducts(localProducts, "general"));
       else setProducts(defaultProducts);
+      setCatalogError(true);
       setCatalogLoading(false);
     };
+    const cachedProducts = readCachedStorefrontProducts();
+    if (cachedProducts.length) {
+      setProducts(cachedProducts);
+      setCatalogLoading(false);
+    }
+    const refreshQueue = createCatalogRefreshQueue(syncProducts, () => {
+      if (!active) return;
+      setCatalogError(true);
+      setCatalogLoading(false);
+    });
     const runSyncProducts = () => {
-      void syncProducts().catch(() => {
-        if (!active) return;
-        setProducts(defaultProducts);
-        setCatalogLoading(false);
-      });
+      void refreshQueue.run();
     };
     runSyncProducts();
     const onProductsStorage = (event: StorageEvent) => {
@@ -2262,22 +2309,21 @@ export default function Home() {
         "productSupplierNames",
       ] as const
     ).map((key) =>
-      subscribeToStoreSetting(key, () => {
-        void syncProducts().catch(() => undefined);
-      }),
+      subscribeToStoreSetting(key, runSyncProducts),
     );
     window.addEventListener("focus", refreshProductsOnFocus);
     window.addEventListener("storage", onProductsStorage);
     window.addEventListener("fanzzy-products-updated", onProductsUpdated);
     return () => {
       active = false;
+      refreshQueue.dispose();
       unsubscribeFromCatalogProducts();
       unsubscribeFromProductSettings.forEach((unsubscribe) => unsubscribe());
       window.removeEventListener("focus", refreshProductsOnFocus);
       window.removeEventListener("storage", onProductsStorage);
       window.removeEventListener("fanzzy-products-updated", onProductsUpdated);
     };
-  }, []);
+  }, [catalogRetry]);
 
   useEffect(() => {
     const requestedSelection = requestedProductSelection.current;
@@ -2342,7 +2388,7 @@ export default function Home() {
   useEffect(() => {
     let active = true;
     const syncCategories = async () => {
-      const stored = window.localStorage.getItem("fanzzy-categories");
+      const stored = browserLocalStorage.getItem("fanzzy-categories");
       let localCategories: StorefrontCategory[] = [];
       if (stored) {
         try {
@@ -2362,7 +2408,7 @@ export default function Home() {
               section: category.section || "normal",
             }));
         } catch {
-          window.localStorage.removeItem("fanzzy-categories");
+          browserLocalStorage.removeItem("fanzzy-categories");
         }
       }
       if (active && localCategories.length)
@@ -2554,13 +2600,13 @@ export default function Home() {
       const remote = await fetchStoreSetting("refundRequests");
       const stored =
         remote.error
-          ? window.localStorage.getItem("fanzzy-refund-requests")
+          ? browserLocalStorage.getItem("fanzzy-refund-requests")
           : remote.value;
       if (active) setRefundRequests(parseRequests(stored));
     };
     const refreshRefundRequests = () => {
       setRefundRequests(
-        parseRequests(window.localStorage.getItem("fanzzy-refund-requests")),
+        parseRequests(browserLocalStorage.getItem("fanzzy-refund-requests")),
       );
       void loadRefundRequests().catch(() => undefined);
     };
@@ -2589,13 +2635,13 @@ export default function Home() {
     const loadPaymentSettings = async () => {
       const remote = await fetchStoreSetting("paymentMethods");
       const stored =
-        remote.value || window.localStorage.getItem("fanzzy-payment-methods");
+        remote.value || browserLocalStorage.getItem("fanzzy-payment-methods");
       if (active && stored) setPaymentSettings(parsePaymentSettings(stored));
     };
     const refreshPaymentSettings = () => {
       setPaymentSettings(
         parsePaymentSettings(
-          window.localStorage.getItem("fanzzy-payment-methods"),
+          browserLocalStorage.getItem("fanzzy-payment-methods"),
         ),
       );
       void loadPaymentSettings().catch(() => undefined);
@@ -2635,7 +2681,7 @@ export default function Home() {
     const syncAgentCoupons = async () => {
       const remote = await fetchStoreSetting("agents");
       const stored =
-        remote.value || window.localStorage.getItem("fanzzy-agents");
+        remote.value || browserLocalStorage.getItem("fanzzy-agents");
       setAgentCoupons(parseAgentCoupons(stored));
     };
     const runSyncAgentCoupons = () => {
@@ -3109,7 +3155,7 @@ export default function Home() {
         if (alive) {
           // Local previews can share the admin's device cache. Live checkout
           // accepts only offers loaded from the authoritative server.
-          if (process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test") { let cachedOffers: string | null = null; try { cachedOffers = window.localStorage.getItem("fanzzy-sales-promotions"); } catch { /* Browser storage is optional. */ } setOnlineSalesPromotions(parseSalesPromotions(cachedOffers)); setOnlineOffersReady(true); setOnlineOfferTime(new Date()); }
+          if (process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test") { let cachedOffers: string | null = null; try { cachedOffers = browserLocalStorage.getItem("fanzzy-sales-promotions"); } catch { /* Browser storage is optional. */ } setOnlineSalesPromotions(parseSalesPromotions(cachedOffers)); setOnlineOffersReady(true); setOnlineOfferTime(new Date()); }
           else { setOnlineSalesPromotions([]); setOnlineOffersReady(false); }
           setFirstPurchaseEligible(false);
         }
@@ -3131,7 +3177,7 @@ export default function Home() {
     const ownerId = userId || "guest";
     const readCart = <T,>(key: string): T => {
       try {
-        const parsed = JSON.parse(window.localStorage.getItem(key) || "{}");
+        const parsed = JSON.parse(browserLocalStorage.getItem(key) || "{}");
         return parsed && typeof parsed === "object" ? (parsed as T) : ({} as T);
       } catch {
         return {} as T;
@@ -3256,15 +3302,15 @@ export default function Home() {
           setAuthOpen(false);
         }
         if (
-          window.localStorage.getItem(checkoutAfterAuthKey) === "1" &&
+          browserLocalStorage.getItem(checkoutAfterAuthKey) === "1" &&
           cartItems.length
         ) {
-          window.localStorage.removeItem(checkoutAfterAuthKey);
+          browserLocalStorage.removeItem(checkoutAfterAuthKey);
           setAuthOpen(false);
           setCheckoutOpen(true);
         }
-        if (window.localStorage.getItem(ordersAfterAuthKey) === "1") {
-          window.localStorage.removeItem(ordersAfterAuthKey);
+        if (browserLocalStorage.getItem(ordersAfterAuthKey) === "1") {
+          browserLocalStorage.removeItem(ordersAfterAuthKey);
           setAuthOpen(false);
           setOrdersOpen(true);
         }
@@ -3285,10 +3331,10 @@ export default function Home() {
       const remote = await fetchStoreSetting("announcement");
       if (!remote.error && remote.value !== null) {
         setAnnouncementText(remote.value);
-        window.localStorage.setItem("fanzzy-announcement", remote.value);
+        browserLocalStorage.setItem("fanzzy-announcement", remote.value);
         return;
       }
-      const stored = window.localStorage.getItem("fanzzy-announcement");
+      const stored = browserLocalStorage.getItem("fanzzy-announcement");
       if (stored !== null) setAnnouncementText(stored);
     };
     const runSyncAnnouncement = () => {
@@ -3310,7 +3356,7 @@ export default function Home() {
     const syncMarketing = async () => {
       const remote = await fetchStoreSetting("marketingRecords");
       const stored =
-        remote.value || window.localStorage.getItem("fanzzy-marketing-records");
+        remote.value || browserLocalStorage.getItem("fanzzy-marketing-records");
       if (!stored) {
         setMarketingRecords([]);
         setActiveCampaign(null);
@@ -3347,7 +3393,7 @@ export default function Home() {
     const syncPromotions = async () => {
       const remote = await fetchStoreSetting("promotionalOffers");
       const stored =
-        remote.value || window.localStorage.getItem(promotionStorageKey);
+        remote.value || browserLocalStorage.getItem(promotionStorageKey);
       if (!stored) {
         setPromotionalOffers([]);
         return;
@@ -3381,11 +3427,15 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    const cachedSlides = readCachedHeroSlides();
+    if (cachedSlides.length) setHeroSlides(cachedSlides);
     const syncHeroSlides = async () => {
-      const settings = await fetchHomepageSettings();
+      const settings = await withCatalogTimeout(fetchHomepageSettings());
+      if (!active) return;
       const remoteSlides = settings.heroSlides;
       const storedSlides =
-        remoteSlides.value || window.localStorage.getItem("fanzzy-hero-slides");
+        remoteSlides.value || browserLocalStorage.getItem("fanzzy-hero-slides");
       if (storedSlides) {
         try {
           const parsed = JSON.parse(storedSlides);
@@ -3401,15 +3451,16 @@ export default function Home() {
             : [];
           if (allowedSlides.length) {
             setHeroSlides(allowedSlides);
+            browserLocalStorage.setItem("fanzzy-hero-slides", JSON.stringify(allowedSlides));
             return;
           }
         } catch {
-          window.localStorage.removeItem("fanzzy-hero-slides");
+          browserLocalStorage.removeItem("fanzzy-hero-slides");
         }
       }
       const legacy = settings.heroImage;
       const storedLegacy =
-        legacy.value || window.localStorage.getItem("fanzzy-hero-image");
+        legacy.value || browserLocalStorage.getItem("fanzzy-hero-image");
       if (storedLegacy && !storedLegacy.includes(blockedHeroImage))
         setHeroSlides([storedLegacy]);
     };
@@ -3421,6 +3472,7 @@ export default function Home() {
     window.addEventListener("fanzzy-hero-updated", runSyncHeroSlides);
     window.addEventListener("fanzzy-hero-slides-updated", runSyncHeroSlides);
     return () => {
+      active = false;
       window.removeEventListener("storage", runSyncHeroSlides);
       window.removeEventListener("fanzzy-hero-updated", runSyncHeroSlides);
       window.removeEventListener(
@@ -3444,7 +3496,7 @@ export default function Home() {
       const remote = (await fetchHomepageSettings()).heroSlideDuration;
       const stored =
         remote.value ||
-        window.localStorage.getItem("fanzzy-hero-slide-duration");
+        browserLocalStorage.getItem("fanzzy-hero-slide-duration");
       const parsed = Number(stored);
       if (Number.isFinite(parsed))
         setHeroSlideDuration(Math.min(30, Math.max(2, parsed)));
@@ -3746,8 +3798,8 @@ export default function Home() {
     announce("Item removed from cart");
   };
   const closeAuth = useCallback(() => {
-    window.localStorage.removeItem(checkoutAfterAuthKey);
-    window.localStorage.removeItem(ordersAfterAuthKey);
+    browserLocalStorage.removeItem(checkoutAfterAuthKey);
+    browserLocalStorage.removeItem(ordersAfterAuthKey);
     setAuthOpen(false);
     setAuthMessage("");
     setAuthOtp("");
@@ -3963,7 +4015,7 @@ export default function Home() {
         );
       }
       if (quickProduct)
-        window.sessionStorage.setItem(
+        browserSessionStorage.setItem(
           "fanzzy-overlay-product",
           JSON.stringify(quickProduct),
         );
@@ -4393,7 +4445,7 @@ export default function Home() {
           : "Reduce item quantities before checkout",
       );
     if (!authUser) {
-      window.localStorage.setItem(checkoutAfterAuthKey, "1");
+      browserLocalStorage.setItem(checkoutAfterAuthKey, "1");
       setCartOpen(false);
       setQuickProduct(null);
       setAuthMessage("");
@@ -4428,7 +4480,7 @@ export default function Home() {
       setOrdersOpen(true);
       return;
     }
-    window.localStorage.setItem(ordersAfterAuthKey, "1");
+    browserLocalStorage.setItem(ordersAfterAuthKey, "1");
     setAuthMessage("Sign in with a one-time SMS code to view your orders.");
     setAuthOpen(true);
   };
@@ -4454,7 +4506,7 @@ export default function Home() {
     if (!coupon) {
       const remote = await fetchStoreSetting("agents");
       const freshAgentCoupons = parseAgentCoupons(
-        remote.value || window.localStorage.getItem("fanzzy-agents"),
+        remote.value || browserLocalStorage.getItem("fanzzy-agents"),
       );
       if (freshAgentCoupons.length) {
         setAgentCoupons(freshAgentCoupons);
@@ -4594,7 +4646,7 @@ export default function Home() {
     let adjustedIds: string[] = [];
     try {
       const parsed = JSON.parse(
-        window.localStorage.getItem(storageKey) || "[]",
+        browserLocalStorage.getItem(storageKey) || "[]",
       ) as unknown;
       if (Array.isArray(parsed))
         adjustedIds = parsed.filter(
@@ -4661,7 +4713,7 @@ export default function Home() {
       try {
         const parsed = JSON.parse(
           (remote.error
-            ? window.localStorage.getItem("fanzzy-refund-requests")
+            ? browserLocalStorage.getItem("fanzzy-refund-requests")
             : remote.value) || "[]",
         ) as unknown;
         if (Array.isArray(parsed))
@@ -4715,7 +4767,7 @@ export default function Home() {
       );
       if (saveError)
         throw new Error("Refund request could not be sent. Please try again.");
-      window.localStorage.setItem(
+      browserLocalStorage.setItem(
         "fanzzy-refund-requests",
         JSON.stringify(nextRequests),
       );
@@ -4910,6 +4962,7 @@ export default function Home() {
   };
   const submitCheckout = async () => {
     if (isPaying) return;
+    setCheckoutPaymentError("");
     if (!onlineOffersReady) return announce("Offers are still loading. Please try again shortly.");
     if (!authUser) {
       setCheckoutOpen(false);
@@ -5053,11 +5106,11 @@ export default function Home() {
       // failure cannot release the same reservation twice.
       stockReserved = false;
       try {
-        await customerAuthorizedFetch(razorpayApiUrl("release-stock"), {
+        await checkoutRequest(signal => customerAuthorizedFetch(razorpayApiUrl("release-stock"), { signal,
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ fanzzyOrderId: orderId }),
-        });
+        }));
       } catch {
         // The server-side payment sync also releases abandoned reservations
         // after their timeout, so a temporary network error is recoverable.
@@ -5067,14 +5120,11 @@ export default function Home() {
       // Save before opening Razorpay so a completed payment can always be matched
       // in Admin Orders, even if the customer's browser closes during the callback.
       await persistPendingOrder(pendingOrder);
-      const reservationResponse = await customerAuthorizedFetch(
-        razorpayApiUrl("reserve-stock"),
-        {
+      const reservationResponse = await checkoutRequest(signal => customerAuthorizedFetch(razorpayApiUrl("reserve-stock"), { signal,
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ fanzzyOrderId: orderId }),
-        },
-      );
+        }));
       const reservation = await readRazorpayResponse<{
         reserved?: boolean;
         reservedAt?: string;
@@ -5096,11 +5146,11 @@ export default function Home() {
       };
       await persistPendingOrder(reservedPendingOrder);
       if (paymentMethod === "cod") {
-        const codResponse = await customerApiFetch("/orders/confirm-cod", {
+        const codResponse = await checkoutRequest(signal => customerApiFetch("/orders/confirm-cod", { signal,
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ fanzzyOrderId: orderId }),
-        });
+        }));
         const confirmation = await readRazorpayResponse<{
           confirmed?: boolean;
           order?: Partial<CustomerOrder>;
@@ -5121,9 +5171,7 @@ export default function Home() {
         await persistConfirmedOrder(codOrder);
         return;
       }
-      const orderResponse = await customerAuthorizedFetch(
-        razorpayApiUrl("order"),
-        {
+      const orderResponse = await checkoutRequest(signal => customerAuthorizedFetch(razorpayApiUrl("order"), { signal,
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -5131,8 +5179,7 @@ export default function Home() {
             receipt: orderId.replace("#", ""),
             fanzzyOrderId: orderId,
           }),
-        },
-      );
+        }));
       const razorpayOrder = await readRazorpayResponse<{
         id?: string;
         amount?: number;
@@ -5177,9 +5224,7 @@ export default function Home() {
         handler: (payment) => {
           void (async () => {
             try {
-              const verifyResponse = await customerAuthorizedFetch(
-                razorpayApiUrl("verify"),
-                {
+              const verifyResponse = await checkoutRequest(signal => customerAuthorizedFetch(razorpayApiUrl("verify"), { signal,
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({
@@ -5187,8 +5232,7 @@ export default function Home() {
                     razorpayPaymentId: payment.razorpay_payment_id,
                     razorpaySignature: payment.razorpay_signature,
                   }),
-                },
-              );
+                }));
               const verification = await readRazorpayResponse<{
                 verified?: boolean;
                 error?: string;
@@ -5210,8 +5254,9 @@ export default function Home() {
               stockReserved = false;
               await persistConfirmedOrder(paidOrder);
             } catch (error) {
-              await releaseCheckoutStock();
               setIsPaying(false);
+              void releaseCheckoutStock();
+              setCheckoutPaymentError(error instanceof Error ? error.message : "Payment could not be verified");
               announce(
                 error instanceof Error
                   ? error.message
@@ -5229,8 +5274,9 @@ export default function Home() {
       });
       checkout.open();
     } catch (error) {
-      await releaseCheckoutStock();
       setIsPaying(false);
+      void releaseCheckoutStock();
+      setCheckoutPaymentError(error instanceof Error ? error.message : "Online payment could not start");
       announce(
         error instanceof Error
           ? error.message
@@ -5543,7 +5589,7 @@ export default function Home() {
       </div>
 
       <header className="site-header">
-        <a href="#top" className="wordmark" aria-label="fanZZy home">
+        <a href="#top" className="wordmark" aria-label="fanZZy home" onClick={(event) => scrollToPageAnchor(event, "top")}>
           <img
             {...storefrontImageProps("/fanzzy-mark.png", "110px")}
             decoding="async"
@@ -5553,11 +5599,11 @@ export default function Home() {
           <span className="navbar-brand-name">fanZZy</span>
         </a>
         <nav className="desktop-nav" aria-label="Main navigation">
-          <a href="#shop">Shop</a>
-          <a href="#categories">Collections</a>
-          <a href="#story">The journal</a>
+          <a href="#shop" onClick={(event) => scrollToPageAnchor(event, "shop")}>Shop</a>
+          <a href="#categories" onClick={(event) => scrollToPageAnchor(event, "categories")}>Collections</a>
+          <a href="#story" onClick={(event) => scrollToPageAnchor(event, "story")}>The journal</a>
           <a href={`${siteBasePath}/track-order`}>Track order</a>
-          <a href="#footer">About</a>
+          <a href="#footer" onClick={(event) => scrollToPageAnchor(event, "footer")}>About</a>
         </nav>
         <div className="header-actions">
           <label className="navbar-search">
@@ -5887,7 +5933,7 @@ export default function Home() {
               Pieces worth <em>keeping.</em>
             </h2>
           </div>
-          <a className="text-link" href="#shop">
+          <a className="text-link" href="#shop" onClick={(event) => scrollToPageAnchor(event, "shop")}>
             Shop all <span>↗</span>
           </a>
         </div>
@@ -5980,6 +6026,14 @@ export default function Home() {
             </span>
           </div>
         </div>
+        {catalogError && (
+          <p className="muted" role="status">
+            The latest pieces could not be loaded. {" "}
+            <button type="button" className="text-link" onClick={() => setCatalogRetry((current) => current + 1)}>
+              Retry loading pieces
+            </button>
+          </p>
+        )}
         <div className="product-grid">
           {catalogLoading ? (
             <p className="muted">Loading pieces…</p>
@@ -6056,7 +6110,7 @@ export default function Home() {
             is made for these small rituals — the ones that make a day feel like
             yours.
           </p>
-          <a className="button button-dark" href="#footer">
+          <a className="button button-dark" href="#footer" onClick={(event) => scrollToPageAnchor(event, "footer")}>
             Read our story <span>↗</span>
           </a>
           <div className="editorial-sign">
@@ -6164,7 +6218,7 @@ export default function Home() {
 
       <footer className="site-footer" id="footer">
         <div className="footer-brand">
-          <a href="#top" className="wordmark wordmark-light">
+          <a href="#top" className="wordmark wordmark-light" onClick={(event) => scrollToPageAnchor(event, "top")}>
             <img
               {...storefrontImageProps("/fanzzy-mark.png", "110px")}
               decoding="async"
@@ -6180,21 +6234,21 @@ export default function Home() {
         </div>
         <div>
           <p className="eyebrow light">Explore</p>
-          <a href="#shop">New arrivals</a>
-          <a href="#shop">Bestsellers</a>
-          <a href="#categories">Collections</a>
-          <a href="#shop">Gift cards</a>
+          <a href="#shop" onClick={(event) => scrollToPageAnchor(event, "shop")}>New arrivals</a>
+          <a href="#shop" onClick={(event) => scrollToPageAnchor(event, "shop")}>Bestsellers</a>
+          <a href="#categories" onClick={(event) => scrollToPageAnchor(event, "categories")}>Collections</a>
+          <a href="#shop" onClick={(event) => scrollToPageAnchor(event, "shop")}>Gift cards</a>
         </div>
         <div>
           <p className="eyebrow light">Need a hand?</p>
-          <a href="#contact-details">Contact us</a>
+          <a href="#contact-details" onClick={(event) => scrollToPageAnchor(event, "contact-details")}>Contact us</a>
           <div id="contact-details" tabIndex={-1}>
             <a href="tel:+919249536162">+91 92495 36162</a>
             <a href="mailto:fanzzy@vestanoretail.com">fanzzy@vestanoretail.com</a>
           </div>
-          <a href="#footer">Shipping & returns</a>
-          <a href="#footer">Care guide</a>
-          <a href="#footer">FAQs</a>
+          <a href="#footer" onClick={(event) => scrollToPageAnchor(event, "footer")}>Shipping & returns</a>
+          <a href="#footer" onClick={(event) => scrollToPageAnchor(event, "footer")}>Care guide</a>
+          <a href="#footer" onClick={(event) => scrollToPageAnchor(event, "footer")}>FAQs</a>
         </div>
         <div>
           <p className="eyebrow light">Follow along</p>
@@ -8637,6 +8691,7 @@ export default function Home() {
               <span>Order total</span>
               <strong>{formatINR(orderTotal)}</strong>
             </div>
+            {checkoutPaymentError && <p className="checkout-field-error" role="alert">{checkoutPaymentError}</p>}
             <div className="checkout-actions">
               <button
                 className="button button-dark"

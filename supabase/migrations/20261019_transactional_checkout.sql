@@ -108,7 +108,7 @@ begin
       a := jsonb_strip_nulls(jsonb_build_object('sku',product_sku,'quantity',quantity,
         'sizeSku',case when has_size then size_sku end,'sizeKey',case when has_size then size_key end,
         'variantSku',case when has_variant then variant_sku end,'variantIndex',case when has_variant then vi end,
-        'variantIdentity',case when has_variant then pv->vi-'stock' end,
+        'variantIdentity',case when has_variant then (pv->vi)-'stock' end,
         'lineIndex',line_index));
     end if;
     allocations := allocations || jsonb_build_array(a);

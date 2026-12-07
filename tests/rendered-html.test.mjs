@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { access, readFile, readdir } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { join, resolve } from "node:path";
 import test from "node:test";
 
 const root = new URL("../", import.meta.url);
-const docs = new URL("../docs/", import.meta.url);
+const docs = process.env.FANZZY_RENDERED_ROOT
+  ? pathToFileURL(resolve(process.env.FANZZY_RENDERED_ROOT) + "/")
+  : new URL("../docs/", import.meta.url);
 
 const routes = [
   "404.html",

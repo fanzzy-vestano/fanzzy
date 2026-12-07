@@ -149,6 +149,14 @@ export function buildVinextDevArgs(userArgs = [], isolatedEnvDir = "") {
   return args;
 }
 
+export function configureLocalPreviewUrls(env, port, realDataPreview) {
+  env.FANZZY_LOCAL_APP_ORIGIN = `http://localhost:${port}`;
+  if (realDataPreview || env.NEXT_PUBLIC_SUPABASE_URL.startsWith("http:")) {
+    env.NEXT_PUBLIC_SUPABASE_URL = `${env.FANZZY_LOCAL_APP_ORIGIN}/local-db`;
+    env.SUPABASE_URL = env.NEXT_PUBLIC_SUPABASE_URL;
+  }
+}
+
 async function main() {
   const root = process.cwd();
   const realDataPreview = process.argv.includes("--real-data-preview");
@@ -199,13 +207,14 @@ async function main() {
     process.exit(1);
   }
 
+  configureLocalPreviewUrls(env, localPreviewPort, realDataPreview);
   console.log(`${realDataPreview ? "Local real-data preview" : "Local test"} safety check passed. Starting Vinext in local-test mode.`);
   const database = env.NEXT_PUBLIC_SUPABASE_URL.startsWith("http:")
     ? await (await import("./local-database.mjs")).startLocalDatabase(env)
     : null;
   const isolatedEnvDir = mkdtempSync(join(tmpdir(), "fanzzy-vinext-test-env-"));
   const node = process.execPath;
-  const app = spawn(node, buildVinextDevArgs(appArgs, isolatedEnvDir), {
+  const app = spawn(node, buildVinextDevArgs([...appArgs, "--strictPort"], isolatedEnvDir), {
     stdio: "inherit",
     env,
   });

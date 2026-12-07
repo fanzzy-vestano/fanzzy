@@ -43,8 +43,9 @@ export const customerApiFetch = async (path: string, init: RequestInit = {}) => 
 
 // Payments can use a different API base from the rest of the storefront.
 // Carry the same signed customer identity to either configured backend.
-export const customerAuthorizedFetch = (url: string, init: RequestInit = {}) => {
-  const token = typeof window !== "undefined" ? window.localStorage.getItem(customerSessionKey) || "" : "";
+export const customerAuthorizedFetch = async (url: string, init: RequestInit = {}) => {
+  await prepareBrowserStorage();
+  const token = typeof window !== "undefined" ? browserLocalStorage.getItem(customerSessionKey) || "" : "";
   return fetch(url, { ...withBearer(init, token), credentials: "include" });
 };
 

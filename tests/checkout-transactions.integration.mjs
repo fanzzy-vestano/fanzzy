@@ -13,7 +13,7 @@ export async function runTransactionTests(pool) {
     await query(`begin; select set_config('fanzzy.checkout_rpc','on',true);
       truncate fanzzy_private.checkout_requests,fanzzy_private.reservations,fanzzy_private.payment_attempts,fanzzy_private.payments,fanzzy_private.callback_events,fanzzy_private.checkout_outbox,fanzzy_private.promotion_redemptions restart identity;
       delete from public.store_settings; delete from public.products; commit;`);
-    await query("insert into public.products(sku,price,stock) values ('SKU-1',100,$1),('SKU-2',100,0)", [stock]);
+    await query("insert into public.products(sku,name,price,stock,status) values ('SKU-1','Fixture product',100,$1,'Published'),('SKU-2','Fixture product 2',100,0,'Published')", [stock]);
     await query("select public.fanzzy_checkout('list')");
     for (const [key, value] of Object.entries(settings)) await query("insert into public.store_settings(key,value) values($1,$2) on conflict(key) do update set value=excluded.value", [key, value]);
   };

@@ -9,6 +9,30 @@ Premium jewellery storefront and control room built with Next.js, TypeScript, Ta
 3. Run `pnpm dev` and open the local URL.
 4. Visit `/` for the storefront and `/admin` for the merchant control room.
 
+For isolated local testing, configure `.env.local.test` using
+`config/local-test.env.example`, then run `npm run dev:test -- --port 3000`.
+Windows local tests use Vinext's Node runtime. This serves the app and its API
+routes together, including customer OTP login. Successful OTP requests display
+the configured local test code in the sign-in dialog; no SMS is sent in this mode.
+A plain static file server cannot run the OTP API.
+
+If Windows Application Control blocks the native Vite bundler, use the portable
+toolchain. It uses Vite 7 with WebAssembly Rollup/esbuild and a separate PGlite
+database; Windows security settings and existing PostgreSQL data stay intact.
+
+```powershell
+node scripts/setup-portable-build.mjs
+node scripts/preview-portable.mjs
+```
+
+This builds and runs the current app and checkout APIs together with the saved local catalog
+snapshot and the Razorpay test credentials in `.env.local.test`. Customer sign-in
+uses the local test OTP displayed by the sign-in dialog. A production browser
+session must sign in again for this separate local environment. To verify a static
+build, run `node scripts/build-portable.mjs`; its output is under
+`work/portable-export/dist/client`. To restart the compiled local app without
+rebuilding, run `node scripts/serve-portable.mjs`.
+
 ## Printing
 
 Bills, receipts, and barcode labels use the browser's standard print dialog. Select any printer available on the current computer or device, adjust copies and paper settings, and confirm with **Print** in that dialog. The jewellery-label stock is **79.5 mm × 12 mm**, matching the supplied PRN template. Fanzzy does not send jobs directly to a named printer and does not require a local printer bridge.

@@ -1,4 +1,6 @@
 "use client";
+import { browserLocalStorage } from "../../lib/browser-storage";
+
 
 import { useEffect, useState } from "react";
 import { countCatalogProductsByCategory, fetchCatalogCategories, fetchCatalogProducts, fetchStoreSetting, inferLegacyCategorySections, type CatalogCategorySection } from "../../lib/supabase/catalog";
@@ -41,7 +43,7 @@ export default function CollectionsPage() {
   useEffect(() => {
     let active = true;
     const syncCollections = async () => {
-      const stored = window.localStorage.getItem("fanzzy-categories");
+      const stored = browserLocalStorage.getItem("fanzzy-categories");
       // Counts should never delay downloading and displaying category images.
       void fetchCatalogProducts("general").then((result) => {
         if (active && result.data) setProductCounts(countCatalogProductsByCategory(result.data));
@@ -57,7 +59,7 @@ export default function CollectionsPage() {
             section: category.section || "normal",
           }));
         } catch {
-          window.localStorage.removeItem("fanzzy-categories");
+          browserLocalStorage.removeItem("fanzzy-categories");
         }
       }
       const [remote, shared] = await Promise.all([

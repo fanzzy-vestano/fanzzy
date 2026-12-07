@@ -24,8 +24,18 @@ export async function startLocalDatabase(env) {
   }
   const data = join(root, snapshotMode ? ".local-real-preview" : ".local-test", "postgres");
   const databasePort = snapshotMode ? 55433 : 55432;
-  const apiPort = snapshotMode ? 54322 : 54321;
+  const configuredApiPort = Number(env.FANZZY_LOCAL_DATABASE_PORT);
+  const apiPort = Number.isInteger(configuredApiPort) && configuredApiPort >= 1024 && configuredApiPort <= 65535 ? configuredApiPort : snapshotMode ? 54322 : 54321;
+  const dataDirectory = env.FANZZY_LOCAL_DATABASE_DIRECTORY || (snapshotMode ? ".local-real-preview" : ".local-test");
+  if (!/^\.?[a-z0-9][a-z0-9-]*$/i.test(dataDirectory)) throw new Error("Local database directory must be one project-local name.");
   if (relative(root, data).startsWith("..")) throw new Error("Local database must remain inside this project.");
+  let pool;
+  let stopNativeDatabase = () => {};
+  if (env.FANZZY_LOCAL_DATABASE_ENGINE === "pglite") {
+    if (snapshotMode && !Number.isFinite(Date.parse(snapshot.capturedAt))) throw new Error("Invalid snapshot capture date.");
+    const directory = join(root, dataDirectory, snapshotMode ? `pglite-snapshot-${Date.parse(snapshot.capturedAt)}` : "pglite");
+    pool = await (await import("./portable-local-database.mjs")).createPortablePool(directory);
+  } else {
   const runtime = resolve(process.env.FANZZY_TEST_PG_RUNTIME || join(root, "../../../payment-audit-2026-10-19/db-test/node_modules"));
   const { initdb, pg_ctl } = await import(pathToFileURL(join(runtime, "@embedded-postgres/windows-x64/dist/index.js")));
   const { default: pg } = await import(pathToFileURL(join(runtime, "pg/lib/index.js")));
@@ -37,7 +47,9 @@ export async function startLocalDatabase(env) {
   let started = false;
   try { execFileSync(pg_ctl, ["-D", data, "status"], { stdio: "pipe", windowsHide: true }); }
   catch { execFileSync(pg_ctl, ["-D", data, "-l", join(data, "server.log"), "-o", `-h 127.0.0.1 -p ${databasePort} -c max_connections=64`, "-w", "start"], { stdio: "ignore", windowsHide: true, timeout: 60000 }); started = true; }
-  const pool = new pg.Pool({ host: "127.0.0.1", port: databasePort, user: "postgres", database: "postgres", password: "", ssl: false, max: 20, statement_timeout: 15000, connectionTimeoutMillis: 5000 });
+  pool = new pg.Pool({ host: "127.0.0.1", port: databasePort, user: "postgres", database: "postgres", password: "", ssl: false, max: 20, statement_timeout: 15000, connectionTimeoutMillis: 5000 });
+  stopNativeDatabase = () => { if (started) execFileSync(pg_ctl, ["-D", data, "-m", "fast", "-w", "stop"], { stdio: "ignore", windowsHide: true, timeout: 30000 }); };
+  }
   await pool.query(`do $$ begin
     if not exists(select 1 from pg_roles where rolname='anon') then create role anon; end if;
     if not exists(select 1 from pg_roles where rolname='authenticated') then create role authenticated; end if;
@@ -104,6 +116,18 @@ export async function startLocalDatabase(env) {
       await client.query("insert into local_test_meta(key,value) values('production-snapshot-v1',$1)", [String(snapshot.capturedAt || "unknown")]);
       await client.query("commit");
     } catch (error) { await client.query("rollback"); throw error; } finally { client.release(); }
+  }
+  if (snapshotMode && env.FANZZY_LOCAL_DATABASE_ENGINE === "pglite") {
+    // Older catalog snapshots omitted checkout configuration. Supply explicit
+    // local test settings only when absent; never change captured settings.
+    const checkoutDefaults = {
+      payment_methods: { online: true, cod: true, codCharge: 0, provider: "Razorpay" },
+      delivery_charge: { enabled: true, amount: 30, freeAboveEnabled: true, freeAbove: 500 },
+      pickup_hubs: [], sales_promotions: [], promotional_offers: [], marketing_records: [], agents: [],
+    };
+    for (const [key, value] of Object.entries(checkoutDefaults)) {
+      await pool.query("insert into store_settings(key,value) values($1,$2) on conflict(key) do nothing", [key, JSON.stringify(value)]);
+    }
   }
   if (!snapshotMode && !(await pool.query("select key from local_test_meta where key='seed-v1'")).rowCount) {
     const client = await pool.connect();
@@ -311,6 +335,7 @@ export async function startLocalDatabase(env) {
   }
   await pool.query(readFileSync(join(root, "supabase/migrations/20261019_transactional_checkout.sql"), "utf8"));
   await pool.query(readFileSync(join(root, "supabase/migrations/20261028_online_sales_promotions.sql"), "utf8"));
+  await pool.query(readFileSync(join(root, "supabase/migrations/20261207_inventory_variant_identity.sql"), "utf8"));
   const allowedOrigins = new Set([new URL(env.NEXT_PUBLIC_SUPABASE_URL).origin, "http://localhost:3000"]);
   const publicSettings = ["announcement", "hero_image", "hero_slides", "hero_slide_duration", "delivery_charge", "pickup_hubs", "payment_methods", "collections", "agents", "orders", "refund_requests", "walk_in_returns", "local_test_refund_requests", "category_catalog", "product_variants", "product_variant_type", "product_sizes", "product_size_stock", "product_image_adjustments", "promotional_offers", "marketing_records", "product_hsn_codes", "product_bill_names"];
   const isAdmin = (request) => {
@@ -418,5 +443,5 @@ export async function startLocalDatabase(env) {
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(apiPort, "127.0.0.1", resolve); });
   console.log(`Local PostgreSQL ready · API http://127.0.0.1:${apiPort} · data ${snapshotMode ? ".local-real-preview/postgres (read-only production snapshot)" : ".local-test/postgres"}`);
   let stopping = false;
-  return { stop: async () => { if (stopping) return; stopping = true; await new Promise((resolve) => server.close(resolve)); await pool.end(); if (started) execFileSync(pg_ctl, ["-D", data, "-m", "fast", "-w", "stop"], { stdio: "ignore", windowsHide: true, timeout: 30000 }); } };
+  return { stop: async () => { if (stopping) return; stopping = true; await new Promise((resolve) => server.close(resolve)); await pool.end(); stopNativeDatabase(); } };
 }

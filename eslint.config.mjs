@@ -14,6 +14,7 @@ const eslintConfig = defineConfig([
     "dist/**",
     "docs/**",
     "work/**",
+    ".local*/**",
     ".site-*/**",
     ".sites-*/**",
     ".pnpm-store/**",

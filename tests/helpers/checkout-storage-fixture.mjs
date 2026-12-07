@@ -28,7 +28,7 @@ if (names.size || !effects.history || !effects.cart) throw Error("Missing checko
 const compile = source => ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
-const modules = Object.fromEntries(["customer-orders", "optional-browser-cache"].map(name => [name,
+const modules = Object.fromEntries(["browser-storage", "checkout-request", "customer-orders", "optional-browser-cache"].map(name => [name,
   compile(readFileSync(new URL("lib/" + name + ".ts", root), "utf8")),
 ]));
 const checkoutCode = compile(declarations.join("\n") + "\nconst historyEffect = " + effects.history + ";\nconst cartEffect = " + effects.cart + ";");
@@ -36,7 +36,7 @@ const checkoutCode = compile(declarations.join("\n") + "\nconst historyEffect = 
 // Executes the real page functions/effects and real order/cache modules.
 // Only services and React setters are mocked. Shared by Node and browser tests.
 function runtime(window, options = {}, modules, checkoutCode) {
-  const state = { calls: [], toasts: [], opened: false, confirmation: null, orders: [], productUpdates: 0 };
+  const state = { calls: [], toasts: [], opened: false, confirmation: null, orders: [], productUpdates: 0, paymentError: "" };
   const customer = { id: "LOCAL-CUSTOMER", phone: "9000000000" };
   let saved = options.initialOrders ? structuredClone(options.initialOrders) : [];
   const mockFetch = async (url, init = {}) => {
@@ -74,15 +74,19 @@ function runtime(window, options = {}, modules, checkoutCode) {
     const exports = {};
     new Function("require", "exports", "window", code)(name => {
       if (name === "./site-api-client") return { customerApiFetch: mockFetch };
+      if (name === "./checkout-request") return checkoutRequests;
+      if (name === "./browser-storage") return storage;
       throw Error("Unmocked import: " + name);
     }, exports, window);
     return exports;
   }
+  const checkoutRequests = loadModule(modules["checkout-request"]);
+  const storage = loadModule(modules["browser-storage"]);
   const customerOrders = loadModule(modules["customer-orders"]);
   const cache = loadModule(modules["optional-browser-cache"]);
   const product = { id: "LOCAL-PRODUCT", name: "Local product", price: 9, stock: 5, quantity: 1, image: "/fixture.png" };
   const scope = {
-    window, Event, ...customerOrders, ...cache,
+    window, Event, ...customerOrders, ...cache, ...checkoutRequests, ...storage,
     authUser: customer, isPaying: false, cartStockIssues: [], cartHasSoldOutItems: false,
     paymentSettings: { online: true, cod: true }, paymentMethod: options.paymentMethod || "online",
     checkoutForm: { name: "Local Test", phone: customer.phone, email: "local@example.invalid", address: "Fixture", landmark: "Fixture", pincode: "600001" },
@@ -97,6 +101,7 @@ function runtime(window, options = {}, modules, checkoutCode) {
     },
     announce: text => state.toasts.push(text),
     setIsPaying: value => { scope.isPaying = value; state.paying = value; },
+    setCheckoutPaymentError: value => { state.paymentError = value; },
     setOrders: value => { state.orders = typeof value === "function" ? value(state.orders) : value; },
     setOrderConfirmation: value => { state.confirmation = value; },
     setCart: value => { state.cart = value; scope.cart = value; },

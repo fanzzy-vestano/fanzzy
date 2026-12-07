@@ -39,8 +39,18 @@ export default defineConfig(async ({ command }) => {
   process.env.WRANGLER_LOG_PATH ??= ".wrangler/logs";
   process.env.MINIFLARE_REGISTRY_PATH ??= ".wrangler/registry";
 
+  // Windows local tests use Vinext's Node runtime. The Workers development
+  // runtime can fail before opening its HTTP listener on Windows.
+  const useNodeLocalRuntime = isLocalTest && process.platform === "win32";
   // Wrangler snapshots its log path while the Cloudflare plugin is imported.
-  const { cloudflare } = await import("@cloudflare/vite-plugin");
+  // Static exports do not execute a Worker or need its native development runtime.
+  const workerPlugins = useNodeLocalRuntime || process.env.GITHUB_PAGES === "true" ? [] : [
+    (await import("@cloudflare/vite-plugin")).cloudflare({
+      viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
+      ...(isLocalTest ? { persistState: false } : {}),
+      config: localBindingConfig,
+    }),
+  ];
 
   return {
     define: {
@@ -75,11 +85,7 @@ export default defineConfig(async ({ command }) => {
     },
     plugins: [
       vinext(),
-      cloudflare({
-        viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
-        ...(isLocalTest ? { persistState: false } : {}),
-        config: localBindingConfig,
-      }),
+      ...workerPlugins,
     ],
   };
 });
