@@ -23,7 +23,16 @@ async function fixture({ legacy = false } = {}) {
     const result = values?.length ? await db.query(sql, values) : (await db.exec(sql)).at(-1);
     return { ...result, rows: result?.rows || [], rowCount: Math.max(result?.affectedRows || 0, result?.rows?.length || 0) };
   };
-  return { db, pool: { query, connect: async () => ({ query, release() {} }) } };
+  const seedHistoricalOrders = async (orders) => {
+    // Test-only legacy seed: production order writes must use fanzzy_checkout.
+    await query("select set_config('fanzzy.checkout_rpc','on',false)");
+    try {
+      await query("insert into store_settings(key,value) values('orders',$1) on conflict(key) do update set value=excluded.value,updated_at=now()", [JSON.stringify(orders)]);
+    } finally {
+      await query("select set_config('fanzzy.checkout_rpc','',false)");
+    }
+  };
+  return { db, pool: { query, connect: async () => ({ query, release() {} }) }, seedHistoricalOrders };
 }
 
 test("checkout transactions preserve stock, ownership, idempotency, cancellations and captured payments", async () => {
@@ -39,7 +48,7 @@ test("online promotion claims remain atomic across overlapping orders", async ()
 });
 
 test("POS captures and missing-bill review preserve inventory across replay and existing POS RPCs", async () => {
-  const { db, pool } = await fixture();
+  const { db, pool, seedHistoricalOrders } = await fixture();
   try {
     await db.exec(read("supabase/migrations/20261207_pos_checkout_compatibility.sql"));
     await pool.query("insert into products(sku,name,price,stock,status) values ('POS-RING','Fixture ring',99,5,'Published')");
@@ -54,7 +63,8 @@ test("POS captures and missing-bill review preserve inventory across replay and 
     }
     assert.equal((await pool.query("select stock from products where sku='POS-RING'")).rows[0].stock, 4);
     const missing = { ...bill, id: "#FZ-POS-MISSING001", razorpayOrderId: "order_missing", items: [] };
-    await rpc("admin_patch", "", { created: [missing] });
+    await assert.rejects(rpc("admin_patch", "", { created: [missing] }), /POS order must include at least one product item/);
+    await seedHistoricalOrders([missing, ...(await rpc("list", "", {}))]);
     const reviewed = await rpc("capture", missing.id, { payment: { ...payment, id: "pay_missing", order_id: "order_missing" }, eventKey: "missing", eventHash: "missing" });
     assert.equal(reviewed.paymentStatus, "paid"); assert.equal(reviewed.inventoryAdjusted, false);
     assert.equal(reviewed.status, "Processing"); assert.deepEqual(reviewed.items, []);
@@ -94,7 +104,7 @@ test("variant identity correction upgrades existing databases without rewriting 
 });
 
 test("historical POS repair restores the third unnamed option without any stock or payment change", async () => {
-  const { db, pool } = await fixture();
+  const { db, pool, seedHistoricalOrders } = await fixture();
   try {
     await db.exec(read("supabase/migrations/20261207_repair_pos_bill_items.sql"));
     await pool.query("insert into products(sku,name,price,stock,status,image) values ('BRACELET','Black bracelet set',99,0,'Published','base.jpg')");
@@ -103,7 +113,8 @@ test("historical POS repair restores the third unnamed option without any stock 
     const rpc = async (action, id, data) => (await pool.query("select public.fanzzy_checkout($1,$2,'',$3::jsonb) value", [action, id, JSON.stringify(data)])).rows[0].value;
     const bill = { id: "#FZ-POS-REPAIR001", status: "Processing", total: "₹99", paymentMethod: "online", posPaymentMethod: "UPI", posSale: true, paymentStatus: "pending", razorpayOrderId: "order_repair", inventoryAdjusted: false, fulfillmentMethod: "pickup", items: [] };
     const other = { ...bill, id: "#FZ-POS-OTHER001", razorpayOrderId: "order_other" };
-    await rpc("admin_patch", "", { created: [bill, other] });
+    await assert.rejects(rpc("admin_patch", "", { created: [bill, other] }), /POS order must include at least one product item/);
+    await seedHistoricalOrders([bill, other]);
     const payment = { id: "pay_repair", order_id: "order_repair", status: "captured", captured: true, currency: "INR", amount: 9900 };
     const captured = await rpc("capture", bill.id, { payment, eventKey: "repair_capture", eventHash: "fixture" });
     const before = await pool.query("select stock,(select value from store_settings where key='product_variants') variants from products where sku='BRACELET'");
