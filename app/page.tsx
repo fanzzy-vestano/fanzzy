@@ -887,6 +887,18 @@ const scrollToPageAnchor = (event: { preventDefault(): void }, id: string) => {
   window.scrollTo({left: 0, top: target.getBoundingClientRect().top + window.scrollY, behavior: "instant"});
   root.style.scrollBehavior = previousScrollBehavior;
 };
+const restoreOverlayScrollPosition = (scrollY: number) => {
+  const restore = () =>
+    window.scrollTo({ left: window.scrollX, top: scrollY, behavior: "instant" });
+
+  // The router observes replaceState asynchronously and can otherwise scroll
+  // the listing to the URL's top anchor after an overlay closes.
+  restore();
+  window.requestAnimationFrame(() => {
+    restore();
+    window.requestAnimationFrame(restore);
+  });
+};
 const blockedHeroImage = "photo-1599643478518-a784e5dc4c8f";
 const allowedHeroSlides = (value: unknown): string[] => Array.isArray(value)
   ? value.filter((slide): slide is string => typeof slide === "string" && slide.trim().length > 0 && !slide.includes(blockedHeroImage)).slice(0, 4)
@@ -4064,16 +4076,35 @@ export default function Home() {
         if (!activeOverlayLayers.length) overlayScrollY.current = null;
         return;
       }
-      // An on-screen close button already removed the layer. Consume its
-      // same-page history entry without closing the next layer underneath it.
-      const removedLayerCount =
-        previousLayers.length - activeOverlayLayers.length;
+      // An on-screen close button is a UI state change, not browser Back.
+      // Traversing history here can restore the homepage entry (and its hero
+      // position) instead of the point in the listing where the drawer opened.
+      // Normalize the current entry in place so the recorded list position is
+      // retained while the overlay URL is removed.
+      const pageHistoryState = overlayPageState.current ?? {
+        activeCategory,
+        search,
+        scrollY: Math.round(window.scrollY),
+      };
+      const savedScrollY =
+        overlayScrollY.current ?? pageHistoryState.scrollY ?? window.scrollY;
       overlayHistoryStack.current = activeOverlayLayers;
-      overlayHistoryCleanup.current = true;
+      window.history.replaceState(
+        {
+          ...window.history.state,
+          fanzzyOverlay: activeOverlayLayers.at(-1),
+          fanzzyPage: pageHistoryState,
+          fanzzyOverlayScrollY: savedScrollY,
+          __vinext_scrollX: window.scrollX,
+          __vinext_scrollY: savedScrollY,
+        },
+        "",
+        overlayHistoryUrl(activeOverlayLayers, quickProduct?.id),
+      );
+      restoreOverlayScrollPosition(savedScrollY);
       if (activeOverlayLayers.length === 0) {
         overlayScrollY.current = null;
       }
-      window.history.go(-removedLayerCount);
       return;
     } else if (
       activeOverlayKey !== previousLayers.join("|") &&
