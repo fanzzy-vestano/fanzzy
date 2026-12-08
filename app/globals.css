@@ -16,7 +16,7 @@ img { display: block; width: 100%; }
 .site-shell { overflow-x: clip; }
 .announcement { align-items: center; background: var(--wine); color: #f9f1e7; display: flex; font-family: var(--mono); font-size: 9px; justify-content: center; letter-spacing: .08em; min-height: 34px; padding: 8px 20px; position: relative; text-transform: uppercase; }.announcement-promo { align-items: center; display: flex; gap: 24px; }.announcement-powered { color: #dcb78b; position: absolute; right: 20px; white-space: nowrap; }
 .announcement span { color: #dcb78b; }.announcement strong { font-weight: 400; }.announcement button { background: transparent; color: inherit; font-family: inherit; font-size: inherit; letter-spacing: inherit; text-decoration: underline; text-underline-offset: 3px; }
-.site-header { align-items: center; background: var(--paper); display: flex; height: 82px; justify-content: space-between; padding: 0 5vw; position: sticky; top: 0; z-index: 10; }
+.site-header { align-items: center; background: var(--paper); display: flex; height: 82px; justify-content: space-between; padding: 0 5vw; position: sticky; top: var(--storage-notice-height, 0px); z-index: 10; }
 .site-header .wordmark { align-items: center; flex-direction: row; gap: 4px; line-height: 1; }
 .navbar-brand-name { color: var(--wine); font-family: var(--serif); font-size: 27px; letter-spacing: -.08em; }
 .wordmark { display: inline-flex; flex-direction: column; line-height: .7; }.wordmark span { font-family: var(--serif); font-size: 31px; letter-spacing: -.08em; }.wordmark small { color: var(--wine); font-family: var(--mono); font-size: 7px; letter-spacing: .11em; margin-left: 17px; margin-top: 8px; text-transform: uppercase; }
