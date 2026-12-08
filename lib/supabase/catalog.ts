@@ -453,15 +453,16 @@ export async function saveStoreOrders(orders: unknown[]) {
   try {
     if (!await loadAdminOrdersApi()) return new Error("Customer order writes require the authenticated checkout API.");
     const patches: Array<{ id: string; changes: Record<string, unknown>; before: Record<string, unknown> }> = [];
-    const created: Record<string, unknown>[] = [];
     for (const value of orders) {
       if (!value || typeof value !== "object" || !("id" in value)) throw new Error("Order data is invalid.");
       const order = value as Record<string, unknown>;
       const id = String(order.id);
       const old = orderSnapshots.get(id);
       if (!old) {
-        if (!id.startsWith("#FZ-POS-")) continue;
-        created.push(order); continue;
+        if (id.startsWith("#FZ-POS-")) {
+          throw new Error("New POS sales must be confirmed through protected checkout.");
+        }
+        continue;
       }
       const changes: Record<string, unknown> = {}; const before: Record<string, unknown> = {};
       for (const key of Object.keys(order).filter(editableOrderField)) {
@@ -471,8 +472,8 @@ export async function saveStoreOrders(orders: unknown[]) {
       }
       if (Object.keys(changes).length) patches.push({ id, changes, before });
     }
-    if (!patches.length && !created.length) return null;
-    const response = await adminApiFetch("/admin/orders", { method: "PATCH", credentials: "include", headers: { "content-type": "application/json" }, body: JSON.stringify({ patches, created }) });
+    if (!patches.length) return null;
+    const response = await adminApiFetch("/admin/orders", { method: "PATCH", credentials: "include", headers: { "content-type": "application/json" }, body: JSON.stringify({ patches }) });
     const body = await response.json() as { saved?: boolean; orders?: Array<Record<string, unknown>>; error?: string };
     if (!response.ok || !body.saved) throw new Error(body.error || "Order changes could not be saved.");
     for (const order of body.orders || []) orderSnapshots.set(String(order.id), structuredClone(order));

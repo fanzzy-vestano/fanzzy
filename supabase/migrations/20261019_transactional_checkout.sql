@@ -282,12 +282,8 @@ begin
   end if;
 
   if p_action in ('patch','admin_patch') then
-    if p_action='admin_patch' then
-      for entry in select value from jsonb_array_elements(coalesce(p_data->'created','[]'::jsonb)) loop
-        if coalesce(entry->>'id','') not like '#FZ-POS-%' then raise exception 'Customer orders must use checkout creation'; end if;
-        if exists(select 1 from jsonb_array_elements(orders) x where x->>'id'=entry->>'id') then raise exception 'POS order already exists'; end if;
-        orders:=orders||jsonb_build_array(entry);
-      end loop;
+    if p_action='admin_patch' and jsonb_array_length(coalesce(p_data->'created','[]'::jsonb)) <> 0 then
+      raise exception 'POS sales must use the protected checkout';
     end if;
     for entry in select value from jsonb_array_elements(coalesce(p_data->'patches','[]'::jsonb)) loop
       select (ordinality-1)::integer,value into index_no,current_order from jsonb_array_elements(orders) with ordinality where value->>'id'=entry->>'id';
