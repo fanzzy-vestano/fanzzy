@@ -465,6 +465,10 @@ export async function saveStoreOrders(orders: unknown[]) {
       const old = orderSnapshots.get(id);
       if (!old) {
         if (!id.startsWith("#FZ-POS-")) continue;
+        const items = Array.isArray(order.items) ? order.items : [];
+        if (!items.length || items.some((item) => !item || typeof item !== "object" || !String((item as Record<string, unknown>).productId || "").trim())) {
+          throw new Error("Select at least one product before completing a POS sale.");
+        }
         created.push(order); continue;
       }
       const changes: Record<string, unknown> = {}; const before: Record<string, unknown> = {};
