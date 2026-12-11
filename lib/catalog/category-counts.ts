@@ -1,3 +1,6 @@
+// @ts-expect-error TypeScript disallows .ts import paths without allowImportingTsExtensions.
+import { baseCategory } from "../catalog-categories.ts";
+
 export type CatalogCategorySection = "normal" | "luxury";
 
 export type CategoryCountCategory = {
@@ -12,7 +15,7 @@ export type CategoryCountProduct = {
 };
 
 export const isLuxuryProductCategory = (category: string) => /\s*·\s*lx\s*$/i.test(category.trim());
-export const baseProductCategory = (category: string) => category.replace(/\s*·\s*lx\s*$/i, "").trim();
+export const baseProductCategory = (category: string) => baseCategory(category);
 
 export const productCategorySection = (
   productCategory: string,

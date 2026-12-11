@@ -1,3 +1,10 @@
+// @ts-expect-error TypeScript disallows .ts import paths without allowImportingTsExtensions.
+import { baseCategory, categoryFilterKey } from "../catalog-categories.ts";
+// @ts-expect-error TypeScript disallows .ts import paths without allowImportingTsExtensions.
+import { getDisplayComparePrice, getDisplayDiscountPercent } from "./product-pricing.ts";
+// @ts-expect-error TypeScript disallows .ts import paths without allowImportingTsExtensions.
+import { getProductSetting, normalizeProductKey } from "./product-key.ts";
+
 export const PUBLIC_CATALOG_VERSION = 1;
 
 export type PublicCatalogSection = "normal" | "luxury";
@@ -164,27 +171,10 @@ const parseJsonArray = <T>(value: string | null | undefined, fallback: T[]): T[]
   }
 };
 
-const normalizeProductKey = (value?: string) => String(value || "").trim().replace(/[^a-z0-9]/gi, "").toLowerCase();
-
 const productKey = (row: Record<string, unknown>) => text(row.sku) || text(row.id);
 
-const settingForProduct = <T>(settings: Record<string, T>, row: Record<string, unknown>) => {
-  const candidates = [text(row.sku), text(row.id)].filter(Boolean);
-  for (const candidate of candidates) {
-    if (settings[candidate] !== undefined) return settings[candidate];
-  }
-  const normalized = new Set(candidates.map(normalizeProductKey).filter(Boolean));
-  return Object.entries(settings).find(([key]) => normalized.has(normalizeProductKey(key)))?.[1];
-};
-
-const baseCategory = (category: string) => category.replace(/\s*·\s*lx\s*$/i, "").trim();
-
-const categoryFilterKey = (name: string) =>
-  baseCategory(name)
-    .toLowerCase()
-    .replace(/\b(luxury|luxurious|premium)\b/g, "")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
+const settingForProduct = <T>(settings: Record<string, T>, row: Record<string, unknown>) =>
+  getProductSetting(settings, text(row.sku), text(row.id));
 
 const makeCategoryIdentity = (name: string, section: PublicCatalogSection) =>
   `${categoryFilterKey(name) || baseCategory(name).toLowerCase()}::${section}`;
@@ -192,26 +182,6 @@ const makeCategoryIdentity = (name: string, section: PublicCatalogSection) =>
 const isDemoProduct = (product: { name?: unknown; sku?: unknown }) =>
   demoProductNames.has(String(product.name ?? "").trim().toLowerCase()) ||
   /^LST-(AUR|SOL|MUS|ORB)-\d+$/i.test(String(product.sku ?? ""));
-
-const getDisplayDiscountPercent = (product: { id?: string; sku?: string; price: number }) => {
-  const salePrice = Number(product.price);
-  if (!Number.isFinite(salePrice) || salePrice <= 0) return 0;
-  const key = normalizeProductKey(product.id || product.sku);
-  const maxExclusive = salePrice < 100 ? 9 : 10;
-  const hash = Array.from(key).reduce((total, character) => (total * 31 + character.charCodeAt(0)) % maxExclusive, 0);
-  return (salePrice < 100 ? 68 : 51) + hash;
-};
-
-const getDisplayComparePrice = (product: { id?: string; sku?: string; price: number }) => {
-  const salePrice = Number(product.price);
-  const discount = getDisplayDiscountPercent(product);
-  if (!Number.isFinite(salePrice) || salePrice <= 0 || discount <= 0) return salePrice;
-  const idealMrp = Math.max(salePrice + 1, Math.ceil(salePrice / (1 - discount / 100)));
-  for (let mrp = Math.max(salePrice + 1, idealMrp - 2); mrp <= idealMrp + 2; mrp += 1) {
-    if (Math.round(((mrp - salePrice) / mrp) * 100) === discount) return mrp;
-  }
-  return idealMrp;
-};
 
 const storedCompareAt = (value: unknown) => {
   if (value === undefined || value === null || value === "") return undefined;

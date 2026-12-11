@@ -1,7 +1,16 @@
 "use client";
+import { StorefrontProductCard } from "./storefront-product-card";
 import { checkoutRequest } from "../lib/checkout-request";
 import { requireOnlinePaymentAvailability } from "../lib/payment-availability";
 import { browserLocalStorage, browserSessionStorage, prepareBrowserStorage } from "../lib/browser-storage";
+import {
+  applyCartQuantityDelta,
+  buildCartItemKey,
+  isCartQuantityAtStockLimit,
+  mergeGuestAccountCart,
+  shouldRemoveCartLineMetadata,
+} from "../lib/cart-logic";
+import { hasWishlistId, toggleWishlistId } from "../lib/wishlist-logic";
 
 
 /* eslint-disable react-hooks/set-state-in-effect, react/no-unescaped-entities */
@@ -9,7 +18,6 @@ import { browserLocalStorage, browserSessionStorage, prepareBrowserStorage } fro
 import { filterCatalogProducts } from "../lib/catalog/catalog-visibility";
 
 import {
-  memo,
   type FormEvent,
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -48,8 +56,35 @@ import {
   type CatalogCategorySection,
   type ProductVariantType,
 } from "../lib/supabase/catalog";
-import { isGenericLuxuryCategoryName } from "../lib/catalog-categories";
+import { baseCategory as baseProductCategory, categoryFilterKey, isGenericLuxuryCategoryName } from "../lib/catalog-categories";
+import { selectStorefrontProducts } from "../lib/catalog/storefront-product-selector";
+import { getCategoryImageFallback as categoryImageFallback } from "../lib/catalog/category-image-fallback";
+import {
+  getDisplayComparePrice as getComparePrice,
+  getDisplayDiscountPercent as getProductDiscountPercent,
+} from "../lib/catalog/product-pricing";
+import { getProductSetting, matchesProductKey } from "../lib/catalog/product-key";
+import {
+  getProductVariantType,
+  getProductSizes,
+  getSizeVariant,
+  getSizeStock,
+  getVariantStock,
+  getSelectionStock,
+  isProductOutOfStock,
+} from "../lib/catalog/product-stock";
+import {
+  customerOrderTrackingStageIndex,
+  customerShipmentStatusLabel,
+  formatOrderTrackingDate,
+  orderTrackingStages,
+} from "../lib/order-tracking-stages";
 import { storefrontImageProps } from "../lib/storefront-images";
+import {
+  imageAdjustmentStyle,
+  normalizeImageAdjustments,
+  type ImageAdjustments,
+} from "../lib/storefront-image-adjustments";
 import {
   CUSTOMER_SMS_COUNTRIES,
   clearCustomerAuthTokens,
@@ -63,6 +98,7 @@ import {
 } from "../lib/customer-auth-client";
 import {
   customerCancellationReasons,
+  getCustomerCancellationEligibility,
   isCustomerCancellationReason,
   type CustomerCancellationRecord,
   type CustomerCancellationReason,
@@ -130,7 +166,6 @@ type StorefrontVendor = {
   description?: string;
   featured: boolean;
 };
-type ImageAdjustments = { zoom: number; x: number; y: number; rotate: number };
 type ProductVariant = {
   name: string;
   size?: string;
@@ -346,38 +381,6 @@ type StorefrontCategory = {
   section: CatalogCategorySection;
 };
 const defaultCategories: StorefrontCategory[] = [];
-const categoryImageFallbacks: Record<string, string> = {
-  anklet:
-    "https://images.unsplash.com/photo-1611652022419-a9419f74343d?auto=format&fit=crop&w=900&q=85",
-  anklets:
-    "https://images.unsplash.com/photo-1611652022419-a9419f74343d?auto=format&fit=crop&w=900&q=85",
-  bracelet:
-    "https://images.unsplash.com/photo-1611652022419-a9419f74343d?auto=format&fit=crop&w=900&q=85",
-  bracelets:
-    "https://images.unsplash.com/photo-1611652022419-a9419f74343d?auto=format&fit=crop&w=900&q=85",
-  earring:
-    "https://images.unsplash.com/photo-1635767798638-3e25273a8236?auto=format&fit=crop&w=900&q=85",
-  earrings:
-    "https://images.unsplash.com/photo-1635767798638-3e25273a8236?auto=format&fit=crop&w=900&q=85",
-  necklace:
-    "https://images.unsplash.com/photo-1617038220319-276d3cfab638?auto=format&fit=crop&w=900&q=85",
-  necklaces:
-    "https://images.unsplash.com/photo-1617038220319-276d3cfab638?auto=format&fit=crop&w=900&q=85",
-  ring: "https://images.unsplash.com/photo-1605100804763-247f67b3557e?auto=format&fit=crop&w=900&q=85",
-  rings:
-    "https://images.unsplash.com/photo-1605100804763-247f67b3557e?auto=format&fit=crop&w=900&q=85",
-};
-const categoryImageFallback = (name: string, index: number) =>
-  categoryImageFallbacks[name.trim().toLowerCase()] ||
-  Object.values(categoryImageFallbacks)[index % 4];
-const categoryFilterKey = (name: string) =>
-  name
-    .replace(/\s*·\s*lx\s*$/i, "")
-    .trim()
-    .toLowerCase()
-    .replace(/\b(luxury|luxurious|premium)\b/g, "")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
 const categoryIdentityKey = (
   category: Pick<StorefrontCategory, "name" | "section">,
 ) =>
@@ -393,8 +396,6 @@ const dedupeStorefrontCategories = (categories: StorefrontCategory[]) => {
 };
 const isLuxuryProductCategory = (category: string) =>
   /\s*·\s*lx\s*$/i.test(category.trim());
-const baseProductCategory = (category: string) =>
-  category.replace(/\s*·\s*lx\s*$/i, "").trim();
 const productCatalogSection = (
   productCategory: string,
   categories: StorefrontCategory[],
@@ -557,51 +558,6 @@ const isPaidOrder = (
   order.paymentStatus === "cod_pending" ||
   order.paymentStatus === "cod_collected" ||
   Boolean(order.razorpayPaymentId);
-type CustomerCancellationEligibility = { eligible: boolean; message: string };
-const customerOrderCancellationWindowMs = 12 * 60 * 60 * 1000;
-const formatCancellationTimeLeft = (milliseconds: number) => {
-  const minutes = Math.max(1, Math.ceil(milliseconds / 60_000));
-  const hours = Math.floor(minutes / 60);
-  return hours ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
-};
-const getCustomerCancellationEligibility = (
-  order: CustomerOrder,
-  now = Date.now(),
-): CustomerCancellationEligibility => {
-  if (order.status === "Cancelled")
-    return { eligible: false, message: "This order has been cancelled." };
-  if (order.status !== "Processing")
-    return {
-      eligible: false,
-      message: "Cancellation is unavailable after order processing starts.",
-    };
-  if (
-    order.delhiveryAwb ||
-    ["pending", "created"].includes(
-      order.delhiveryShipmentStatus || "",
-    )
-  )
-    return {
-      eligible: false,
-      message: "Cancellation is unavailable after shipment processing starts.",
-    };
-  const placedAt = Date.parse(order.createdAt || "");
-  if (!Number.isFinite(placedAt))
-    return {
-      eligible: false,
-      message: "Cancellation timing is unavailable for this order.",
-    };
-  const remaining = customerOrderCancellationWindowMs - (now - placedAt);
-  if (remaining <= 0)
-    return {
-      eligible: false,
-      message: "The 12-hour cancellation window has ended.",
-    };
-  return {
-    eligible: true,
-    message: `Cancel available for ${formatCancellationTimeLeft(remaining)}.`,
-  };
-};
 const normalizePhone = (value?: string) =>
   String(value || "")
     .replace(/\D/g, "")
@@ -627,157 +583,7 @@ const ordersHaveSameData = (current: CustomerOrder[], next: CustomerOrder[]) =>
 
 const formatINR = (value: number) =>
   `₹${(Number.isFinite(value) ? value : 0).toLocaleString("en-IN")}`;
-const normalizeProductKey = (value?: string) =>
-  String(value || "")
-    .trim()
-    .replace(/[^a-z0-9]/gi, "")
-    .toLowerCase();
-const matchesProductKey = (
-  product: Pick<Product, "id" | "sku">,
-  value?: string,
-) => {
-  const normalizedValue = normalizeProductKey(value);
-  return (
-    Boolean(normalizedValue) &&
-    (normalizedValue === normalizeProductKey(product.id) ||
-      normalizedValue === normalizeProductKey(product.sku))
-  );
-};
-const getProductSetting = <T,>(
-  settings: Record<string, T>,
-  ...keys: Array<string | undefined>
-) => {
-  for (const key of keys) {
-    if (key && settings[key] !== undefined) return settings[key];
-  }
-  const normalizedKeys = new Set(keys.map(normalizeProductKey).filter(Boolean));
-  return Object.entries(settings).find(([key]) =>
-    normalizedKeys.has(normalizeProductKey(key)),
-  )?.[1];
-};
 const getCustomerPrice = (product: Pick<Product, "price">) => product.price;
-const getProductDiscountPercent = (
-  product: Pick<Product, "id" | "sku" | "price">,
-) => {
-  const salePrice = Number(product.price);
-  if (!Number.isFinite(salePrice) || salePrice <= 0) return 0;
-  const key = normalizeProductKey(product.id || product.sku);
-  const maxExclusive = salePrice < 100 ? 9 : 10;
-  const hash = Array.from(key).reduce(
-    (total, character) => (total * 31 + character.charCodeAt(0)) % maxExclusive,
-    0,
-  );
-  return (salePrice < 100 ? 68 : 51) + hash;
-};
-const getComparePrice = (product: Pick<Product, "id" | "sku" | "price">) => {
-  const salePrice = Number(product.price);
-  const discount = getProductDiscountPercent(product);
-  if (!Number.isFinite(salePrice) || salePrice <= 0 || discount <= 0)
-    return salePrice;
-  const idealMrp = Math.max(
-    salePrice + 1,
-    Math.ceil(salePrice / (1 - discount / 100)),
-  );
-  for (
-    let mrp = Math.max(salePrice + 1, idealMrp - 2);
-    mrp <= idealMrp + 2;
-    mrp += 1
-  ) {
-    if (Math.round(((mrp - salePrice) / mrp) * 100) === discount) return mrp;
-  }
-  return idealMrp;
-};
-const getProductVariantType = (
-  product: Pick<Product, "variantType" | "sizes" | "sizeStock" | "variants">,
-): ProductVariantType =>
-  product.variantType ||
-  (product.sizes?.length ||
-  Object.keys(product.sizeStock || {}).length ||
-  product.variants?.some((variant) => Boolean(variant.size))
-    ? "size"
-    : "normal");
-const getProductSizes = (
-  product: Pick<Product, "variantType" | "sizes" | "sizeStock" | "variants">,
-) =>
-  getProductVariantType(product) === "size" && product.variants?.length
-    ? product.variants
-        .map((variant) => variant.size || variant.name)
-        .filter(Boolean)
-    : product.sizes || [];
-const getSizeVariant = (
-  product: Pick<Product, "variantType" | "sizes" | "sizeStock" | "variants">,
-  size?: string | null,
-) =>
-  size
-    ? product.variants?.find(
-        (variant) =>
-          getProductVariantType(product) === "size" &&
-          (variant.size || variant.name) === size,
-      )
-    : undefined;
-type StockProduct = Pick<Product, "stock"> &
-  Partial<Pick<Product, "sizeStock" | "variantType" | "sizes" | "variants">> & {
-    size?: string | null;
-  };
-const getSizeStock = (product: StockProduct, size?: string | null) => {
-  if (!size) return product.stock;
-  const normalizedSize = String(size)
-    .trim()
-    .replace(/^size\s+/i, "")
-    .toLowerCase();
-  const sizeStockKey = Object.keys(product.sizeStock || {}).find(
-    (key) =>
-      key
-        .trim()
-        .replace(/^size\s+/i, "")
-        .toLowerCase() === normalizedSize,
-  );
-  const savedSizeStock = sizeStockKey
-    ? product.sizeStock?.[sizeStockKey]
-    : undefined;
-  // The dedicated size-stock record is shared inventory and therefore takes
-  // priority over any cached variant value from an older browser session.
-  if (savedSizeStock !== undefined)
-    return Math.max(0, Math.floor(Number(savedSizeStock) || 0));
-  const sizeVariant = product.variants?.find(
-    (variant) =>
-      String(variant.size || variant.name)
-        .trim()
-        .replace(/^size\s+/i, "")
-        .toLowerCase() === normalizedSize,
-  );
-  if (sizeVariant?.stock !== undefined && sizeVariant.stock !== null) {
-    const variantStock = Number(sizeVariant.stock);
-    if (Number.isFinite(variantStock))
-      return Math.max(0, Math.floor(variantStock));
-  }
-  return product.stock;
-};
-const getVariantStock = (
-  product: StockProduct,
-  variant?: ProductVariant | null,
-) => {
-  if (getProductVariantType(product) === "size" && product.size)
-    return getSizeStock(product, product.size);
-  if (variant?.stock === undefined || variant.stock === null)
-    return product.stock;
-  const stock = Number(variant.stock);
-  return Number.isFinite(stock)
-    ? Math.max(0, Math.floor(stock))
-    : product.stock;
-};
-const getSelectionStock = (
-  product: Pick<
-    Product,
-    "stock" | "sizeStock" | "variantType" | "sizes" | "variants"
-  >,
-  variant?: ProductVariant | null,
-  size?: string | null,
-) => {
-  if (getProductVariantType(product) === "size")
-    return getSizeStock(product, size);
-  return variant ? getVariantStock(product, variant) : product.stock;
-};
 const loadRazorpayCheckout = () =>
   new Promise<new (options: RazorpayCheckoutOptions) => RazorpayCheckout>(
     (resolve, reject) => {
@@ -988,53 +794,7 @@ const formatOrderTime = (value?: string) =>
         minute: "2-digit",
       }).format(new Date(value))
     : "";
-const customerTrackingStages = [
-  {
-    key: "ready",
-    label: "Ready to ship",
-    match: /manifest|ready|shipment created|confirmed/i,
-  },
-  {
-    key: "pickup",
-    label: "Scheduled for pickup",
-    match: /pickup|schedule|booked/i,
-  },
-  {
-    key: "transit",
-    label: "In-transit",
-    match: /transit|dispatched|picked|shipped|reached destination/i,
-  },
-  {
-    key: "out-for-delivery",
-    label: "Out for delivery",
-    match: /out for delivery|out-for-delivery/i,
-  },
-  {
-    key: "delivered",
-    label: "Delivered",
-    match: /delivered|successfully delivered/i,
-  },
-] as const;
-const customerTrackingStageIndex = (status: string) => {
-  const normalized = status.toLowerCase();
-  if (/delivered|successfully delivered/.test(normalized)) return 4;
-  if (/out for delivery|out-for-delivery/.test(normalized)) return 3;
-  if (/transit|dispatched|picked|shipped|reached destination/.test(normalized))
-    return 2;
-  if (/pickup|schedule|booked/.test(normalized)) return 1;
-  return 0;
-};
-const formatTrackingDate = (value?: string) => {
-  if (!value) return "";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? value
-    : date.toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" });
-};
-const customerShipmentStatus = (status?: string) =>
-  /^manifested$/i.test(String(status || "").trim())
-    ? "Confirmed"
-    : status || "Shipment created";
+
 const normalizeCouponCode = (value?: string) =>
   String(value || "")
     .trim()
@@ -1141,31 +901,6 @@ const ordersAfterAuthKey = "fanzzy-orders-after-auth";
 const cartStorageKey = (userId: string) => `fanzzy-cart:${userId}`;
 const cartVariantsStorageKey = (userId: string) =>
   `fanzzy-cart-variants:${userId}`;
-const normalizeImageAdjustments = (value: unknown): ImageAdjustments => {
-  const source =
-    value && typeof value === "object"
-      ? (value as Partial<ImageAdjustments>)
-      : {};
-  const numberOr = (candidate: unknown, fallback: number) =>
-    typeof candidate === "number" && Number.isFinite(candidate)
-      ? candidate
-      : fallback;
-  return {
-    zoom: Math.min(2, Math.max(1, numberOr(source.zoom, 1))),
-    x: Math.min(50, Math.max(-50, numberOr(source.x, 0))),
-    y: Math.min(50, Math.max(-50, numberOr(source.y, 0))),
-    rotate: Math.min(180, Math.max(-180, numberOr(source.rotate, 0))),
-  };
-};
-const imageAdjustmentStyle = (value?: ImageAdjustments) => {
-  const adjustments = normalizeImageAdjustments(value);
-  const translation = adjustments.zoom - 1;
-  return {
-    objectPosition: "50% 50%",
-    transform: `translate(${adjustments.x * translation}%, ${adjustments.y * translation}%) scale(${adjustments.zoom}) rotate(${adjustments.rotate}deg)`,
-  };
-};
-
 function normalizeStoredProduct(value: unknown, index: number): Product | null {
   if (!value || typeof value !== "object") return null;
   const raw = value as Record<string, unknown>;
@@ -1276,245 +1011,7 @@ function normalizeStoredProduct(value: unknown, index: number): Product | null {
   };
 }
 
-const isProductOutOfStock = (product: Product) =>
-  getProductVariantType(product) === "normal" && product.variants?.length
-    ? product.variants.every(
-        (variant) => getVariantStock(product, variant) <= 0,
-      )
-    : getProductVariantType(product) === "size" &&
-        getProductSizes(product).length
-      ? getProductSizes(product).every(
-          (size) => getSizeStock(product, size) <= 0,
-        )
-      : product.stock <= 0;
 
-const ProductCard = memo(
-  function ProductCard({
-    product,
-    wished,
-    promotions,
-    itemOffer,
-    cartQuantity,
-    isLuxury,
-    onWishlist,
-    onAdd,
-    onDecrease,
-    onIncrease,
-    onQuickView,
-    onImageZoom,
-  }: {
-    product: Product;
-    wished: boolean;
-    promotions: PromotionOffer[];
-    itemOffer: ReturnType<typeof websiteProductOffer>;
-    cartQuantity: number;
-    isLuxury?: boolean;
-    onWishlist: () => void;
-    onAdd: () => void;
-    onDecrease: () => void;
-    onIncrease: () => void;
-    onQuickView: () => void;
-    onImageZoom: () => void;
-  }) {
-    const isOutOfStock = isProductOutOfStock(product);
-    const discountPercent = itemOffer.name ? itemOffer.discountPercent : getProductDiscountPercent(product);
-    const [touchImageRevealed, setTouchImageRevealed] = useState(false);
-    const suppressNextImageClick = useRef(false);
-    const handleImageSurfacePointerDown = useCallback(
-      (event: ReactPointerEvent<HTMLDivElement>) => {
-        if (event.pointerType !== "touch") return;
-        event.currentTarget.setPointerCapture(event.pointerId);
-        suppressNextImageClick.current = true;
-        setTouchImageRevealed(true);
-      },
-      [],
-    );
-    const handleImageSurfacePointerEnd = useCallback(
-      (event: ReactPointerEvent<HTMLDivElement>) => {
-        if (event.pointerType !== "touch") return;
-        if (event.currentTarget.hasPointerCapture(event.pointerId))
-          event.currentTarget.releasePointerCapture(event.pointerId);
-        setTouchImageRevealed(false);
-      },
-      [],
-    );
-    const handleImageSurfaceClick = useCallback(() => {
-      if (suppressNextImageClick.current) {
-        suppressNextImageClick.current = false;
-        return;
-      }
-      onImageZoom();
-    }, [onImageZoom]);
-    return (
-      <article
-        className={`product-card${isLuxury ? " luxury-product-card" : ""}`}
-      >
-        <div
-          className="product-media"
-          style={{ backgroundColor: product.tone }}
-        >
-          <div
-            className={`product-image-surface ${touchImageRevealed ? "is-touch-revealed" : ""}`}
-            onPointerDown={handleImageSurfacePointerDown}
-            onPointerUp={handleImageSurfacePointerEnd}
-            onPointerCancel={handleImageSurfacePointerEnd}
-            onClick={handleImageSurfaceClick}
-          >
-            <img
-              className={`product-image product-image-zoom primary-image ${isOutOfStock ? "stock-out-image" : ""}`}
-              loading="lazy"
-              decoding="async"
-              src={product.image}
-              alt={product.name}
-              style={imageAdjustmentStyle(product.imageAdjustments)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") onImageZoom();
-              }}
-              role="button"
-              tabIndex={0}
-              title="Click to zoom"
-            />
-            <img
-              className={`product-image product-image-zoom hover-image ${isOutOfStock ? "stock-out-image" : ""}`}
-              loading="lazy"
-              decoding="async"
-              fetchPriority="low"
-              src={product.hoverImage}
-              alt=""
-              aria-hidden="true"
-            />
-          </div>
-          <span className="product-discount-badge">{discountPercent}% off</span>
-          {isLuxury && (
-            <span className="luxury-product-label">Premium edit</span>
-          )}
-          {product.tag && (
-            <span className="product-tag with-discount">{product.tag}</span>
-          )}
-          {promotions.slice(0, 1).map((offer) => (
-            <span className="promotion-badge" key={offer.id}>
-              {offerTypeLabel(offer)}
-            </span>
-          ))}
-          {product.stock === 1 && (
-            <span
-              className={`low-stock-badge ${product.tag ? "with-tag" : ""} with-discount`}
-            >
-              Only 1 available
-            </span>
-          )}
-          {isOutOfStock && <span className="stock-out-overlay">Sold out</span>}
-          <button
-            className={`wishlist-button ${wished ? "is-wished" : ""}`}
-            onClick={onWishlist}
-            aria-label={
-              wished
-                ? `Remove ${product.name} from wishlist`
-                : `Add ${product.name} to wishlist`
-            }
-          >
-            {wished ? "♥" : "♡"}
-          </button>
-          <button className="quick-view" onClick={onQuickView}>
-            Quick view <span>↗</span>
-          </button>
-        </div>
-        <div className="product-meta">
-          <div>
-            <p className="eyebrow">{product.category}</p>
-            <h3>{product.name}</h3>
-            {product.vendorId && product.vendorName && (
-              <a
-                className="product-sold-by"
-                href={
-                  product.vendorSlug
-                    ? `/vendors/store/?slug=${encodeURIComponent(product.vendorSlug)}`
-                    : "/vendors"
-                }
-              >
-                {product.vendorName}’S PRODUCT
-              </a>
-            )}
-          </div>
-          {cartQuantity > 0 ? (
-            <div className="product-cart-control is-added">
-              <button
-                type="button"
-                onClick={onDecrease}
-                aria-label={`Decrease ${product.name} quantity`}
-              >
-                −
-              </button>
-              <span>{cartQuantity}</span>
-              <button
-                type="button"
-                onClick={onIncrease}
-                aria-label={`Increase ${product.name} quantity`}
-              >
-                +
-              </button>
-            </div>
-          ) : (
-            <button
-              className="add-to-cart-button"
-              type="button"
-              onClick={onAdd}
-              disabled={isOutOfStock}
-              aria-label={
-                isOutOfStock
-                  ? `${product.name} is sold out`
-                  : `Add ${product.name} to cart`
-              }
-            >
-              Add to cart
-            </button>
-          )}
-        </div>
-        {getProductVariantType(product) === "normal" &&
-        product.variants?.length ? (
-          <button
-            className="product-variants-preview"
-            onClick={onQuickView}
-            aria-label={`View ${product.name} variants`}
-          >
-            <span>
-              {product.variants.length} colour / model option
-              {product.variants.length === 1 ? "" : "s"}
-            </span>
-            <span className="product-variant-thumbs">
-              {product.variants.slice(0, 4).map((variant) => (
-                <img
-                  loading="lazy"
-                  decoding="async"
-                  fetchPriority="low"
-                  key={`${product.id}-${variant.name}`}
-                  src={variant.image || product.image}
-                  alt={variant.name}
-                  style={imageAdjustmentStyle(variant.adjustments)}
-                />
-              ))}
-            </span>
-            <b>View ↗</b>
-          </button>
-        ) : null}
-        <div className="price-row">
-          <span>{formatINR(itemOffer.price)}</span>
-          <del>{formatINR(itemOffer.name ? product.price : getComparePrice(product))}</del>
-        </div>
-        {itemOffer.name && <p className="coupon-success">{itemOffer.name} · Applied at checkout</p>}
-      </article>
-    );
-  },
-  (previous, next) =>
-    previous.product === next.product &&
-    previous.wished === next.wished &&
-    previous.promotions === next.promotions &&
-    previous.itemOffer.price === next.itemOffer.price &&
-    previous.itemOffer.name === next.itemOffer.name &&
-    previous.itemOffer.discountPercent === next.itemOffer.discountPercent &&
-    previous.isLuxury === next.isLuxury &&
-    previous.cartQuantity === next.cartQuantity,
-);
 
 export default function Home() {
   // Vendor products remain available to carts created in vendor storefronts.
@@ -2931,43 +2428,23 @@ export default function Home() {
   }, [authUser?.id, delhiveryOrderKey]);
 
   const filteredProducts = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    return products
-      .filter((product) => {
-        const categoryMatch =
-          activeCategory === "All pieces"
-            ? activeCategorySection === "all" ||
-              productCatalogSection(product.category, categories) ===
-                activeCategorySection
-            : matchesCatalogCategory(
-                product.category,
-                activeCategory,
-                activeCategorySection,
-                categories,
-              );
-        const searchMatch =
-          !query ||
-          `${product.name} ${product.category} ${product.vendorName || ""}`
-            .toLowerCase()
-            .includes(query);
-        return categoryMatch && searchMatch;
-      })
-      .sort((left, right) => {
-        // Keep low-to-high as the initial storefront order, while allowing customers to change it.
-        switch (productSort) {
-          case "price-high":
-            return getCustomerPrice(right) - getCustomerPrice(left);
-          case "name":
-            return left.name.localeCompare(right.name);
-          case "stock":
-            return right.stock - left.stock;
-          case "featured":
-            return 0;
-          case "price-low":
-          default:
-            return getCustomerPrice(left) - getCustomerPrice(right);
-        }
-      });
+    return selectStorefrontProducts({
+      products,
+      search,
+      sort: productSort,
+      getCustomerPrice,
+      categoryMatches: (product) =>
+        activeCategory === "All pieces"
+          ? activeCategorySection === "all" ||
+            productCatalogSection(product.category, categories) ===
+              activeCategorySection
+          : matchesCatalogCategory(
+              product.category,
+              activeCategory,
+              activeCategorySection,
+              categories,
+            ),
+    });
   }, [
     activeCategory,
     activeCategorySection,
@@ -3228,13 +2705,17 @@ export default function Home() {
     const userSizes = readCart<Record<string, string | null>>(
       `fanzzy-cart-sizes:${userId}`,
     );
-    const mergedCart = { ...userCart };
-    Object.entries(guestCart).forEach(([cartKey, quantity]) => {
-      mergedCart[cartKey] = (mergedCart[cartKey] ?? 0) + quantity;
+    const mergedCart = mergeGuestAccountCart({
+      guestCart,
+      accountCart: userCart,
+      guestVariants,
+      accountVariants: userVariants,
+      guestSizes,
+      accountSizes: userSizes,
     });
-    setCart(mergedCart);
-    setCartVariants({ ...guestVariants, ...userVariants });
-    setCartSizes({ ...guestSizes, ...userSizes });
+    setCart(mergedCart.cart);
+    setCartVariants(mergedCart.variants);
+    setCartSizes(mergedCart.sizes);
     removeOptionalBrowserCache(cartStorageKey("guest"));
     removeOptionalBrowserCache(cartVariantsStorageKey("guest"));
     removeOptionalBrowserCache("fanzzy-cart-sizes:guest");
@@ -3574,13 +3055,9 @@ export default function Home() {
     setNewsletterMessage("You’re on the list. Welcome to Fanzzy.");
   };
   const toggleWishlist = (id: string) => {
-    setWishlist((current) =>
-      current.includes(id)
-        ? current.filter((item) => item !== id)
-        : [...current, id],
-    );
+    setWishlist((current) => toggleWishlistId(current, id));
     announce(
-      wishlist.includes(id) ? "Removed from wishlist" : "Saved to wishlist",
+      hasWishlistId(wishlist, id) ? "Removed from wishlist" : "Saved to wishlist",
     );
   };
   const addToCart = (
@@ -3608,13 +3085,7 @@ export default function Home() {
       return announce(
         `${product.name}${size ? ` · Size ${size}` : ""}${variant?.name ? ` · ${variant.name}` : ""} is sold out`,
       );
-    const cartKey = [
-      product.id,
-      variant ? variant.name || variant.image : "",
-      size || "",
-    ]
-      .filter(Boolean)
-      .join("::");
+    const cartKey = buildCartItemKey(product.id, variant, size);
     setCart((current) => ({ ...current, [cartKey]: 1 }));
     setCartPreviewOpen(true);
     if (variant)
@@ -3758,19 +3229,16 @@ export default function Home() {
     if (
       delta > 0 &&
       product &&
-      getSelectionStock(product, variant, size) <= (cart[cartKey] ?? 0)
+      isCartQuantityAtStockLimit(
+        cart[cartKey] ?? 0,
+        getSelectionStock(product, variant, size),
+      )
     )
       return announce(
         `${product.name}${size ? ` · Size ${size}` : ""} has no more stock available`,
       );
-    setCart((current) => {
-      const next = Math.max(0, (current[cartKey] ?? 0) + delta);
-      const updated = { ...current };
-      if (next === 0) delete updated[cartKey];
-      else updated[cartKey] = next;
-      return updated;
-    });
-    if ((cart[cartKey] ?? 0) + delta <= 0) {
+    setCart((current) => applyCartQuantityDelta(current, cartKey, delta));
+    if (shouldRemoveCartLineMetadata(cart[cartKey] ?? 0, delta)) {
       setCartVariants((current) => {
         const updated = { ...current };
         delete updated[cartKey];
@@ -5402,7 +4870,7 @@ export default function Home() {
         /^manifested$/i.test(String(order.delhiveryLiveStatus || "").trim())
           ? {
               ...order,
-              delhiveryLiveStatus: customerShipmentStatus(
+              delhiveryLiveStatus: customerShipmentStatusLabel(
                 order.delhiveryLiveStatus,
               ),
             }
@@ -6087,20 +5555,47 @@ export default function Home() {
             </p>
           ) : (
             filteredProducts.map((product) => {
-              const productPromotions =
-                promotionsByProductId.get(product.id) ?? [];
+              const productPromotions = promotionsByProductId.get(product.id) ?? [];
               const productIsLuxury =
                 productCatalogSection(product.category, categories) ===
                 "luxury";
+              const itemOffer = websiteProductOffer(
+                onlineSalesPromotions,
+                { productId: product.sku || product.id, category: product.category, price: product.price },
+                onlineOfferTime,
+              );
+              const firstPromotion = productPromotions[0];
               return (
-                <ProductCard
+                <StorefrontProductCard
                   key={product.id}
                   product={product}
                   isLuxury={productIsLuxury}
-                  promotions={productPromotions}
-                  itemOffer={websiteProductOffer(onlineSalesPromotions, { productId: product.sku || product.id, category: product.category, price: product.price }, onlineOfferTime)}
+                  isOutOfStock={isProductOutOfStock(product)}
+                  showVariantPreview={
+                    getProductVariantType(product) === "normal" &&
+                    Boolean(product.variants?.length)
+                  }
+                  discountPercent={
+                    itemOffer.name
+                      ? itemOffer.discountPercent
+                      : getProductDiscountPercent(product)
+                  }
+                  promotionBadge={
+                    firstPromotion
+                      ? {
+                          id: firstPromotion.id,
+                          label: offerTypeLabel(firstPromotion),
+                        }
+                      : undefined
+                  }
+                  priceLabel={formatINR(itemOffer.price)}
+                  comparePriceLabel={formatINR(
+                    itemOffer.name ? product.price : getComparePrice(product),
+                  )}
+                  couponName={itemOffer.name}
+                  imageStyle={imageAdjustmentStyle}
                   cartQuantity={getProductCartQuantity(product)}
-                  wished={wishlist.includes(product.id)}
+                  wished={hasWishlistId(wishlist, product.id)}
                   onWishlist={() => toggleWishlist(product.id)}
                   onAdd={() =>
                     (getProductVariantType(product) === "normal" &&
@@ -7730,7 +7225,7 @@ export default function Home() {
                     (customerTrackingOrder.delhiveryShipmentStatus === "created"
                       ? "Ready to ship"
                       : "Order received");
-                  const currentStage = customerTrackingStageIndex(liveStatus);
+                  const currentStage = customerOrderTrackingStageIndex(liveStatus);
                   const scans = customerTrackingOrder.delhiveryScans || [];
                   return (
                     <>
@@ -7766,7 +7261,7 @@ export default function Home() {
                           className="tracking-stage-list"
                           aria-label="Delhivery delivery progress"
                         >
-                          {customerTrackingStages.map((stage, index) => {
+                          {orderTrackingStages.map((stage, index) => {
                             const current = index === currentStage;
                             const completed = index < currentStage;
                             const scan = scans.find((candidate) =>
@@ -7809,7 +7304,7 @@ export default function Home() {
                                   <strong>{stage.label}</strong>
                                   <small>{detail}</small>
                                   {date && (
-                                    <time>{formatTrackingDate(date)}</time>
+                                    <time>{formatOrderTrackingDate(date)}</time>
                                   )}
                                 </div>
                               </li>
@@ -7826,7 +7321,7 @@ export default function Home() {
                                 : ""}
                             </span>
                             {scans[0].date && (
-                              <time>{formatTrackingDate(scans[0].date)}</time>
+                              <time>{formatOrderTrackingDate(scans[0].date)}</time>
                             )}
                           </div>
                         )}

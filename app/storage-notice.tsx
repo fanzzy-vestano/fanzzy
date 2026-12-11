@@ -1,14 +1,15 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { STORAGE_PERSISTENCE_EVENT, type StoragePersistenceEventDetail } from "../lib/storage-persistence-event";
 
 export default function StorageNotice() {
   const [unavailable, setUnavailable] = useState(false);
   const noticeRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const update = (event: Event) => setUnavailable(!(event as CustomEvent<{ persistent: boolean }>).detail.persistent);
-    window.addEventListener("fanzzy-storage-persistence", update);
-    return () => window.removeEventListener("fanzzy-storage-persistence", update);
+    const update = (event: Event) => setUnavailable(!(event as CustomEvent<StoragePersistenceEventDetail>).detail.persistent);
+    window.addEventListener(STORAGE_PERSISTENCE_EVENT, update);
+    return () => window.removeEventListener(STORAGE_PERSISTENCE_EVENT, update);
   }, []);
   useLayoutEffect(() => {
     const root = document.documentElement;

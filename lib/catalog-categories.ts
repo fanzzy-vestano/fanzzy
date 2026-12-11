@@ -21,9 +21,9 @@ export function mergeCatalogCategories<T extends CategoryRecord>(...sources: T[]
   return [...categories.values()];
 }
 
-const baseCategory = (name: string) => name.replace(/\s*·\s*lx\s*$/i, "").trim();
+export const baseCategory = (name: string) => name.replace(/\s*·\s*lx\s*$/i, "").trim();
 
-const categoryFilterKey = (name: string) =>
+export const categoryFilterKey = (name: string) =>
   baseCategory(name)
     .toLowerCase()
     .replace(/\b(luxury|luxurious|premium)\b/g, "")

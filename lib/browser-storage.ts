@@ -1,3 +1,5 @@
+import { STORAGE_PERSISTENCE_EVENT, type StoragePersistenceEventDetail } from "./storage-persistence-event";
+
 type StoreKind = "localStorage" | "sessionStorage";
 type StoreState = {
   overrides: Map<string, string | null>;
@@ -158,7 +160,7 @@ export async function flushBrowserStorage(): Promise<boolean> {
     try { if (window.localStorage.getItem(key) === value) continue; } catch { /* unavailable */ }
     persistent = false; break;
   }
-  try { window.dispatchEvent(new CustomEvent("fanzzy-storage-persistence", { detail: { persistent } })); } catch { /* no UI */ }
+  try { window.dispatchEvent(new CustomEvent<StoragePersistenceEventDetail>(STORAGE_PERSISTENCE_EVENT, { detail: { persistent } })); } catch { /* no UI */ }
   return persistent;
 }
 
