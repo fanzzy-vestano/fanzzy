@@ -42,7 +42,11 @@ jobs:
           node-version: 24
           cache: pnpm
       - name: Install the locked dependencies
-        run: pnpm install --frozen-lockfile --prod=false
+        run: pnpm install --frozen-lockfile --prod=false --public-hoist-pattern=qrcode-generator
+      - name: Confirm the existing QR dependency without changing source
+        run: |
+          node --input-type=module -e "import { readFileSync } from 'node:fs'; const dependency=JSON.parse(readFileSync('node_modules/qrcode-generator/package.json','utf8')); if (dependency.version !== '2.0.4') throw new Error('Unexpected QR dependency version');"
+          git diff --exit-code -- app lib public worker package.json pnpm-lock.yaml pnpm-workspace.yaml
       - name: Check types, tests, lint and the production export
         env:
           NODE_OPTIONS: --require ${{ github.workspace }}/scripts/live-readonly-network.cjs
