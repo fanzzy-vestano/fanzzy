@@ -13,6 +13,7 @@ import * as paymentOrderRoute from "../app/api/razorpay/order/route";
 import * as paymentVerifyRoute from "../app/api/razorpay/verify/route";
 import * as paymentWebhookRoute from "../app/api/razorpay/webhook/route";
 import { createAdminSessionCookie } from "../lib/admin-auth";
+import { counterKeysMatch, issueCounterSession, validCounterSession, isCounterApi } from "../lib/pos-counter-session";
 import * as publicVendorsRoute from "../app/api/vendors/route";
 import * as publicVendorRoute from "../app/api/vendors/[slug]/route";
 import * as vendorLoginRoute from "../app/api/vendor-auth/login/route";
@@ -99,6 +100,9 @@ const allowedOrigins = new Set([
   "http://localhost:5173",
 ]);
 
+type CounterLimit = { limit(options: { key: string }): Promise<{ success: boolean }> };
+type SiteBindings = WorkerEnv & { POS_LOGIN_LIMIT?: CounterLimit };
+
 const corsHeaders = (request: Request) => ({
   "access-control-allow-origin": allowedOrigins.has(request.headers.get("origin") || "")
     ? request.headers.get("origin") || "https://fanzzy.in"
@@ -157,17 +161,41 @@ const adminRoute = async (
   route: Record<string, ((request: Request, context?: never) => Promise<Response>) | undefined>,
   context?: unknown,
 ) => {
+  const counterToken = request.headers.get("authorization")?.match(/^Bearer (pos\..+)$/)?.[1];
+  if (counterToken) {
+    if (!isCounterApi(new URL(request.url).pathname, request.method)
+      || !validCounterSession(counterToken, env.ADMIN_AUTH_SECRET || "")) {
+      return Response.json({ error: "Counter session unavailable. Open the sales desk again." }, { status: 401 });
+    }
+    const headers = new Headers(request.headers);
+    headers.set("cookie", createAdminSessionCookie());
+    return methodHandler(new Request(request, { headers }), route, context);
+  }
   const verifiedRequest = await authorizeAdmin(request, env);
   if (!verifiedRequest) return Response.json({ error: "Admin authentication required." }, { status: 401 });
   return methodHandler(verifiedRequest, route, context);
 };
 
-const routeRequest = async (request: Request, env: WorkerEnv): Promise<Response> => {
+const routeRequest = async (request: Request, env: SiteBindings): Promise<Response> => {
   const url = new URL(request.url);
   const segments = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
   const path = `/${segments.join("/")}`;
 
   if (path === "/" && request.method === "GET") return Response.json({ ok: true, service: "fanzzy-site-api" });
+
+  if (path === "/pos-auth") {
+    if (request.method !== "POST") return Response.json({ error: "Method not allowed." }, { status: 405 });
+    if (!env.POS_ACCESS_PASSWORD?.trim() || !env.ADMIN_AUTH_SECRET || !env.POS_LOGIN_LIMIT) {
+      return Response.json({ error: "POS access is not configured." }, { status: 503 });
+    }
+    const limit = await env.POS_LOGIN_LIMIT.limit({ key: request.headers.get("cf-connecting-ip") || "unknown" });
+    if (!limit.success) return Response.json({ error: "Too many attempts. Try again in a minute." }, { status: 429 });
+    const body = await request.json().catch(() => null) as { password?: unknown } | null;
+    if (typeof body?.password !== "string" || !counterKeysMatch(body.password, env.POS_ACCESS_PASSWORD.trim())) {
+      return Response.json({ error: "Incorrect POS password." }, { status: 401 });
+    }
+    return Response.json({ authenticated: true, token: issueCounterSession(env.ADMIN_AUTH_SECRET) }, { headers: { "cache-control": "no-store" } });
+  }
 
   if (path === "/razorpay/order" || path === "/order") return methodHandler(request, paymentOrderRoute);
   if (path === "/razorpay/verify" || path === "/verify") return methodHandler(request, paymentVerifyRoute);
@@ -255,7 +283,7 @@ const routeRequest = async (request: Request, env: WorkerEnv): Promise<Response>
 };
 
 export default {
-  async fetch(request: Request, env: WorkerEnv) {
+  async fetch(request: Request, env: SiteBindings) {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request) });
     try {
       assertLocalTestServerSafety(env);

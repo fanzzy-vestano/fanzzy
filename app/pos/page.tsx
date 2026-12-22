@@ -4,6 +4,7 @@ import Link from "next/link";
 import { ArrowLeft, ArrowUpRight, Eye, EyeOff, LockKeyhole, ShieldCheck } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { PosWorkspace } from "../admin/page";
+import { setCounterSession, siteApiUrl, usesExternalSiteApi } from "../../lib/site-api-client";
 import styles from "./pos-portal.module.css";
 
 const readOnlyPreview = process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test" && process.env.NEXT_PUBLIC_FANZZY_DATA_MODE === "live-read-only";
@@ -20,6 +21,8 @@ export default function PosPage() {
   const [passwordError, setPasswordError] = useState("");
   const [isUnlocking, setIsUnlocking] = useState(false);
   const [isOnline, setIsOnline] = useState(true);
+
+  useEffect(() => () => setCounterSession(""), []);
 
   useEffect(() => {
     if (!readOnlyPreview) return;
@@ -104,18 +107,19 @@ export default function PosPage() {
     setIsUnlocking(true);
     setPasswordError("");
     try {
-      const response = await fetch(`${basePath}/api/pos-auth`, {
+      const response = await fetch(usesExternalSiteApi ? siteApiUrl("/pos-auth") : `${basePath}/api/pos-auth`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ password }),
       });
-      const result = await response.json().catch(() => ({})) as { error?: string };
-      if (!response.ok) {
+      const result = await response.json().catch(() => ({})) as { error?: string; authenticated?: boolean; token?: string };
+      if (!response.ok || result.authenticated !== true || (usesExternalSiteApi && !result.token)) {
         setPasswordError(result.error || "The password could not be verified.");
         return;
       }
+      setCounterSession(usesExternalSiteApi ? result.token! : "");
     } catch {
-      setPasswordError("The password could not be verified. Check the local preview and try again.");
+      setPasswordError("Could not reach POS sign-in. Please try again.");
       return;
     } finally {
       setIsUnlocking(false);
@@ -126,6 +130,7 @@ export default function PosPage() {
   };
 
   const endSession = () => {
+    setCounterSession("");
     setCounterOpen(false);
     clearMessage();
     setPassword("");
