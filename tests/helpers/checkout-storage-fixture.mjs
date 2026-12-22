@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import ts from "typescript";
+import { loadBrowserStorage } from "./browser-storage-fixture.mjs";
 
 const root = new URL("../../", import.meta.url);
 const page = readFileSync(new URL("app/page.tsx", root), "utf8");
@@ -74,21 +75,25 @@ function runtime(window, options = {}, modules, checkoutCode) {
     const exports = {};
     new Function("require", "exports", "window", code)(name => {
       if (name === "./site-api-client") return { customerApiFetch: mockFetch };
+      if (name === "./browser-storage") return storage;
       throw Error("Unmocked import: " + name);
     }, exports, window);
     return exports;
   }
+  const storage = loadBrowserStorage(window);
   const customerOrders = loadModule(modules["customer-orders"]);
   const cache = loadModule(modules["optional-browser-cache"]);
   const product = { id: "LOCAL-PRODUCT", name: "Local product", price: 9, stock: 5, quantity: 1, image: "/fixture.png" };
   const scope = {
-    window, Event, ...customerOrders, ...cache,
+    window, Event, ...storage, ...customerOrders, ...cache,
+    dataCacheKey: key => `${key}:source-v2:fixture`,
     authUser: customer, isPaying: false, cartStockIssues: [], cartHasSoldOutItems: false,
     paymentSettings: { online: true, cod: true }, paymentMethod: options.paymentMethod || "online",
     checkoutForm: { name: "Local Test", phone: customer.phone, email: "local@example.invalid", address: "Fixture", landmark: "Fixture", pincode: "600001" },
-    fulfillmentMethod: "delivery", selectedPickupHub: null, orderTotal: 39, appliedCoupon: null, onlineOffersReady: true, salesCouponCode: "",
-    couponDiscount: 0, bogoDiscount: 0, deliveryTotal: 30, codTotal: 0, cartItems: [product], catalogProducts: [product],
+    fulfillmentMethod: "delivery", selectedPickupHub: null, orderTotal: options.orderTotal ?? 39, appliedCoupon: null, onlineOffersReady: true, salesCouponCode: "", appliedCheckoutCouponCode: options.couponCode || "", checkoutCouponCodeRef: { current: options.validatedCouponCode || "" },
+    couponDiscount: options.couponDiscount ?? 0, bogoDiscount: 0, deliveryTotal: 30, codTotal: 0, cartItems: [product], catalogProducts: [product],
     getCartLinePrice: p => p.price, getCustomerPrice: p => p.price,
+    normalizeCouponCode: value => String(value || "").trim().replace(/\s+/g, "").toUpperCase(),
     customerApiFetch: mockFetch, customerAuthorizedFetch: mockFetch, siteApiFetch: mockFetch,
     razorpayApiUrl: path => "/mock/" + path,
     loadRazorpayCheckout: async () => class {
@@ -102,7 +107,7 @@ function runtime(window, options = {}, modules, checkoutCode) {
     setCart: value => { state.cart = value; scope.cart = value; },
     setCartVariants: () => {}, setCartPromotionLines: () => {}, setCheckoutOpen: () => {},
     setFulfillmentMethod: () => {}, setSelectedPickupHubId: () => {}, setCheckoutForm: () => {},
-    setCouponInput: () => {}, setAppliedCoupon: () => {}, setSalesCouponCode: () => {}, setAuthMessage: () => {}, setAuthOpen: () => {}, setCheckoutErrors: () => {},
+    setCouponInput: () => {}, setAppliedCoupon: () => {}, setSalesCouponCode: () => {}, setCheckoutCouponCode: () => {}, setValidatedCheckoutCouponCode: () => {}, setAuthMessage: () => {}, setAuthOpen: () => {}, setCheckoutErrors: () => {},
     setProducts: value => { state.productUpdates++; scope.catalogProducts = value; },
     localProductVariantsKey: "fanzzy-product-variants", localInventoryAdjustments: { current: new Set() },
     cartReadyOwner: customer.id, cartOwnerId: { current: customer.id }, cart: { "LOCAL-PRODUCT": 1 }, cartVariants: {}, cartSizes: {},

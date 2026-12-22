@@ -21,8 +21,9 @@ function loadHistory(initialStorage = {}) {
   const api = {};
   const win = { localStorage: storage };
   new Function("exports", "window", "require", compiled)(api, win, name => {
-    assert.equal(name, "./browser-storage");
-    return loadBrowserStorage(win);
+    if (name === "./browser-storage") return loadBrowserStorage(win);
+    assert.equal(name, "./catalog/data-cache-key");
+    return { dataCacheKey: (kind) => `${kind}:source-v2:test` };
   });
   return { ...api, storage };
 }
@@ -35,7 +36,7 @@ const paidOrder = {
 };
 const unrelatedOrder = { id: "#FZ-KEEP", total: "₹100", items: [{ productId: "KEEP-1", quantity: 1 }] };
 const marker = (order = paidOrder, deletedAt = "2026-10-16T12:00:00.000Z") => ({ order, deletedAt });
-const cacheKey = "fanzzy-order-history-deletions";
+const cacheKey = "fanzzy-order-history-deletions:source-v2:test";
 
 test("deleted order history matches order, Razorpay payment and Razorpay order identities", () => {
   const { filterOrderHistory } = loadHistory();
@@ -77,6 +78,8 @@ test("deletion purges shared and per-user order caches while preserving auth nav
   const otherData = JSON.stringify([paidOrder]);
   const history = loadHistory({
     "fanzzy-orders": orderCache,
+    "fanzzy-orders:source-v2:test": orderCache,
+    "fanzzy-orders:source-v2:other": orderCache,
     "fanzzy-orders:user-one": orderCache,
     "fanzzy-orders:user-two": orderCache,
     "fanzzy-orders-after-auth": afterAuth,
@@ -84,9 +87,10 @@ test("deletion purges shared and per-user order caches while preserving auth nav
   });
 
   history.cacheOrderHistoryDeletions([marker()]);
-  for (const key of ["fanzzy-orders", "fanzzy-orders:user-one", "fanzzy-orders:user-two"]) {
+  for (const key of ["fanzzy-orders", "fanzzy-orders:source-v2:test", "fanzzy-orders:user-one", "fanzzy-orders:user-two"]) {
     assert.deepEqual(JSON.parse(history.storage.getItem(key)), [unrelatedOrder], key);
   }
+  assert.equal(history.storage.getItem("fanzzy-orders:source-v2:other"), orderCache);
   assert.equal(history.storage.getItem("fanzzy-orders-after-auth"), afterAuth);
   assert.equal(history.storage.getItem("unrelated-setting"), otherData);
   assert.deepEqual(history.filterVisibleOrders([paidOrder, unrelatedOrder]), [unrelatedOrder]);

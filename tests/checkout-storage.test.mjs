@@ -54,6 +54,33 @@ test("COD confirms from the backend when browser storage is full", async () => {
   assert.equal(fixture.state.paying, false);
 });
 
+test("COD keeps the validated agent coupon on the saved order", async () => {
+  const fixture = createFixture(browser("full").window, {
+    paymentMethod: "cod",
+    couponCode: "QATEST",
+    couponDiscount: 30,
+    orderTotal: 9,
+  });
+  await fixture.submitCheckout();
+  const order = fixture.savedOrders()[0];
+  assert.equal(order.coupon, "QATEST");
+  assert.equal(order.couponDiscount, 30);
+  assert.equal(fixture.state.confirmation?.coupon, "QATEST");
+});
+
+test("COD keeps a just-applied agent coupon when its UI state has not rendered yet", async () => {
+  const fixture = createFixture(browser("full").window, {
+    paymentMethod: "cod",
+    validatedCouponCode: "QATEST",
+    couponDiscount: 30,
+    orderTotal: 9,
+  });
+  await fixture.submitCheckout();
+  const order = fixture.savedOrders()[0];
+  assert.equal(order.coupon, "QATEST");
+  assert.equal(order.couponDiscount, 30);
+});
+
 test("checkout waits for current offer validation before saving or contacting payment", async () => {
   const fixture = createFixture(browser("blocked").window);
   fixture.scope.onlineOffersReady = false;

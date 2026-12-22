@@ -1,10 +1,11 @@
 import { browserLocalStorage } from "./browser-storage";
+import { dataCacheKey } from "./catalog/data-cache-key";
 export type OrderHistoryDeletion = {
   order: Record<string, unknown> & { id: string };
   deletedAt: string;
 };
 
-const deletionCacheKey = "fanzzy-order-history-deletions";
+const deletionCacheKey = dataCacheKey("fanzzy-order-history-deletions");
 const cachedDeletions = new Map<string, OrderHistoryDeletion>();
 let lastCachedValue: string | null = null;
 
@@ -90,7 +91,7 @@ export function cacheOrderHistoryDeletions(deletions: OrderHistoryDeletion[]): O
     try {
       const storage = browserLocalStorage;
       const orderCacheKeys = Array.from({ length: storage.length }, (_, index) => storage.key(index))
-        .filter((key): key is string => Boolean(key && (key === "fanzzy-orders" || key.startsWith("fanzzy-orders:"))));
+        .filter((key): key is string => Boolean(key && (key === "fanzzy-orders" || key === dataCacheKey("fanzzy-orders") || (key.startsWith("fanzzy-orders:") && !key.startsWith("fanzzy-orders:source-v2:")))));
       for (const key of orderCacheKeys) {
         try {
           const parsed: unknown = JSON.parse(storage.getItem(key) || "[]");

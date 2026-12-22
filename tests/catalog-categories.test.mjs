@@ -1,6 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeCatalogCategories, createProductCategoryResolver, countProductsByCategoryKey, isGenericLuxuryCategoryName } from "../lib/catalog-categories.ts";
+import { mergeCatalogCategories, createProductCategoryResolver, countProductsByCategoryKey, isCategoryNameAvailable, isGenericLuxuryCategoryName } from "../lib/catalog-categories.ts";
+
+test("category names are unique across normal and luxury sections", () => {
+  const categories = [
+    { name: "Earrings", section: "normal" },
+    { name: "Premium Rings", section: "luxury" },
+  ];
+
+  assert.equal(isCategoryNameAvailable(categories, " earrings "), false);
+  assert.equal(isCategoryNameAvailable(categories, "PREMIUM RINGS"), false);
+  assert.equal(isCategoryNameAvailable(categories, "Bangles"), true);
+  assert.equal(isCategoryNameAvailable(categories, "Earrings", categories[0]), true);
+  assert.equal(isCategoryNameAvailable(categories, "Premium Rings", categories[0]), false);
+});
 
 test("repeated shared/local category loads cannot multiply records", () => {
   const table = [{ name: "Earrings", section: "normal", pieces: 42, image: "earrings.jpg" }];

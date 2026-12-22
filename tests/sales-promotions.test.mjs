@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
+import { loadBrowserStorage } from "./helpers/browser-storage-fixture.mjs";
 const source = await readFile(new URL("../lib/sales-promotions.ts", import.meta.url), "utf8");
 const output = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
 const { newSalesPromotion, evaluateSalesPromotions: evaluate, salesPromotionStatus, validateSalesPromotion, salesPromotionApplies } = await import(`data:text/javascript;base64,${Buffer.from(output).toString("base64")}`);
@@ -109,7 +110,14 @@ function storeFixture({ local = false, remoteValue = null, offline = false, cach
   const cache = new Map(cached ? [["fanzzy-sales-promotions", cached]] : []), writes = [], events = [];
   const fixtureModule = { exports: {} };
   const catalog = { fetchStoreSetting: async () => ({ value: remoteValue, error: offline ? new Error("offline") : null }), saveStoreSetting: async (key, value) => { writes.push({ key, value }); return offline ? new Error("offline") : null; } };
-  new Function("require", "module", "exports", "window", "process", storeOutput)((name) => name === "./supabase/catalog" ? catalog : engine, fixtureModule, fixtureModule.exports, { localStorage: { getItem: (key) => cache.get(key) ?? null, setItem: (key, value) => cache.set(key, value) }, dispatchEvent: (event) => events.push(event.type) }, { env: { NEXT_PUBLIC_FANZZY_ENV: local ? "local-test" : "production" } });
+  const window = { localStorage: { getItem: (key) => cache.get(key) ?? null, setItem: (key, value) => cache.set(key, value) }, dispatchEvent: (event) => events.push(event.type) };
+  const storage = loadBrowserStorage(window);
+  new Function("require", "module", "exports", "window", "process", storeOutput)((name) => {
+    if (name === "./supabase/catalog") return catalog;
+    if (name === "./browser-storage") return storage;
+    if (name === "./sales-promotions") return engine;
+    throw Error("Unmocked import " + name);
+  }, fixtureModule, fixtureModule.exports, window, { env: { NEXT_PUBLIC_FANZZY_ENV: local ? "local-test" : "production" } });
   return { ...fixtureModule.exports, cache, writes, events };
 }
 test("promotion saves use shared store settings and notify the POS", async () => {

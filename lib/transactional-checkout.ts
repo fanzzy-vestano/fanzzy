@@ -33,6 +33,21 @@ const remember = (orders: StoredOrder[]) => {
 };
 
 export async function readTransactionalOrders() {
+  if (process.env.FANZZY_ENV === "local-test" && process.env.FANZZY_LOCAL_LIVE_READ_ONLY === "1") {
+    assertLocalTestServerSafety(process.env);
+    const url = new URL(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/rest/v1/store_settings`);
+    url.searchParams.set("select", "value");
+    url.searchParams.set("key", "eq.orders");
+    const key = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+    const response = await fetch(url, { method: "GET", cache: "no-store", redirect: "error", headers: { apikey: key, authorization: `Bearer ${key}` } });
+    if (!response.ok) throw new CheckoutError("Read-only live orders are unavailable.", 503);
+    const rows = await response.json() as Array<{ value: unknown }>;
+    const decode = (value: unknown) => typeof value === "string" ? JSON.parse(value) : value;
+    const orders = decode(rows[0]?.value);
+    if (!Array.isArray(orders)) throw new CheckoutError("Read-only live orders are unavailable.", 503);
+    // Match the live list result; history-removal markers are not payment reversals.
+    return remember(orders as StoredOrder[]);
+  }
   return remember(await checkoutRpc<StoredOrder[]>("list"));
 }
 

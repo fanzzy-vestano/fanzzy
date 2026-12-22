@@ -149,10 +149,22 @@ export function buildVinextDevArgs(userArgs = [], isolatedEnvDir = "") {
   return args;
 }
 
+export function configureLocalPreviewUrls(env, port, realDataPreview) {
+  // The browser and server must use this preview's proxy, even when another
+  // preview already occupies the port in .env.local.test.
+  env.FANZZY_LOCAL_APP_ORIGIN = `http://localhost:${port}`;
+  if (realDataPreview || env.NEXT_PUBLIC_SUPABASE_URL.startsWith("http:")) {
+    env.NEXT_PUBLIC_SUPABASE_URL = `${env.FANZZY_LOCAL_APP_ORIGIN}/local-db`;
+    env.SUPABASE_URL = env.NEXT_PUBLIC_SUPABASE_URL;
+  }
+}
+
 async function main() {
   const root = process.cwd();
   const realDataPreview = process.argv.includes("--real-data-preview");
-  const appArgs = process.argv.slice(2).filter((argument) => argument !== "--real-data-preview");
+  const browserQa = process.argv.includes("--browser-qa");
+  if (realDataPreview && browserQa) throw new Error("Choose either real-data preview or browser QA.");
+  const appArgs = process.argv.slice(2).filter((argument) => !["--real-data-preview", "--browser-qa"].includes(argument));
   const localPreviewPort = (() => {
     const index = appArgs.findIndex((argument) => argument === "--port");
     if (index >= 0 && /^\d+$/.test(appArgs[index + 1] || "")) return appArgs[index + 1];
@@ -164,14 +176,12 @@ async function main() {
   if (env) {
     env.FANZZY_DATA_MODE = realDataPreview ? "production-snapshot" : "test-fixtures";
     env.NEXT_PUBLIC_FANZZY_DATA_MODE = env.FANZZY_DATA_MODE;
-    env.FANZZY_LOCAL_DATABASE_PORT = realDataPreview ? "54322" : "54321";
+    const configuredApiPort = Number(env.FANZZY_LOCAL_DATABASE_API_PORT);
+    env.FANZZY_LOCAL_DATABASE_PORT = Number.isInteger(configuredApiPort) && configuredApiPort >= 1024 && configuredApiPort <= 65535
+      ? String(configuredApiPort)
+      : realDataPreview ? "54322" : browserQa ? "54323" : "54321";
+    if (browserQa) env.FANZZY_BROWSER_QA = "1";
     if (realDataPreview) {
-      const localPreviewUrl = new URL(env.NEXT_PUBLIC_SUPABASE_URL);
-      localPreviewUrl.hostname = "localhost";
-      localPreviewUrl.port = localPreviewPort;
-      localPreviewUrl.pathname = "/local-db";
-      env.NEXT_PUBLIC_SUPABASE_URL = localPreviewUrl.toString().replace(/\/$/, "");
-      env.SUPABASE_URL = env.NEXT_PUBLIC_SUPABASE_URL;
       const productionEnvFile = resolve(root, ".env.local");
       if (!existsSync(productionEnvFile)) {
         errors.push("The real admin credentials are unavailable because .env.local is missing.");
@@ -199,13 +209,16 @@ async function main() {
     process.exit(1);
   }
 
+  configureLocalPreviewUrls(env, localPreviewPort, realDataPreview);
   console.log(`${realDataPreview ? "Local real-data preview" : "Local test"} safety check passed. Starting Vinext in local-test mode.`);
   const database = env.NEXT_PUBLIC_SUPABASE_URL.startsWith("http:")
     ? await (await import("./local-database.mjs")).startLocalDatabase(env)
     : null;
   const isolatedEnvDir = mkdtempSync(join(tmpdir(), "fanzzy-vinext-test-env-"));
   const node = process.execPath;
-  const app = spawn(node, buildVinextDevArgs(appArgs, isolatedEnvDir), {
+  // Do not let Vinext silently choose another port: the local API only trusts
+  // the explicit loopback origin above.
+  const app = spawn(node, buildVinextDevArgs([...appArgs, "--strictPort"], isolatedEnvDir), {
     stdio: "inherit",
     env,
   });

@@ -6,8 +6,10 @@ create table if not exists public.products (
   price numeric(12, 2) not null default 0,
   cost numeric(12, 2) not null default 0,
   status text not null default 'Draft',
+  customer_visible boolean not null default true,
   image text not null default '',
   hover_image text,
+  barcode text,
   compare_at numeric(12, 2),
   tag text,
   tone text,
@@ -17,6 +19,9 @@ create table if not exists public.products (
 
 -- Safe upgrade for an existing products table created before cost price was added.
 alter table public.products add column if not exists cost numeric(12, 2) not null default 0;
+alter table public.products add column if not exists customer_visible boolean not null default true;
+alter table public.products add column if not exists barcode text;
+create unique index if not exists products_barcode_unique on public.products(barcode) where barcode is not null;
 
 create table if not exists public.categories (
   name text primary key,

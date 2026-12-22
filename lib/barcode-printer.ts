@@ -86,7 +86,7 @@ const labelMarkup = (input: ProductBarcodePrintInput) => {
   </section>`;
 };
 
-const printDocumentMarkup = (inputs: ProductBarcodePrintInput[]) => {
+export const renderBarcodePrintDocument = (inputs: ProductBarcodePrintInput[]) => {
   const labels = inputs.flatMap((input) => Array.from({ length: normalizedCopies(input.copies) }, () => labelMarkup(input)));
   return `<!doctype html>
 <html><head><meta charset="utf-8"><title>Fanzzy barcode labels</title>
@@ -123,66 +123,83 @@ const printDocumentMarkup = (inputs: ProductBarcodePrintInput[]) => {
 </style></head><body>${labels.join("")}</body></html>`;
 };
 
-const printFromHiddenFrame = (markup: string) => {
+const showBarcodePrintPreview = (markup: string) => {
+  document.getElementById("fanzzy-barcode-print-preview")?.remove();
+  const backdrop = document.createElement("div");
+  backdrop.id = "fanzzy-barcode-print-preview";
+  backdrop.className = "barcode-print-preview-backdrop";
+  backdrop.setAttribute("role", "presentation");
+
+  const dialog = document.createElement("section");
+  dialog.className = "barcode-print-preview";
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-label", "Barcode label preview");
+
+  const heading = document.createElement("h2");
+  heading.textContent = "Barcode labels ready";
+  const help = document.createElement("p");
+  help.textContent = "Print the labels below. If the print dialog is blocked, download the label sheet and open it in your browser.";
+  const actions = document.createElement("div");
+  actions.className = "barcode-print-preview-actions";
+  const printButton = document.createElement("button");
+  printButton.type = "button";
+  printButton.textContent = "Print labels";
+  const download = document.createElement("a");
+  download.textContent = "Download labels";
+  download.download = "fanzzy-barcode-labels.html";
+  download.href = URL.createObjectURL(new Blob([markup], { type: "text/html;charset=utf-8" }));
+  const closeButton = document.createElement("button");
+  closeButton.type = "button";
+  closeButton.textContent = "Close";
   const frame = document.createElement("iframe");
-  frame.setAttribute("aria-hidden", "true");
-  frame.style.position = "fixed";
-  frame.style.right = "100%";
-  frame.style.bottom = "0";
-  frame.style.width = "79.5mm";
-  frame.style.height = "12mm";
-  frame.style.border = "0";
-  frame.style.opacity = "0";
-  frame.style.pointerEvents = "none";
-  document.body.appendChild(frame);
+  frame.title = "Printable barcode labels";
+  frame.srcdoc = markup;
 
-  const frameWindow = frame.contentWindow;
-  if (!frameWindow) {
-    frame.remove();
-    throw new Error("Could not create the printer selection window.");
-  }
-
-  const cleanup = () => frame.remove();
-  frameWindow.document.open();
-  frameWindow.document.write(markup);
-  frameWindow.document.close();
-  frameWindow.addEventListener("afterprint", cleanup, { once: true });
-  frameWindow.focus();
-  frameWindow.print();
-  window.setTimeout(cleanup, 60_000);
+  const close = () => {
+    document.removeEventListener("keydown", onKeyDown);
+    URL.revokeObjectURL(download.href);
+    backdrop.remove();
+  };
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Escape") close();
+  };
+  printButton.addEventListener("click", () => {
+    const printFrame = frame.contentWindow;
+    if (!printFrame) {
+      help.textContent = "Print dialog unavailable here. Download the label sheet and open it in your browser to print.";
+      return;
+    }
+    try {
+      printFrame.focus();
+      printFrame.print();
+    } catch {
+      help.textContent = "Print dialog unavailable here. Download the label sheet and open it in your browser to print.";
+    }
+  });
+  closeButton.addEventListener("click", close);
+  backdrop.addEventListener("click", (event) => {
+    if (event.target === backdrop) close();
+  });
+  document.addEventListener("keydown", onKeyDown);
+  actions.append(printButton, download, closeButton);
+  dialog.append(heading, help, actions, frame);
+  backdrop.append(dialog);
+  document.body.append(backdrop);
+  printButton.focus();
 };
 
 const openBarcodePrintDialog = (inputs: ProductBarcodePrintInput[]) => {
   if (typeof window === "undefined") throw new Error("Barcode printing is only available in the browser.");
-
-  const markup = printDocumentMarkup(inputs);
-
-  // Keep window.open and print() in the original click call stack. Edge and
-  // Chrome can suppress the dialog when either call happens after an await.
-  const printWindow = window.open("", "_blank", "popup=yes,width=1000,height=760");
-  if (!printWindow) {
-    printFromHiddenFrame(markup);
-    return;
-  }
-
-  try {
-    printWindow.document.open();
-    printWindow.document.write(markup);
-    printWindow.document.close();
-    printWindow.focus();
-    printWindow.addEventListener("afterprint", () => printWindow.close(), { once: true });
-    printWindow.print();
-  } catch {
-    printWindow.close();
-    printFromHiddenFrame(markup);
-  }
+  showBarcodePrintPreview(renderBarcodePrintDocument(inputs));
+  return "inline";
 };
 
 export async function printProductBarcode(input: ProductBarcodePrintInput) {
   const barcode = validateBarcode(input.barcode);
   const job = { ...input, barcode, copies: normalizedCopies(input.copies) };
-  await openBarcodePrintDialog([job]);
-  return { printed: true, printedProducts: 1, printedLabels: job.copies };
+  const preview = openBarcodePrintDialog([job]);
+  return { preview, printedProducts: 1, printedLabels: job.copies };
 }
 
 export async function printProductBarcodes(inputs: ProductBarcodePrintInput[]) {
@@ -191,8 +208,9 @@ export async function printProductBarcodes(inputs: ProductBarcodePrintInput[]) {
     .map((input) => ({ ...input, barcode: validateBarcode(input.barcode), copies: normalizedCopies(input.copies) }));
   if (!jobs.length) throw new Error("Select at least one product with a barcode.");
 
-  await openBarcodePrintDialog(jobs);
+  const preview = openBarcodePrintDialog(jobs);
   return {
+    preview,
     printedProducts: jobs.length,
     printedLabels: jobs.reduce((sum, input) => sum + input.copies, 0),
   };

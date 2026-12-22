@@ -41,9 +41,34 @@ const PRODUCT_SELECT = [
   "compare_at",
   "tag",
   "tone",
+  "customer_visible",
   "vendor_id",
   "vendor_status",
   "public_vendor_visible",
+].join(",");
+// Older catalogs may lack marketplace ownership fields. Visibility is never
+// optional: without it we cannot safely publish a product.
+const PRODUCT_SELECT_WITHOUT_VENDOR_VISIBILITY = [
+  "sku", "name", "category", "stock", "price", "status", "image",
+  "hover_image", "compare_at", "tag", "tone", "customer_visible",
+  "vendor_id", "vendor_status",
+].join(",");
+const PRODUCT_SELECT_WITH_VENDOR_ID = [
+  "sku", "name", "category", "stock", "price", "status", "image",
+  "hover_image", "compare_at", "tag", "tone", "customer_visible",
+  "vendor_id",
+].join(",");
+const PRODUCT_SELECT_WITHOUT_VENDOR = [
+  "sku", "name", "category", "stock", "price", "status", "image",
+  "hover_image", "compare_at", "tag", "tone", "customer_visible",
+].join(",");
+const PRODUCT_SELECT_CORE_WITH_VENDOR_ID = [
+  "sku", "name", "category", "stock", "price", "status", "image",
+  "customer_visible", "vendor_id",
+].join(",");
+const PRODUCT_SELECT_CORE = [
+  "sku", "name", "category", "stock", "price", "status", "image",
+  "customer_visible",
 ].join(",");
 
 const CATEGORY_SELECT = "name,pieces,image,sort_order,section";
@@ -70,11 +95,20 @@ const catalogCacheHeaders = {
 const imageHost = "pdrcrkxeyqxqgpwfxqpu.supabase.co";
 const imagePathPrefix = "/storage/v1/object/public/fanzzy-assets/";
 
-const safePublicImageUrl = (value: unknown) => {
+export const safePublicImageUrl = (value: unknown) => {
   if (typeof value !== "string" || !value.trim()) return undefined;
   try {
-    const url = new URL(value);
-    if (url.protocol !== "https:" || url.host !== imageHost || !url.pathname.startsWith(imagePathPrefix)) return undefined;
+    const source = value.trim();
+    if (source.startsWith("/") && !source.startsWith("//")) {
+      const local = new URL(source, "https://fanzzy.local");
+      if (!/^\/(?:assets|images)\//.test(local.pathname) || local.pathname.includes("..")) return undefined;
+      return `${local.pathname}${local.search}`;
+    }
+    const url = new URL(source);
+    if (url.protocol !== "https:" || url.username || url.password || url.port) return undefined;
+    const storedImage = url.host === imageHost && url.pathname.startsWith(imagePathPrefix);
+    const editorialImage = url.host === "images.unsplash.com" && url.pathname.startsWith("/photo-");
+    if (!storedImage && !editorialImage) return undefined;
     return url.toString();
   } catch {
     return undefined;
@@ -129,8 +163,8 @@ const errorCategory = (error: unknown) => {
   const record = error as Record<string, unknown>;
   const code = typeof record.code === "string" ? record.code : "";
   if (code.startsWith("PGRST")) return "postgrest";
-  if (code.startsWith("42")) return "schema";
   if (code.startsWith("28") || code === "42501") return "permission";
+  if (code.startsWith("42")) return "schema";
   if (typeof record.status === "number") return `http-${record.status}`;
   if (typeof record.name === "string") return record.name;
   return "unknown";
@@ -213,6 +247,64 @@ async function readCategories(supabase: NonNullable<(typeof import("../../../../
   );
 }
 
+export function isLocalLegacyCatalogPreview(env: Record<string, string | undefined> = process.env) {
+  if (env.FANZZY_ENV !== "local-test" || env.NEXT_PUBLIC_FANZZY_ENV !== "local-test"
+    || env.FANZZY_LOCAL_LIVE_READ_ONLY !== "1" || env.NEXT_PUBLIC_FANZZY_DATA_MODE !== "live-read-only") return false;
+  try {
+    const url = new URL(env.NEXT_PUBLIC_SUPABASE_URL || "");
+    return url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname)
+      && Boolean(url.port) && url.pathname === "/local-db" && !url.username && !url.password && !url.search && !url.hash;
+  } catch { return false; }
+}
+
+export async function readPublicProducts(
+  supabase: NonNullable<(typeof import("../../../../lib/supabase/client"))["supabase"]>,
+  env: Record<string, string | undefined> = process.env,
+) {
+  const read = (select: string) => withCatalogStageTimeout(
+    "products",
+    supabase.from("products").select(select).neq("status", "Draft").order("created_at", { ascending: true }),
+  );
+  // Retain vendor_id for as long as the schema supports it, so partially
+  // migrated vendor products cannot be mistaken for Fanzzy-owned products.
+  for (const select of [
+    PRODUCT_SELECT,
+    PRODUCT_SELECT_WITHOUT_VENDOR_VISIBILITY,
+    PRODUCT_SELECT_WITH_VENDOR_ID,
+    PRODUCT_SELECT_WITHOUT_VENDOR,
+    PRODUCT_SELECT_CORE_WITH_VENDOR_ID,
+    PRODUCT_SELECT_CORE,
+  ]) {
+    const result = await read(select);
+    if (!isSchemaError(result)) return result;
+  }
+  if (isLocalLegacyCatalogPreview(env)) {
+    // The isolated preview uses the public/anonymous client through its GET-only
+    // proxy. Match the existing storefront's legacy publication policy without
+    // synthesizing a visibility column or dropping vendor ownership fields.
+    // The public response mapper still enforces explicit false flags and vendor
+    // approval/visibility, and strips private fields from this internal read.
+    const legacy = await read("*");
+    if (legacy.error || !Array.isArray(legacy.data)) return legacy;
+    const rows = legacy.data as unknown as Array<Record<string, unknown>>;
+    return { ...legacy, data: rows.filter(row => row.status === "Published" || row.status === "Low stock") };
+  }
+  // Deployed and ordinary test environments still require customer_visible.
+  return { data: null, error: new Error("Public product visibility schema is unavailable.") };
+}
+
+async function readVisibleVendors(supabase: NonNullable<(typeof import("../../../../lib/supabase/client"))["supabase"]>) {
+  const result = await withCatalogStageTimeout(
+    "vendors",
+    supabase.from("vendors").select(VENDOR_SELECT)
+      .eq("status", "Active").eq("store_visibility", "Visible")
+      .order("featured", { ascending: false }).order("business_name", { ascending: true }),
+  );
+  // An older catalog without the marketplace schema can still show its
+  // Fanzzy-owned products; no vendor is published without visibility fields.
+  return isSchemaError(result) ? { data: [], error: null } : result;
+}
+
 export async function loadPublicCatalogRows(): Promise<CatalogRows> {
   const { supabase } = await withCatalogStageTimeout(
     "configuration",
@@ -224,25 +316,9 @@ export async function loadPublicCatalogRows(): Promise<CatalogRows> {
   }
 
   const [products, categories, vendors, settings, vendorCategories] = await Promise.all([
-    withCatalogStageTimeout(
-      "products",
-      supabase
-        .from("products")
-        .select(PRODUCT_SELECT)
-        .neq("status", "Draft")
-        .order("created_at", { ascending: true }),
-    ),
+    readPublicProducts(supabase),
     readCategories(supabase),
-    withCatalogStageTimeout(
-      "vendors",
-      supabase
-        .from("vendors")
-        .select(VENDOR_SELECT)
-        .eq("status", "Active")
-        .eq("store_visibility", "Visible")
-        .order("featured", { ascending: false })
-        .order("business_name", { ascending: true }),
-    ),
+    readVisibleVendors(supabase),
     withCatalogStageTimeout(
       "settings",
       supabase

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
+import { loadBrowserStorage } from "./helpers/browser-storage-fixture.mjs";
 
 const source = await readFile(new URL("../app/admin/page.tsx", import.meta.url), "utf8");
 const ast = ts.createSourceFile("admin.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -14,11 +15,18 @@ const declarations = (root, name) => {
   visit(root);
   return matches;
 };
-const helperNames = ["parseMoney", "formatMoney", "calculatePricing", "calculateMarkupFromSellingPrice", "normalizeWholeSellingPrice", "barcodeHash", "isFiveDigitBarcode", "createProductBarcode", "ensureProductBarcodes"];
+const helperNames = ["parseMoney", "formatMoney", "calculatePricing", "calculateMarkupFromSellingPrice", "normalizeWholeSellingPrice", "barcodeHash", "isFiveDigitBarcode", "createProductBarcode", "ensureProductBarcodes", "parseProductDetails", "parseWeightedAverageCosts"];
 const helpers = helperNames.map((name) => `const ${declarations(ast, name)[0].getText(ast)};`).join("\n");
+const settingsKeys = `
+  const productDetailsSettingKey = "productDetailsV1";
+  const weightedAverageCostsSettingKey = "weightedAverageCostsV1";
+  const localPurchaseEntriesKey = "fanzzy-purchase-entries";
+  const localProductDetailsKey = "fanzzy-product-details-v1";
+  const localWeightedAverageCostsKey = "fanzzy-weighted-average-costs-v1";
+`;
 const workspace = ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "ProductLibraryWorkspace");
 const loader = declarations(workspace, "loadProducts")[0].initializer.getText(ast);
-const compiled = ts.transpileModule(`${helpers}\nreturn (${loader})();`, {
+const compiled = ts.transpileModule(`${helpers}\n${settingsKeys}\nreturn (${loader})();`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText;
 
@@ -36,10 +44,13 @@ async function load({ offline = false, cached = fixtures, pricing = settings } =
   const cache = new Map([["fanzzy-products", JSON.stringify(cached)]]);
   const dependencies = {
     active: true,
+    dataCacheKey: key => key,
     fetchCatalogProducts: async () => offline ? { error: new Error("offline"), data: null } : { error: null, data: structuredClone(fixtures) },
     fetchStoreSetting: async (key) => ({ value: key === "productPricing" ? JSON.stringify(pricing) : null }),
     window: { localStorage: { getItem: (key) => cache.get(key) ?? null, removeItem: (key) => cache.delete(key) } },
     promotionStorageKey: "offers", localProductVariantsKey: "variants", adminPlaceholderImage: "/test.png",
+    productDialogOnly: false, productSetupError: false,
+    supplierAssignmentsFromPurchases: () => ({}),
     normalizeImageAdjustments: (value) => value,
     normalizePromotionOffer: (value) => value,
     isDemoProduct: () => false,
@@ -52,6 +63,7 @@ async function load({ offline = false, cached = fixtures, pricing = settings } =
     saveCatalogProduct: async () => { writes.push("product"); },
     saveStoreSetting: async (key) => { writes.push(key); },
   };
+  Object.assign(dependencies, loadBrowserStorage(dependencies.window));
   await new Function(...Object.keys(dependencies), compiled)(...Object.values(dependencies));
   return { loaded, writes };
 }

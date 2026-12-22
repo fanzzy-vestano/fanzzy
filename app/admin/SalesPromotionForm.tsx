@@ -15,7 +15,7 @@ export default function SalesPromotionForm({ value: p, onChange, products, onSav
   const rewardToggle = ["quantity", "bundle", "first", "coupon", "custom"].includes(p.type);
   const hasSpend = ["spend-percent", "spend-amount", "delivery", "first", "coupon", "custom"].includes(p.type);
   const hasProducts = !["spend-percent", "spend-amount", "category"].includes(p.type);
-  const numberField = (label: string, key: "value" | "minSpend" | "minQty" | "maxQty" | "buyQty" | "rewardQty", min = 0, max?: number) => <label className="percentage-field percentage-discount">{label}<input type="number" aria-label={label} min={min} max={max} step={["minQty", "maxQty", "buyQty", "rewardQty"].includes(key) ? 1 : .01} required value={p[key] || ""} onChange={(event) => change({ [key]: event.target.value === "" ? 0 : Number(event.target.value) })} /></label>;
+  const numberField = (label: string, key: "value" | "minSpend" | "minQty" | "maxQty" | "buyQty" | "rewardQty", min = 0, max?: number) => <label className="percentage-field percentage-discount">{label}<input type="number" aria-label={label} min={min} max={max} step={["minQty", "maxQty", "buyQty", "rewardQty"].includes(key) ? 1 : .01} required value={p[key]} onChange={(event) => change({ [key]: event.target.value === "" ? 0 : Number(event.target.value) })} /></label>;
   const categoryOptions = [...new Map(products.map((product) => product.category.trim()).filter(Boolean).map((category) => [category.toLowerCase(), category])).values()].sort((a, b) => a.localeCompare(b));
   const selectedCategory = p.categoryNames?.[0] || "";
   const buyGet = p.type === "bogo" || p.type === "buy-x-y";

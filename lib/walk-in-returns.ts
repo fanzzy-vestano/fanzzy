@@ -13,7 +13,7 @@ export type ReturnReason = typeof returnReasons[number];
 export type RefundSettlementMethod = "Cash" | "UPI" | "Card";
 export type RefundSettlementStatus = "Pending" | "Completed";
 export type WalkInReturnStatus = "Return Received" | "Rejected";
-export type WalkInRefundStatus = "Refund Pending" | "Refund Completed";
+export type WalkInRefundStatus = "Refund Pending" | "Refund Completed" | "Exchange completed" | "Replacement completed";
 
 export type WalkInOrderItem = {
   name?: string;
@@ -67,6 +67,8 @@ export type WalkInReturnRecord = {
   description: string;
   damaged: boolean;
   refundAmount: number;
+  returnMode?: "Refund" | "Exchange" | "Replacement";
+  exchangeCreditApplied?: number;
   refundMethod: RefundSettlementMethod;
   refundReference: string;
   refundStatus: WalkInRefundStatus;
@@ -105,6 +107,18 @@ export type ReturnOrderSummary = {
   order: WalkInOrder;
   lines: ReturnableOrderLine[];
   returns: WalkInReturnRecord[];
+  terminalRefundAmount?: number;
+  terminalRefundIsFullOrder?: boolean;
+};
+
+type PosTerminalRefundRecord = {
+  id: string;
+  orderId: string;
+  customerName: string;
+  amount: number;
+  paymentMethod: RefundSettlementMethod;
+  reason: string;
+  createdAt: string;
 };
 
 export type ReturnSubmission = {
@@ -120,6 +134,8 @@ export type ReturnSubmission = {
   cashAmount?: unknown;
   staffMember?: unknown;
   clientRequestId?: unknown;
+  returnMode?: unknown;
+  exchangeCreditApplied?: unknown;
 };
 
 type StoreConfig = { supabaseUrl: string; supabaseKey: string };
@@ -127,6 +143,10 @@ type StoreConfig = { supabaseUrl: string; supabaseKey: string };
 const returnsSettingKey = "walk_in_returns";
 const ordersSettingKey = "orders";
 const productDamagesSettingKey = "product_damages";
+const posRefundsSettingKey = () =>
+  process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test" && process.env.NEXT_PUBLIC_FANZZY_DATA_MODE !== "production-snapshot"
+    ? "local_test_pos_refunds"
+    : "pos_refunds";
 
 const headers = (config: StoreConfig) => ({
   apikey: config.supabaseKey,
@@ -224,6 +244,76 @@ export const refundAmountForLineQuantity = (line: ReturnableOrderLine, quantity:
   return (allocatedPaise(alreadyReturned + returnQuantity) - allocatedPaise(alreadyReturned)) / 100;
 };
 
+const readPosTerminalRefunds = (value: unknown): PosTerminalRefundRecord[] =>
+  Array.isArray(value)
+    ? value.flatMap((record): PosTerminalRefundRecord[] => {
+      if (!record || typeof record !== "object") return [];
+      const candidate = record as Partial<PosTerminalRefundRecord>;
+      const amount = Number(candidate.amount);
+      return typeof candidate.id === "string" && /^POS-RFD-[A-Z0-9-]{6,80}$/.test(candidate.id)
+        && typeof candidate.orderId === "string"
+        && typeof candidate.createdAt === "string" && Number.isFinite(Date.parse(candidate.createdAt))
+        && (candidate.paymentMethod === "Cash" || candidate.paymentMethod === "UPI" || candidate.paymentMethod === "Card")
+        && Number.isFinite(amount) && amount > 0
+        ? [{
+            id: candidate.id,
+            orderId: candidate.orderId,
+            customerName: typeof candidate.customerName === "string" ? candidate.customerName : "Walk-in customer",
+            amount,
+            paymentMethod: candidate.paymentMethod,
+            reason: typeof candidate.reason === "string" && candidate.reason.trim() ? candidate.reason.trim() : "POS terminal refund",
+            createdAt: candidate.createdAt,
+          }]
+        : [];
+    })
+    : [];
+
+const terminalRefundsForOrder = (order: WalkInOrder, refunds: PosTerminalRefundRecord[]) =>
+  refunds.filter((record) => normalizeComparable(record.orderId) === normalizeComparable(order.id));
+
+const terminalRefundAmountForOrder = (order: WalkInOrder, refunds: PosTerminalRefundRecord[]) =>
+  terminalRefundsForOrder(order, refunds).reduce((sum, record) => sum + record.amount, 0);
+
+const terminalRefundCoversWholeOrder = (order: WalkInOrder, refunds: PosTerminalRefundRecord[]) =>
+  Math.round(terminalRefundAmountForOrder(order, refunds) * 100) >= Math.round(parseMoneyValue(order.total) * 100);
+
+const terminalRefundReturnRecords = (order: WalkInOrder, refunds: PosTerminalRefundRecord[]): WalkInReturnRecord[] => {
+  if (!terminalRefundCoversWholeOrder(order, refunds)) return [];
+  const source = terminalRefundsForOrder(order, refunds).sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))[0];
+  if (!source) return [];
+  return summarizeReturnableOrder(order).lines.flatMap((line) => line.quantity > 0 ? [{
+    id: `${source.id}-${line.index}`,
+    clientRequestId: `pos-terminal-${source.id}-${line.index}`,
+    orderId: order.id,
+    orderItemId: line.id,
+    orderItemIndex: line.index,
+    productId: line.productId,
+    productName: line.productName,
+    sku: line.sku,
+    variantName: line.variantName,
+    size: line.size,
+    quantity: line.quantity,
+    reason: "Other",
+    description: source.reason,
+    damaged: false,
+    refundAmount: refundAmountForLineQuantity(line, line.quantity),
+    refundMethod: source.paymentMethod,
+    refundReference: "",
+    refundStatus: "Refund Completed",
+    returnStatus: "Return Received",
+    settlementStatus: "Completed",
+    createdAt: source.createdAt,
+    completedAt: source.createdAt,
+    staffMember: "POS terminal",
+    inventoryAdjustment: {
+      adjusted: false,
+      damagedQuantity: 0,
+      restockedQuantity: 0,
+      stockScope: "Recorded at POS terminal",
+    },
+  }] : []);
+};
+
 export const validateReturnSubmission = (
   submission: ReturnSubmission,
   summary: ReturnOrderSummary,
@@ -249,12 +339,21 @@ export const validateReturnSubmission = (
   const settlementStatus = normalizeId(submission.settlementStatus) as RefundSettlementStatus || "Pending";
   if (settlementStatus !== "Pending" && settlementStatus !== "Completed") throw new Error("Select a valid refund status.");
 
+  const requestedReturnMode = normalizeId(submission.returnMode);
+  const returnMode: "Refund" | "Exchange" | "Replacement" = requestedReturnMode === "Exchange" || requestedReturnMode === "Replacement" ? requestedReturnMode : "Refund";
+  const fullRefundAmount = refundAmountForLineQuantity(line, quantity);
+  const exchangeCreditApplied = returnMode === "Refund" ? 0 : Number(submission.exchangeCreditApplied);
+  if (!Number.isFinite(exchangeCreditApplied) || exchangeCreditApplied < 0 || Math.round(exchangeCreditApplied * 100) > Math.round(fullRefundAmount * 100)) {
+    throw new Error("Exchange credit cannot exceed the returned product value.");
+  }
+  if ((returnMode === "Exchange" || returnMode === "Replacement") && Math.round(exchangeCreditApplied * 100) !== Math.round(fullRefundAmount * 100)) {
+    throw new Error(`${returnMode} credit must cover the full returned product value.`);
+  }
+  const refundAmount = Math.max(0, fullRefundAmount - exchangeCreditApplied);
   const refundReference = normalizeId(submission.refundReference);
-  if (refundMethod === "Card" && settlementStatus === "Completed" && !refundReference) {
+  if (refundMethod === "Card" && settlementStatus === "Completed" && refundAmount > 0 && !refundReference) {
     throw new Error("Enter the card refund reference before marking the refund completed.");
   }
-
-  const refundAmount = refundAmountForLineQuantity(line, quantity);
   const cashAmount = Number(submission.cashAmount);
   if (refundMethod === "Cash" && settlementStatus === "Completed" && (!Number.isFinite(cashAmount) || Math.round(cashAmount * 100) < Math.round(refundAmount * 100))) {
     throw new Error("Cash amount handed back must cover the refund amount.");
@@ -269,6 +368,8 @@ export const validateReturnSubmission = (
     refundReference,
     settlementStatus,
     refundAmount,
+    returnMode,
+    exchangeCreditApplied,
     damaged: submission.damaged === true,
     staffMember: normalizeId(submission.staffMember) || "Admin staff",
     clientRequestId: normalizeId(submission.clientRequestId),
@@ -297,6 +398,37 @@ async function writeJsonSetting(config: StoreConfig, key: string, value: unknown
   if (!response.ok) throw new Error(`Could not update ${key}.`);
 }
 
+async function updateOrderReturnStatuses(
+  config: StoreConfig,
+  order: WalkInOrder,
+  statuses: Pick<WalkInOrder, "returnStatus" | "refundStatus">,
+) {
+  const response = await fetch(`${config.supabaseUrl}/rest/v1/rpc/fanzzy_checkout`, {
+    method: "POST",
+    headers: headers(config),
+    body: JSON.stringify({
+      p_action: "patch",
+      p_order_id: "",
+      p_actor: "",
+      p_data: {
+        patches: [{
+          id: order.id,
+          changes: statuses,
+          before: {
+            returnStatus: order.returnStatus || null,
+            refundStatus: order.refundStatus || null,
+          },
+        }],
+      },
+    }),
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { message?: unknown } | null;
+    const message = typeof body?.message === "string" ? body.message : "Could not update the POS sale status.";
+    throw new Error(message);
+  }
+}
+
 export const walkInReturnsConfigFromEnv = (env: NodeJS.ProcessEnv = process.env): StoreConfig => {
   const supabaseUrl = env.NEXT_PUBLIC_SUPABASE_URL?.trim() || env.SUPABASE_URL?.trim() || "";
   const supabaseKey = env.SUPABASE_SERVICE_ROLE_KEY?.trim() || env.SUPABASE_PUBLISHABLE_KEY?.trim() || env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY?.trim() || "";
@@ -307,14 +439,22 @@ export const walkInReturnsConfigFromEnv = (env: NodeJS.ProcessEnv = process.env)
 export async function getWalkInReturnOrder(orderId: string, config = walkInReturnsConfigFromEnv()) {
   const normalizedOrderId = normalizeId(orderId);
   if (!normalizedOrderId || normalizedOrderId.length > 80) throw new Error("Enter a valid order ID.");
-  const [orders, returns] = await Promise.all([
+  const [orders, returns, storedTerminalRefunds] = await Promise.all([
     readJsonSetting<WalkInOrder[]>(config, ordersSettingKey, []),
     readJsonSetting<WalkInReturnRecord[]>(config, returnsSettingKey, []),
+    readJsonSetting<unknown>(config, posRefundsSettingKey(), []),
   ]);
   const order = orders.find((candidate) => normalizeComparable(candidate.id) === normalizeComparable(normalizedOrderId));
   if (!order) return null;
   if (!isPosOrder(order)) throw new Error("Enter a POS sale ID beginning with #FZ-POS-.");
-  return summarizeReturnableOrder(order, returns);
+  const terminalRefunds = readPosTerminalRefunds(storedTerminalRefunds);
+  const terminalRefundAmount = terminalRefundAmountForOrder(order, terminalRefunds);
+  const terminalRefundIsFullOrder = terminalRefundCoversWholeOrder(order, terminalRefunds);
+  return {
+    ...summarizeReturnableOrder(order, [...returns, ...terminalRefundReturnRecords(order, terminalRefunds)]),
+    terminalRefundAmount,
+    terminalRefundIsFullOrder,
+  };
 }
 
 const stockScopeForLine = (line: ReturnableOrderLine) =>
@@ -323,9 +463,10 @@ const stockScopeForLine = (line: ReturnableOrderLine) =>
 export async function processWalkInReturn(submission: ReturnSubmission, config = walkInReturnsConfigFromEnv()) {
   const orderId = normalizeId(submission.orderId);
   const clientRequestId = normalizeId(submission.clientRequestId) || `return-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const [orders, currentReturns] = await Promise.all([
+  const [orders, currentReturns, storedTerminalRefunds] = await Promise.all([
     readJsonSetting<WalkInOrder[]>(config, ordersSettingKey, []),
     readJsonSetting<WalkInReturnRecord[]>(config, returnsSettingKey, []),
+    readJsonSetting<unknown>(config, posRefundsSettingKey(), []),
   ]);
   const existing = currentReturns.find((record) => record.clientRequestId === clientRequestId);
   if (existing) return existing;
@@ -333,7 +474,13 @@ export async function processWalkInReturn(submission: ReturnSubmission, config =
   const orderIndex = orders.findIndex((candidate) => normalizeComparable(candidate.id) === normalizeComparable(orderId));
   if (orderIndex < 0) throw new Error("Order could not be found.");
   if (!isPosOrder(orders[orderIndex])) throw new Error("Only POS sales can be refunded from this workspace.");
-  const summary = summarizeReturnableOrder(orders[orderIndex], currentReturns);
+  const terminalRefunds = readPosTerminalRefunds(storedTerminalRefunds);
+  const terminalRefundAmount = terminalRefundAmountForOrder(orders[orderIndex], terminalRefunds);
+  const terminalRefundIsFullOrder = terminalRefundCoversWholeOrder(orders[orderIndex], terminalRefunds);
+  if (terminalRefundAmount > 0 && !terminalRefundIsFullOrder) {
+    throw new Error("A partial refund was already recorded at the POS terminal. Complete or correct that POS refund before returning products from Admin.");
+  }
+  const summary = summarizeReturnableOrder(orders[orderIndex], [...currentReturns, ...terminalRefundReturnRecords(orders[orderIndex], terminalRefunds)]);
   const validated = validateReturnSubmission({ ...submission, clientRequestId }, summary);
   const now = new Date().toISOString();
   const completed = validated.settlementStatus === "Completed";
@@ -353,9 +500,11 @@ export async function processWalkInReturn(submission: ReturnSubmission, config =
     description: validated.description,
     damaged: validated.damaged,
     refundAmount: validated.refundAmount,
+    returnMode: validated.returnMode,
+    exchangeCreditApplied: validated.exchangeCreditApplied || undefined,
     refundMethod: validated.refundMethod,
     refundReference: validated.refundReference,
-    refundStatus: completed ? "Refund Completed" : "Refund Pending",
+    refundStatus: validated.returnMode === "Exchange" ? "Exchange completed" : validated.returnMode === "Replacement" ? "Replacement completed" : completed ? "Refund Completed" : "Refund Pending",
     returnStatus: "Return Received",
     settlementStatus: validated.settlementStatus,
     createdAt: now,
@@ -423,6 +572,9 @@ export async function processWalkInReturn(submission: ReturnSubmission, config =
     returnStatus: orderReturnedItems >= orderItems ? "Returned" : "Partially returned",
     refundStatus: refundPending ? "Refund pending" : "Refund completed",
   };
-  await writeJsonSetting(config, ordersSettingKey, updatedOrders);
+  await updateOrderReturnStatuses(config, orders[orderIndex], {
+    returnStatus: updatedOrders[orderIndex].returnStatus,
+    refundStatus: updatedOrders[orderIndex].refundStatus,
+  });
   return completedRecord;
 }

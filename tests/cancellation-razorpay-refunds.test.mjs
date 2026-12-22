@@ -95,6 +95,7 @@ function refundModule(orders, options = {}) {
         if (path.startsWith("payments/pay_fixture/refunds")) {
           return { items: options.existingRefund ? [options.existingRefund] : [] };
         }
+        if (path === "balance") return { balance: options.balance ?? 2200, currency: "INR" };
         if (path === "payments/pay_fixture") return capturedPayment;
         throw new Error(`Unexpected read ${path}`);
       },
@@ -111,6 +112,7 @@ function refundModule(orders, options = {}) {
       assert.equal(body.amount, 2200);
       assert.equal(body.notes.fanzzy_order_id, "#FZ-REFUND-01");
       assert.equal(body.notes.fanzzy_cancellation_id, "cancel_fixture");
+      assert.equal(init.headers["x-refund-idempotency"], body.receipt);
       return Response.json({
         id: "rfnd_fixture",
         payment_id: "pay_fixture",
@@ -159,6 +161,21 @@ test("existing deterministic Razorpay refund is recorded without another provide
   assert.equal(result.refundReference, "rfnd_existing");
   assert.equal(writes.length, 1);
   assert.equal(providerReads.some((path) => path.includes("/refunds")), true);
+});
+
+test("insufficient Razorpay balance is explained before a refund is sent", async () => {
+  const orders = [paidOrder()];
+  const { refundService, writes } = refundModule(orders, {
+    balance: 2199,
+    fetch: async () => {
+      throw new Error("A refund must not be sent when the available balance is too low");
+    },
+  });
+  await assert.rejects(
+    () => refundService.issueCancellationRazorpayRefund("#FZ-REFUND-01", "cancel_fixture"),
+    /Test Mode balance is below the ₹22 refund amount/,
+  );
+  assert.equal(writes.length, 0);
 });
 
 test("COD or uncaptured orders are rejected before Razorpay is called", async () => {

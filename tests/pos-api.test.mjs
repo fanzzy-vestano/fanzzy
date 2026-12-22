@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import * as crypto from "node:crypto";
+const { createHmac } = crypto;
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
@@ -60,12 +61,23 @@ test("worker verifies Razorpay proof then uses only the atomic RPC for POS inven
     if (url.endsWith("/rpc/finalize_pos_payment")) return Response.json({ order: { ...pending, paymentStatus: "paid", inventoryAdjusted: true } });
     throw Error("Forbidden legacy write " + url);
   };
-  const server = load("lib/pos-sale-server.ts", { fetch });
-  const worker = load("worker/razorpay-api.ts", { fetch, imports: {
-    "../lib/pos-sale-server": server,
-    "../lib/inventory-adjustment": { adjustOrderInventory: () => { throw Error("Must not write legacy POS stock"); } },
-  } }).default;
   const env = { RAZORPAY_KEY_ID: "LOCAL", RAZORPAY_KEY_SECRET: "LOCAL_SECRET", SUPABASE_URL: "https://db.invalid", SUPABASE_SERVICE_ROLE_KEY: "LOCAL_ROLE" };
+  const server = load("lib/pos-sale-server.ts", { fetch });
+  const policy = { paymentConfigurationError: () => null };
+  const verify = load("app/api/razorpay/verify/route.ts", { fetch, env, imports: {
+    "node:crypto": crypto,
+    "../../../../lib/payment-policy": policy,
+    "../../../../lib/razorpay-payment-sync": { finalizeRazorpayPayment: async payment => (await server.finalizeAtomicPosPayment(payment, { supabaseUrl: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY })).order },
+  } });
+  const unused = { POST: () => { throw Error("Unexpected route"); } };
+  const worker = load("worker/razorpay-api.ts", { fetch, env, imports: {
+    "../app/api/razorpay/verify/route": verify,
+    "../app/api/razorpay/order/route": unused,
+    "../app/api/razorpay/reserve-stock/route": unused,
+    "../app/api/razorpay/release-stock/route": unused,
+    "../lib/payment-policy": policy,
+    "../lib/runtime-safety": { assertLocalTestServerSafety: () => {} },
+  } }).default;
   const signature = createHmac("sha256", env.RAZORPAY_KEY_SECRET).update("order_LOCAL|pay_LOCAL").digest("hex");
   const request = new Request("https://local.invalid/verify", { method: "POST", body: JSON.stringify({ razorpayOrderId: "order_LOCAL", razorpayPaymentId: "pay_LOCAL", razorpaySignature: signature }) });
   const response = await worker.fetch(request, env);

@@ -13,5 +13,9 @@ export const metadata: Metadata = {
 };
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
-  return <AdminInstallProvider>{children}</AdminInstallProvider>;
+  return (
+    <AdminInstallProvider>
+      <div className="admin-redesign">{children}</div>
+    </AdminInstallProvider>
+  );
 }

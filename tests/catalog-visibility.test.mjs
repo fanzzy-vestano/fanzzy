@@ -8,12 +8,13 @@ import { countProductsByCategoryKey } from "../lib/catalog-categories.ts";
 export const products = [
   { sku: "GENERAL", name: "General earrings", category: "Earrings", vendor_id: null, status: "Published", stock: 3, price: 100, compare_at: 300, image: "/general.png" },
   { sku: "LUXURY", name: "General luxury", category: "Rings · LX", status: "Published", stock: 2, price: 500 },
-  { sku: "VENDOR-A", name: "Vendor earrings", category: "Earrings", vendor_id: "a", vendor_status: "Approved", public_vendor_visible: true, status: "Published", stock: 3, price: 50 },
-  { sku: "VENDOR-B", name: "Vendor luxury", category: "Rings · LX", vendor_id: "b", vendor_status: "Approved", public_vendor_visible: true, status: "Published", stock: 4, price: 60 },
+  { sku: "VENDOR-A", name: "Vendor earrings", category: "Earrings", vendor_id: "a", vendor_status: "Approved", public_vendor_visible: true, customer_visible: true, status: "Published", stock: 3, price: 50 },
+  { sku: "VENDOR-B", name: "Vendor luxury", category: "Rings · LX", vendor_id: "b", vendor_status: "Approved", public_vendor_visible: true, customer_visible: true, status: "Published", stock: 4, price: 60 },
   { sku: "DRAFT", name: "Draft", category: "Earrings", status: "Draft", stock: 3, price: 20 },
+  { sku: "HIDDEN", name: "Hidden catalog product", category: "Earrings", status: "Published", customer_visible: false, stock: 3, price: 20 },
   { sku: "SOLD", name: "Sold out earrings", category: "Earrings", status: "Low stock", stock: 0, price: 80 },
-  { sku: "VENDOR-DRAFT", vendor_id: "a", vendor_status: "Approved", public_vendor_visible: true, status: "Draft" },
-  { sku: "PENDING", vendor_id: "a", vendor_status: "Pending Approval", public_vendor_visible: true, status: "Published" },
+  { sku: "VENDOR-DRAFT", vendor_id: "a", vendor_status: "Approved", public_vendor_visible: true, customer_visible: true, status: "Draft" },
+  { sku: "PENDING", vendor_id: "a", vendor_status: "Pending Approval", public_vendor_visible: true, customer_visible: true, status: "Published" },
 ];
 const skus = (rows) => rows.map((row) => row.sku);
 
@@ -40,6 +41,14 @@ test("vendor scopes preserve approved sold-out items and isolate owners", () => 
 test("mapped caches use ownership and draft status, never names or category names", () => {
   const rows = products.map((row) => ({ ...row, vendor_id: undefined, vendorId: row.vendor_id }));
   assert.deepEqual(skus(filterCatalogProducts(rows, "general")), ["GENERAL", "LUXURY", "SOLD"]);
+});
+
+test("customer visibility hides a product without changing its inventory record", () => {
+  const hidden = products.find((product) => product.sku === "HIDDEN");
+  assert.ok(hidden);
+  assert.equal(filterCatalogProducts([hidden], "all")[0], hidden);
+  assert.deepEqual(filterCatalogProducts([hidden], "general"), []);
+  assert.equal(hidden.stock, 3);
 });
 
 test("actual public vendor handlers retain cards and query only the selected vendor's eligible products", async () => {

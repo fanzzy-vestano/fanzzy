@@ -27,6 +27,9 @@ export type StoredOrder = {
   pickupHubPlace?: string;
   paymentStatus?: "pending" | "paid" | "cod_pending" | "cod_collected";
   paymentMethod?: "online" | "cod";
+  posPaymentMethod?: "Cash" | "UPI" | "Card" | "Split";
+  posSplitPayment?: { cash: number; upi: number };
+  posSale?: boolean;
   codCharge?: number;
   razorpayOrderId?: string;
   razorpayPaymentId?: string;

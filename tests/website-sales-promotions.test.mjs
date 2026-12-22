@@ -37,6 +37,20 @@ test("online percentage discount agrees between cart and server and rejects tamp
   for (const patch of [{ total: "₹1" }, { promotionDiscount: 100 }, { shippingTotal: 0 }, { items: [{ productId: "A", quantity: 2, price: "₹1" }] }]) assert.throws(() => validate(order(patch), [product], settings([p])));
 });
 
+test("zero-priced catalog products cannot be checked out", () => {
+  const zeroPricedProduct = { sku: "NO-PRICE", price: 0 };
+  const zeroPricedOrder = order({
+    items: [{ productId: "NO-PRICE", quantity: 1, price: "₹0" }],
+    promotionDiscount: 0,
+    total: "₹30",
+  });
+
+  assert.throws(
+    () => validate(zeroPricedOrder, [zeroPricedProduct], settings([])),
+    /no selling price/i,
+  );
+});
+
 test("category discounts agree on product cards, cart and trusted checkout categories", () => {
   const p = offer("category", { categoryNames: ["Anklets"], value: 25 });
   const now = new Date("2026-10-28T09:45:00Z");

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildPublicCatalogResponse, PUBLIC_CATALOG_VERSION } from "../lib/catalog/public-catalog-mapper.ts";
+import { productDisplayPrice } from "../lib/catalog/product-display-price.mjs";
+import { authoritativeRecords, dataCacheKey } from "../lib/catalog/data-cache-key.ts";
 
 const baseInput = () => ({
   generatedAt: "2026-10-10T00:00:00.000Z",
@@ -54,6 +56,7 @@ const baseInput = () => ({
     { sku: "LOW-1", name: "Low Stock Item", category: "Earrings", stock: 1, price: 500, status: "Low stock" },
     { sku: "SOLD-1", name: "Sold Out Item", category: "Earrings", stock: 0, price: 500, status: "Published" },
     { sku: "DRAFT-1", name: "Draft Hidden", category: "Earrings", stock: 4, price: 1000, status: "Draft" },
+    { sku: "DISABLED-1", name: "Customer-hidden product", category: "Earrings", stock: 4, price: 1000, status: "Published", customer_visible: false },
     { sku: "LST-AUR-01", name: "Aurora Drop Earrings", category: "Earrings", stock: 4, price: 1000, status: "Published" },
     { sku: "VENDOR-1", name: "Vendor Public Item", category: "Vendor Secret", stock: 3, price: 700, status: "Published", vendor_id: "vendor-public", vendor_status: "Approved", public_vendor_visible: true, vendor_rejection_reason: "PRIVATE-REJECTION" },
     { sku: "VENDOR-2", name: "Vendor Hidden Store Item", category: "Vendor Secret", stock: 3, price: 700, status: "Published", vendor_id: "vendor-hidden", vendor_status: "Approved", public_vendor_visible: true },
@@ -102,7 +105,7 @@ test("builds the stable public catalog response shape", () => {
   assert.ok(result.meta.unresolved.some((item) => /Invoice display names/i.test(item)));
 });
 
-test("filters draft, demo, hidden vendor, pending, rejected, and private vendor products", () => {
+test("filters draft, customer-hidden, demo, hidden vendor, pending, rejected, and private vendor products", () => {
   const result = buildPublicCatalogResponse(baseInput());
   const skus = result.products.map((product) => product.sku);
 
@@ -111,6 +114,7 @@ test("filters draft, demo, hidden vendor, pending, rejected, and private vendor 
   assert.ok(skus.includes("SOLD-1"));
   assert.ok(skus.includes("VENDOR-1"));
   assert.ok(!skus.includes("DRAFT-1"));
+  assert.ok(!skus.includes("DISABLED-1"));
   assert.ok(!skus.includes("LST-AUR-01"));
   assert.ok(!skus.includes("VENDOR-2"));
   assert.ok(!skus.includes("VENDOR-3"));
@@ -136,14 +140,47 @@ test("maps variants, sizes, size stock, image adjustments, and stored/display pr
 
   assert.equal(product.price, 1000);
   assert.equal(product.storedCompareAt, 1999);
-  assert.equal(product.displayDiscountPercent, 57);
-  assert.equal(product.displayCompareAt, 2324);
+  assert.equal(product.displayDiscountPercent, 50);
+  assert.equal(product.displayCompareAt, 1999);
   assert.equal(product.variantType, "size");
   assert.deepEqual(product.sizes, ["6", "7"]);
   assert.deepEqual(product.sizeStock, { "6": 0, "7": 1 });
   assert.equal(product.variants.length, 2);
   assert.deepEqual(product.images.adjustments, { zoom: 2, x: 50, y: -50, rotate: 180 });
   assert.deepEqual(product.variants[0].adjustments, { zoom: 2, x: 50, y: 50, rotate: 180 });
+});
+
+test("MRP display uses the stored comparison price and never invents a discount", () => {
+  assert.deepEqual(productDisplayPrice(750, 1000), { compareAt: 1000, discountPercent: 25, hasDiscount: true });
+  assert.deepEqual(productDisplayPrice(750, null), { compareAt: 750, discountPercent: 0, hasDiscount: false });
+  assert.deepEqual(productDisplayPrice(750, 500), { compareAt: 750, discountPercent: 0, hasDiscount: false });
+  assert.deepEqual(productDisplayPrice(0, 1000), { compareAt: 0, discountPercent: 0, hasDiscount: false });
+  const input = baseInput();
+  input.products[0].compare_at = null;
+  const product = buildPublicCatalogResponse(input).products.find((item) => item.sku === "PUB-1");
+  assert.equal(product.displayCompareAt, product.price);
+  assert.equal(product.displayDiscountPercent, 0);
+  assert.equal(product.badges.discountPercent, 0);
+});
+
+test("browser recovery caches are isolated by data source without deleting legacy keys", () => {
+  const fixture = { environment: "local-test", mode: "test-fixtures", supabaseUrl: "http://127.0.0.1:3010/local-db" };
+  const snapshot = { ...fixture, mode: "production-snapshot" };
+  const otherApi = { ...fixture, siteApiUrl: "https://example.test" };
+  const productKey = dataCacheKey("fanzzy-products", fixture);
+  assert.equal(productKey, dataCacheKey("fanzzy-products", fixture));
+  assert.notEqual(productKey, dataCacheKey("fanzzy-products", snapshot));
+  assert.notEqual(productKey, dataCacheKey("fanzzy-products", otherApi));
+  assert.notEqual(productKey, dataCacheKey("fanzzy-orders", fixture));
+  assert.notEqual(productKey, dataCacheKey("fanzzy-product-variants", fixture));
+  assert.notEqual(productKey, "fanzzy-products");
+});
+
+test("a successful server read, including an empty result, replaces cached records", () => {
+  const cached = [{ id: "QA-CACHED" }];
+  assert.deepEqual(authoritativeRecords({ data: [], error: null }, cached), []);
+  assert.deepEqual(authoritativeRecords({ data: [{ id: "QA-SERVER" }], error: null }, cached), [{ id: "QA-SERVER" }]);
+  assert.deepEqual(authoritativeRecords({ data: null, error: new Error("offline") }, cached), cached);
 });
 
 test("maps only public vendor fields and product vendor relationships", () => {

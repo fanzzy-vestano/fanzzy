@@ -31,5 +31,12 @@ await readFile(join(staging, "index.html"), "utf8");
 await readFile(join(staging, "admin", "index.html"), "utf8");
 await readFile(join(staging, "404.html"), "utf8");
 await rm(published, { recursive: true, force: true });
-await rename(staging, published);
+try {
+  await rename(staging, published);
+} catch (error) {
+  if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code)) throw error;
+  // Windows can hold a directory handle briefly after deletion. Copying the
+  // fully checked staging tree still leaves a complete local export.
+  await cp(staging, published, { recursive: true });
+}
 console.log("GitHub Pages export prepared in docs/.");

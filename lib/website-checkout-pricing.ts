@@ -23,6 +23,7 @@ export function validateWebsitePricing(order: StoredOrder, products: PublicCatal
   for (const item of items) {
     const product = products.find((row) => normalize(row.sku) === normalize(item.productId));
     if (!product || !Number.isSafeInteger(item.quantity) || item.quantity < 1 || item.quantity > 1000) throw new Error("Checkout product is unavailable.");
+    if (!Number.isFinite(product.price) || product.price <= 0) throw new Error("Checkout product has no selling price.");
     item.productId = product.sku;
     if (!item.promotion && cents(item.price) !== Math.round(product.price * 100)) throw new Error("Checkout price changed.");
     if (item.promotion) {

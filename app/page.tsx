@@ -1,8 +1,13 @@
 "use client";
+import { browserLocalStorage, browserSessionStorage } from "../lib/browser-storage";
+
 
 /* eslint-disable react-hooks/set-state-in-effect, react/no-unescaped-entities */
 
 import { filterCatalogProducts } from "../lib/catalog/catalog-visibility";
+import { productDisplayPrice } from "../lib/catalog/product-display-price.mjs";
+import { dataCacheKey } from "../lib/catalog/data-cache-key";
+import { createCatalogRefreshQueue, withCatalogTimeout } from "../lib/catalog/refresh-queue";
 
 import {
   memo,
@@ -41,13 +46,17 @@ import {
   type CatalogAgent,
   type CatalogCategorySection,
   type ProductVariantType,
+  uploadStoreImage,
 } from "../lib/supabase/catalog";
 import { isGenericLuxuryCategoryName } from "../lib/catalog-categories";
 import { storefrontImageProps } from "../lib/storefront-images";
+import { offlineCategoryImage } from "../lib/offline-category-image";
 import {
+  CUSTOMER_SMS_COUNTRIES,
   clearCustomerAuthTokens,
   clearPendingCustomerAuthToken,
   customerAuthRequest,
+  formatCustomerSmsPhone,
   readStoredCustomerAuthUser,
   saveCustomerAuthTokens,
   saveCustomerAuthUser,
@@ -121,6 +130,15 @@ type StorefrontVendor = {
   description?: string;
   featured: boolean;
 };
+type StorefrontMerchCollection = {
+  id: string;
+  name: string;
+  status: "Live" | "Draft" | "Scheduled";
+  scheduledAt?: string;
+  coverImage?: string;
+  productSkus: string[];
+  featured: boolean;
+};
 type ImageAdjustments = { zoom: number; x: number; y: number; rotate: number };
 type ProductVariant = {
   name: string;
@@ -154,8 +172,89 @@ type PaymentSettings = {
   provider: string;
   codCharge: number;
 };
-type RefundRequestStatus = "Requested" | "Approved" | "Rejected" | "Refunded";
+type RefundRequestStatus = "Requested" | "Approved" | "Rejected" | "Refunded" | "Delivered";
+type ReturnRequestKind = "Return" | "Exchange";
 type RequestedReturnItem = { orderItemId: string; quantity: number };
+const exchangeReasons = [
+  "Size too small",
+  "Size too large",
+  "Wrong product received",
+  "Damaged product",
+] as const;
+type ExchangeReason = (typeof exchangeReasons)[number];
+type ExchangeReplacement = {
+  key: string;
+  productId: string;
+  productName: string;
+  variantName: string;
+  size: string;
+  image: string;
+  stock: number;
+};
+type ExchangeRequestDetails = {
+  reason: ExchangeReason;
+  reasonNote?: string;
+  replacement?: ExchangeReplacement;
+  evidenceImages?: string[];
+};
+type ExchangeShipment = {
+  status: "pending" | "created" | "failed";
+  awb?: string;
+  trackingUrl?: string;
+  liveStatus?: string;
+  liveStatusType?: string;
+  liveStatusDate?: string;
+  liveLocation?: string;
+  lastTrackedAt?: string;
+  error?: string;
+};
+const parseExchangeRequestDetails = (value: unknown): ExchangeRequestDetails | undefined => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const details = value as Partial<ExchangeRequestDetails>;
+  const reason = exchangeReasons.find((item) => item === details.reason);
+  if (!reason) return undefined;
+  const replacement = details.replacement && typeof details.replacement === "object"
+    && typeof details.replacement.key === "string"
+    && typeof details.replacement.productId === "string"
+    && typeof details.replacement.productName === "string"
+    ? {
+      key: details.replacement.key,
+      productId: details.replacement.productId,
+      productName: details.replacement.productName,
+      variantName: typeof details.replacement.variantName === "string" ? details.replacement.variantName : "",
+      size: typeof details.replacement.size === "string" ? details.replacement.size : "",
+      image: typeof details.replacement.image === "string" ? details.replacement.image : "",
+      stock: Math.max(0, Math.floor(Number(details.replacement.stock) || 0)),
+    }
+    : undefined;
+  return {
+    reason,
+    reasonNote: typeof details.reasonNote === "string" ? details.reasonNote : undefined,
+    replacement,
+    evidenceImages: Array.isArray(details.evidenceImages)
+      ? details.evidenceImages.filter((image): image is string => typeof image === "string" && image.trim().length > 0).slice(0, 3)
+      : undefined,
+  };
+};
+const parseExchangeShipment = (value: unknown): ExchangeShipment | undefined => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const shipment = value as Partial<ExchangeShipment>;
+  const status = shipment.status === "pending" || shipment.status === "created" || shipment.status === "failed"
+    ? shipment.status
+    : undefined;
+  if (!status) return undefined;
+  return {
+    status,
+    awb: typeof shipment.awb === "string" && shipment.awb.trim() ? shipment.awb.trim() : undefined,
+    trackingUrl: typeof shipment.trackingUrl === "string" && shipment.trackingUrl.trim() ? shipment.trackingUrl.trim() : undefined,
+    liveStatus: typeof shipment.liveStatus === "string" && shipment.liveStatus.trim() ? shipment.liveStatus.trim() : undefined,
+    liveStatusType: typeof shipment.liveStatusType === "string" && shipment.liveStatusType.trim() ? shipment.liveStatusType.trim() : undefined,
+    liveStatusDate: typeof shipment.liveStatusDate === "string" && shipment.liveStatusDate.trim() ? shipment.liveStatusDate.trim() : undefined,
+    liveLocation: typeof shipment.liveLocation === "string" && shipment.liveLocation.trim() ? shipment.liveLocation.trim() : undefined,
+    lastTrackedAt: typeof shipment.lastTrackedAt === "string" && shipment.lastTrackedAt.trim() ? shipment.lastTrackedAt.trim() : undefined,
+    error: typeof shipment.error === "string" && shipment.error.trim() ? shipment.error.trim() : undefined,
+  };
+};
 type RefundRequest = {
   id: string;
   orderId: string;
@@ -164,11 +263,14 @@ type RefundRequest = {
   phone: string;
   amount: string;
   status: RefundRequestStatus;
+  requestType: ReturnRequestKind;
   reason: string;
   createdAt: string;
   updatedAt?: string;
   requestedItemIds?: string[];
   requestedItems?: RequestedReturnItem[];
+  exchangeDetails?: ExchangeRequestDetails;
+  exchangeShipment?: ExchangeShipment;
 };
 type MarketingRecord = {
   kind: "Campaign" | "Coupon" | "Newsletter";
@@ -310,7 +412,7 @@ const readOverlayProduct = (): Product | null => {
   );
   if (!productId) return null;
   try {
-    const stored = window.sessionStorage.getItem("fanzzy-overlay-product");
+    const stored = browserSessionStorage.getItem("fanzzy-overlay-product");
     const product = stored
       ? normalizeStoredProduct(JSON.parse(stored), 0)
       : null;
@@ -361,6 +463,64 @@ const categoryImageFallbacks: Record<string, string> = {
 const categoryImageFallback = (name: string, index: number) =>
   categoryImageFallbacks[name.trim().toLowerCase()] ||
   Object.values(categoryImageFallbacks)[index % 4];
+const collectionProductSkus = (value: unknown) =>
+  Array.from(new Set(
+    (Array.isArray(value) ? value : [])
+      .map((sku) => String(sku || "").trim())
+      .filter(Boolean),
+  ));
+const collectionScheduledTimestamp = (value: unknown) => {
+  const timestamp = Date.parse(typeof value === "string" ? value : "");
+  return Number.isFinite(timestamp) ? timestamp : null;
+};
+const parseLiveMerchCollections = (value: string | null): StorefrontMerchCollection[] => {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((record, index) => {
+      if (!record || typeof record !== "object" || Array.isArray(record)) return [];
+      const source = record as Record<string, unknown>;
+      const id = String(source.id || `collection-${index}`).trim();
+      const name = String(source.name || "").trim();
+      const status: StorefrontMerchCollection["status"] = source.status === "Live" || source.status === "Scheduled" ? source.status : "Draft";
+      const scheduledAt = typeof source.scheduledAt === "string" ? source.scheduledAt : undefined;
+      const coverImage = typeof source.coverImage === "string" && source.coverImage.trim() ? source.coverImage : undefined;
+      const scheduledTimestamp = collectionScheduledTimestamp(scheduledAt);
+      const isPublished = status === "Live" || (status === "Scheduled" && scheduledTimestamp !== null && scheduledTimestamp <= Date.now());
+      if (!id || !name || !isPublished) return [];
+      return [{
+        id,
+        name,
+        status: "Live" as const,
+        scheduledAt,
+        coverImage,
+        productSkus: collectionProductSkus(source.productSkus),
+        featured: source.featured === true,
+      }];
+    }).sort((left, right) => Number(right.featured) - Number(left.featured) || left.name.localeCompare(right.name));
+  } catch {
+    return [];
+  }
+};
+const nextScheduledCollectionPublicationAt = (value: string | null) => {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    const now = Date.now();
+    return parsed.reduce<number | null>((next, record) => {
+      if (!record || typeof record !== "object" || Array.isArray(record)) return next;
+      const source = record as Record<string, unknown>;
+      if (source.status !== "Scheduled") return next;
+      const timestamp = collectionScheduledTimestamp(source.scheduledAt);
+      if (timestamp === null || timestamp <= now) return next;
+      return next === null || timestamp < next ? timestamp : next;
+    }, null);
+  } catch {
+    return null;
+  }
+};
 const categoryFilterKey = (name: string) =>
   name
     .replace(/\s*·\s*lx\s*$/i, "")
@@ -494,15 +654,14 @@ const matchesCatalogCategory = (
 const persistStorefrontProductCache = (catalog: Product[]) => {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem("fanzzy-products", JSON.stringify(catalog));
-    return;
+    if (browserLocalStorage.setItem(dataCacheKey("fanzzy-products"), JSON.stringify(catalog))) return;
   } catch {
     // Large data-URL images can exceed localStorage in a test browser. Keep
     // the complete product list cached while dropping only those heavy blobs.
   }
   try {
-    window.localStorage.setItem(
-      "fanzzy-products",
+    browserLocalStorage.setItem(
+      dataCacheKey("fanzzy-products"),
       JSON.stringify(
         catalog.map((product) => ({
           ...product,
@@ -641,37 +800,14 @@ const getProductSetting = <T,>(
   )?.[1];
 };
 const getCustomerPrice = (product: Pick<Product, "price">) => product.price;
-const getProductDiscountPercent = (
-  product: Pick<Product, "id" | "sku" | "price">,
-) => {
-  const salePrice = Number(product.price);
-  if (!Number.isFinite(salePrice) || salePrice <= 0) return 0;
-  const key = normalizeProductKey(product.id || product.sku);
-  const maxExclusive = salePrice < 100 ? 9 : 10;
-  const hash = Array.from(key).reduce(
-    (total, character) => (total * 31 + character.charCodeAt(0)) % maxExclusive,
-    0,
-  );
-  return (salePrice < 100 ? 68 : 51) + hash;
+const hasSellablePrice = (product: Pick<Product, "price">) => {
+  const price = Number(product.price);
+  return Number.isFinite(price) && price > 0;
 };
-const getComparePrice = (product: Pick<Product, "id" | "sku" | "price">) => {
-  const salePrice = Number(product.price);
-  const discount = getProductDiscountPercent(product);
-  if (!Number.isFinite(salePrice) || salePrice <= 0 || discount <= 0)
-    return salePrice;
-  const idealMrp = Math.max(
-    salePrice + 1,
-    Math.ceil(salePrice / (1 - discount / 100)),
-  );
-  for (
-    let mrp = Math.max(salePrice + 1, idealMrp - 2);
-    mrp <= idealMrp + 2;
-    mrp += 1
-  ) {
-    if (Math.round(((mrp - salePrice) / mrp) * 100) === discount) return mrp;
-  }
-  return idealMrp;
-};
+const getProductDiscountPercent = (product: Pick<Product, "price" | "compareAt">) =>
+  productDisplayPrice(product.price, product.compareAt).discountPercent;
+const getComparePrice = (product: Pick<Product, "price" | "compareAt">) =>
+  productDisplayPrice(product.price, product.compareAt).compareAt;
 const getProductVariantType = (
   product: Pick<Product, "variantType" | "sizes" | "sizeStock" | "variants">,
 ): ProductVariantType =>
@@ -822,17 +958,52 @@ const overlayHistoryUrl = (layers: string[], productId?: string) => {
   else url.searchParams.delete("fanzzy-product");
   return url.href;
 };
+let cancelOverlayScrollRestore: (() => void) | undefined;
 const restoreOverlayScrollPosition = (scrollY: number) => {
-  const restore = () =>
+  cancelOverlayScrollRestore?.();
+  let frame = 0;
+  let cancelled = false;
+  let attempts = 0;
+  const cancel = () => {
+    cancelled = true;
+    window.cancelAnimationFrame(frame);
+    for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) window.removeEventListener(type, cancel, true);
+    if (cancelOverlayScrollRestore === cancel) cancelOverlayScrollRestore = undefined;
+  };
+  const restore = () => {
+    if (cancelled) return;
     window.scrollTo({ left: window.scrollX, top: scrollY, behavior: "instant" });
-
-  // The router observes replaceState asynchronously and can otherwise scroll
-  // the listing to the URL's top anchor after an overlay closes.
+    attempts += 1;
+    // Cover the router's deferred scroll, but never override user navigation.
+    if (attempts < 3) frame = window.requestAnimationFrame(restore);
+    else cancel();
+  };
+  cancelOverlayScrollRestore = cancel;
+  for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) window.addEventListener(type, cancel, true);
   restore();
-  window.requestAnimationFrame(() => {
-    restore();
-    window.requestAnimationFrame(restore);
+};
+const scrollToPageAnchor = (
+  event: { preventDefault: () => void },
+  id: string,
+) => {
+  event.preventDefault();
+  cancelOverlayScrollRestore?.();
+  const target = document.getElementById(id);
+  if (!target) return;
+
+  // Fragment navigation is interpreted as an app navigation in this runtime,
+  // which can reload the storefront instead of moving within the page.
+  // Keep the semantic href for no-JavaScript clients, while handling clicks
+  // against the already-mounted storefront.
+  const root = document.documentElement;
+  const previousScrollBehavior = root.style.scrollBehavior;
+  root.style.scrollBehavior = "auto";
+  window.scrollTo({
+    left: 0,
+    top: target.getBoundingClientRect().top + window.scrollY,
+    behavior: "instant",
   });
+  root.style.scrollBehavior = previousScrollBehavior;
 };
 const blockedHeroImage = "photo-1599643478518-a784e5dc4c8f";
 const initialHeroSlides: string[] = [];
@@ -1057,7 +1228,6 @@ const getBogoOfferLabel = (campaign: MarketingRecord | null) => {
   const { buy, get } = getBogoQuantities(campaign);
   return `Buy ${buy} Get ${get}`;
 };
-const localProductVariantsKey = "fanzzy-product-variants";
 const checkoutAfterAuthKey = "fanzzy-checkout-after-auth";
 const ordersAfterAuthKey = "fanzzy-orders-after-auth";
 const cartStorageKey = (userId: string) => `fanzzy-cart:${userId}`;
@@ -1245,6 +1415,9 @@ const ProductCard = memo(
     onImageZoom: () => void;
   }) {
     const isOutOfStock = isProductOutOfStock(product);
+    const priceAvailable = hasSellablePrice(product);
+    const isUnavailable = isOutOfStock || !priceAvailable;
+    const unavailableLabel = priceAvailable ? "Sold out" : "Price unavailable";
     const discountPercent = itemOffer.name ? itemOffer.discountPercent : getProductDiscountPercent(product);
     const [touchImageRevealed, setTouchImageRevealed] = useState(false);
     const suppressNextImageClick = useRef(false);
@@ -1292,7 +1465,7 @@ const ProductCard = memo(
               className={`product-image product-image-zoom primary-image ${isOutOfStock ? "stock-out-image" : ""}`}
               loading="lazy"
               decoding="async"
-              src={product.image}
+              src={product.image || undefined}
               alt={product.name}
               style={imageAdjustmentStyle(product.imageAdjustments)}
               onKeyDown={(event) => {
@@ -1307,12 +1480,12 @@ const ProductCard = memo(
               loading="lazy"
               decoding="async"
               fetchPriority="low"
-              src={product.hoverImage}
+              src={product.hoverImage || undefined}
               alt=""
               aria-hidden="true"
             />
           </div>
-          <span className="product-discount-badge">{discountPercent}% off</span>
+          {discountPercent > 0 && <span className="product-discount-badge">{discountPercent}% off</span>}
           {isLuxury && (
             <span className="luxury-product-label">Premium edit</span>
           )}
@@ -1331,7 +1504,7 @@ const ProductCard = memo(
               Only 1 available
             </span>
           )}
-          {isOutOfStock && <span className="stock-out-overlay">Sold out</span>}
+          {isUnavailable && <span className="stock-out-overlay">{unavailableLabel}</span>}
           <button
             className={`wishlist-button ${wished ? "is-wished" : ""}`}
             onClick={onWishlist}
@@ -1364,7 +1537,7 @@ const ProductCard = memo(
               </a>
             )}
           </div>
-          {cartQuantity > 0 ? (
+          {cartQuantity > 0 && priceAvailable ? (
             <div className="product-cart-control is-added">
               <button
                 type="button"
@@ -1387,14 +1560,14 @@ const ProductCard = memo(
               className="add-to-cart-button"
               type="button"
               onClick={onAdd}
-              disabled={isOutOfStock}
+              disabled={isUnavailable}
               aria-label={
-                isOutOfStock
-                  ? `${product.name} is sold out`
+                isUnavailable
+                  ? `${product.name} is ${unavailableLabel.toLowerCase()}`
                   : `Add ${product.name} to cart`
               }
             >
-              Add to cart
+              {priceAvailable ? "Add to cart" : "Price unavailable"}
             </button>
           )}
         </div>
@@ -1426,8 +1599,11 @@ const ProductCard = memo(
           </button>
         ) : null}
         <div className="price-row">
-          <span>{formatINR(itemOffer.price)}</span>
-          <del>{formatINR(itemOffer.name ? product.price : getComparePrice(product))}</del>
+          {priceAvailable ? <>
+            <span>{formatINR(itemOffer.price)}</span>
+            {(itemOffer.name ? product.price : getComparePrice(product)) > itemOffer.price &&
+              <del>{formatINR(itemOffer.name ? product.price : getComparePrice(product))}</del>}
+          </> : <span>Price unavailable</span>}
         </div>
         {itemOffer.name && <p className="coupon-success">{itemOffer.name} · Applied at checkout</p>}
       </article>
@@ -1452,6 +1628,7 @@ export default function Home() {
     [catalogProducts],
   );
   const [catalogLoading, setCatalogLoading] = useState(true);
+  const [catalogLoadFailed, setCatalogLoadFailed] = useState(false);
   const [categoryRecords, setCategories] = useState(defaultCategories);
   const [vendorCategoryNames, setVendorCategoryNames] = useState<string[]>([]);
   // Product counts can update later without holding up category images.
@@ -1465,6 +1642,8 @@ export default function Home() {
     [categoryRecords, products, vendorCategoryNames],
   );
   const [vendors, setVendors] = useState<StorefrontVendor[]>([]);
+  const [merchCollections, setMerchCollections] = useState<StorefrontMerchCollection[]>([]);
+  const [activeMerchCollectionId, setActiveMerchCollectionId] = useState<string | null>(null);
   const [activeCategory, setActiveCategory] = useState("All pieces");
   const [activeCategorySection, setActiveCategorySection] = useState<
     CatalogCategorySection | "all"
@@ -1502,9 +1681,15 @@ export default function Home() {
   );
   const [returnSelectionOrder, setReturnSelectionOrder] =
     useState<CustomerOrder | null>(null);
+  const [returnRequestType, setReturnRequestType] =
+    useState<ReturnRequestKind>("Return");
   const [returnItemQuantities, setReturnItemQuantities] = useState<
     Record<string, string>
   >({});
+  const [exchangeReason, setExchangeReason] = useState<ExchangeReason | "">("");
+  const [exchangeReplacement, setExchangeReplacement] = useState<ExchangeReplacement | null>(null);
+  const [exchangeEvidenceFiles, setExchangeEvidenceFiles] = useState<File[]>([]);
+  const [exchangeEvidenceError, setExchangeEvidenceError] = useState("");
   const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(
     null,
   );
@@ -1532,9 +1717,13 @@ export default function Home() {
   const [authLoading, setAuthLoading] = useState(false);
   const [authMessage, setAuthMessage] = useState("");
   const [authPhone, setAuthPhone] = useState("");
+  const [authCountry, setAuthCountry] = useState<(typeof CUSTOMER_SMS_COUNTRIES)[number]["country"]>("IN");
   const [authOtp, setAuthOtp] = useState("");
   const [otpSent, setOtpSent] = useState(false);
   const [otpCooldown, setOtpCooldown] = useState(0);
+  const [otpCaptcha, setOtpCaptcha] = useState<{ token: string; image: string; expiresAt: number; verified: boolean } | null>(null);
+  const [otpCaptchaAnswer, setOtpCaptchaAnswer] = useState("");
+  const [otpCaptchaError, setOtpCaptchaError] = useState("");
   const [authJustVerified, setAuthJustVerified] = useState(false);
   // Browser storage is restored after hydration so the server and the first
   // client render produce identical markup.
@@ -1557,6 +1746,19 @@ export default function Home() {
   const [couponInput, setCouponInput] = useState("");
   const [onlineSalesPromotions, setOnlineSalesPromotions] = useState<SalesPromotion[]>([]);
   const [salesCouponCode, setSalesCouponCode] = useState("");
+  // Keep the validated code separate from the coupon input. An agent coupon
+  // does not always create a sales-promotion record, so its code must still
+  // travel with the order when checkout is confirmed.
+  const [checkoutCouponCode, setCheckoutCouponCode] = useState("");
+  // State updates are asynchronous. The checkout action may run immediately
+  // after Apply, so keep the validated code in a ref as the source of truth
+  // for the order request as well as showing it in state.
+  const checkoutCouponCodeRef = useRef("");
+  const setValidatedCheckoutCouponCode = (value: string) => {
+    const code = normalizeCouponCode(value);
+    checkoutCouponCodeRef.current = code;
+    setCheckoutCouponCode(code);
+  };
   const [firstPurchaseEligible, setFirstPurchaseEligible] = useState(false);
   const [onlineOffersReady, setOnlineOffersReady] = useState(false);
   const [onlineOfferTime, setOnlineOfferTime] = useState(() => new Date());
@@ -1570,9 +1772,9 @@ export default function Home() {
   const [promotionalOffers, setPromotionalOffers] = useState<PromotionOffer[]>(
     [],
   );
-  const [quickProduct, setQuickProduct] = useState<Product | null>(() =>
-    readOverlayProduct(),
-  );
+  // Restore saved/URL previews after mount so server and first client markup
+  // agree. The URL restoration effect below also handles cached products.
+  const [quickProduct, setQuickProduct] = useState<Product | null>(null);
   const [quickProductImageOverride, setQuickProductImageOverride] = useState<
     string | null
   >(null);
@@ -1587,6 +1789,7 @@ export default function Home() {
   const overlayClosedFromBack = useRef(false);
   const overlayLastBackUrl = useRef<string | null>(null);
   const quickProductCloseRequested = useRef(false);
+  const quickSelectionProductKey = useRef<string | null>(null);
   const requestedProductSelection = useRef<{
     variantName?: string;
     size?: string;
@@ -1658,6 +1861,7 @@ export default function Home() {
       // orders, or the assistant). This leaves exactly one Back step: product
       // view → the actual page underneath, without briefly showing that drawer.
       quickProductCloseRequested.current = false;
+      quickSelectionProductKey.current = null;
       setSearchOpen(false);
       setAssistantOpen(false);
       setSavedOpen(false);
@@ -1762,17 +1966,31 @@ export default function Home() {
   }, [otpCooldown]);
 
   useEffect(() => {
+    if (!otpCaptcha) return;
+    const delay = Number.isFinite(otpCaptcha.expiresAt)
+      ? Math.max(0, otpCaptcha.expiresAt - Date.now())
+      : 0;
+    const timer = window.setTimeout(() => {
+      setOtpCaptcha(null);
+      setOtpCaptchaAnswer("");
+      setOtpCaptchaError("");
+      setAuthMessage((current) => current === "Please enter and verify the CAPTCHA to resend the OTP." ? "" : current);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [otpCaptcha]);
+
+  useEffect(() => {
     let active = true;
     const loadDeliveryCharge = async () => {
       const remote = await fetchStoreSetting("deliveryCharge");
       const stored =
-        remote.value || window.localStorage.getItem("fanzzy-delivery-charge");
+        remote.value || browserLocalStorage.getItem("fanzzy-delivery-charge");
       if (active) setDeliveryCharge(parseDeliveryCharge(stored));
     };
     const refreshDeliveryCharge = () => {
       setDeliveryCharge(
         parseDeliveryCharge(
-          window.localStorage.getItem("fanzzy-delivery-charge"),
+          browserLocalStorage.getItem("fanzzy-delivery-charge"),
         ),
       );
       void loadDeliveryCharge().catch(() => undefined);
@@ -1791,6 +2009,16 @@ export default function Home() {
       );
       window.removeEventListener("storage", refreshDeliveryCharge);
     };
+  }, []);
+
+  useEffect(() => {
+    const syncActiveMerchCollection = () => {
+      const collectionId = new URLSearchParams(window.location.search).get("collection");
+      setActiveMerchCollectionId(collectionId?.trim() || null);
+    };
+    syncActiveMerchCollection();
+    window.addEventListener("popstate", syncActiveMerchCollection);
+    return () => window.removeEventListener("popstate", syncActiveMerchCollection);
   }, []);
 
   useEffect(() => {
@@ -1831,13 +2059,13 @@ export default function Home() {
       const remote = await fetchStoreSetting("pickupHubs");
       const remoteHubs = parsePickupHubs(remote.value);
       const localHubs = parsePickupHubs(
-        window.localStorage.getItem("fanzzy-pickup-hubs"),
+        browserLocalStorage.getItem("fanzzy-pickup-hubs"),
       );
       if (active) setPickupHubs(remoteHubs.length ? remoteHubs : localHubs);
     };
     const refreshPickupHubs = () => {
       setPickupHubs(
-        parsePickupHubs(window.localStorage.getItem("fanzzy-pickup-hubs")),
+        parsePickupHubs(browserLocalStorage.getItem("fanzzy-pickup-hubs")),
       );
       void loadPickupHubs().catch(() => undefined);
     };
@@ -1860,7 +2088,7 @@ export default function Home() {
       // Load the shared catalog and its product settings together. Previously
       // these requests ran one by one, leaving an old cached list on screen
       // while the storefront waited for every product setting to finish.
-      const [remote, settings] = await Promise.all([
+      const [remote, settings] = await withCatalogTimeout(Promise.all([
         fetchCatalogProducts("public"),
         fetchStoreSettings([
           "productVariants",
@@ -1871,7 +2099,7 @@ export default function Home() {
           "productBillNames",
           "productSupplierNames",
         ]),
-      ]);
+      ]));
       const {
         productVariants: variantsRemote,
         productVariantType: variantTypeRemote,
@@ -1882,6 +2110,7 @@ export default function Home() {
         productSupplierNames: supplierNameRemote,
       } = settings;
       if (!active) return;
+      setCatalogLoadFailed(Boolean(remote.error));
       let variantsMap: Record<string, ProductVariant[]> = {};
       let variantTypeMap: Record<string, ProductVariantType> = {};
       let sizesMap: Record<string, string[]> = {};
@@ -1989,9 +2218,7 @@ export default function Home() {
         }
       }
       const localVariantsMap: Record<string, ProductVariant[]> = {};
-      const storedVariantCache = window.localStorage.getItem(
-        localProductVariantsKey,
-      );
+      const storedVariantCache = browserLocalStorage.getItem(dataCacheKey("fanzzy-product-variants"));
       if (storedVariantCache) {
         try {
           const parsed = JSON.parse(storedVariantCache) as Record<
@@ -2008,7 +2235,7 @@ export default function Home() {
           // Ignore malformed local variant cache.
         }
       }
-      const stored = window.localStorage.getItem("fanzzy-products");
+      const stored = browserLocalStorage.getItem(dataCacheKey("fanzzy-products"));
       let localProducts: Product[] = [];
       if (stored) {
         try {
@@ -2080,7 +2307,7 @@ export default function Home() {
               });
           }
         } catch {
-          window.localStorage.removeItem("fanzzy-products");
+          browserLocalStorage.removeItem(dataCacheKey("fanzzy-products"));
         }
       }
       if (!remote.error && remote.data !== null) {
@@ -2180,20 +2407,20 @@ export default function Home() {
       else setProducts(defaultProducts);
       setCatalogLoading(false);
     };
-    const runSyncProducts = () => {
-      void syncProducts().catch(() => {
+    const refreshQueue = createCatalogRefreshQueue(syncProducts, () => {
         if (!active) return;
+        setCatalogLoadFailed(true);
         setProducts(defaultProducts);
         setCatalogLoading(false);
-      });
-    };
+    });
+    const runSyncProducts = () => { void refreshQueue.run(); };
     runSyncProducts();
     const onProductsStorage = (event: StorageEvent) => {
       if (
         !event.key ||
         [
-          "fanzzy-products",
-          localProductVariantsKey,
+          dataCacheKey("fanzzy-products"),
+          dataCacheKey("fanzzy-product-variants"),
           "fanzzy-product-variant-type",
           "fanzzy-product-sizes",
           "fanzzy-product-size-stock",
@@ -2223,7 +2450,7 @@ export default function Home() {
       ] as const
     ).map((key) =>
       subscribeToStoreSetting(key, () => {
-        void syncProducts().catch(() => undefined);
+        runSyncProducts();
       }),
     );
     window.addEventListener("focus", refreshProductsOnFocus);
@@ -2231,6 +2458,7 @@ export default function Home() {
     window.addEventListener("fanzzy-products-updated", onProductsUpdated);
     return () => {
       active = false;
+      refreshQueue.dispose();
       unsubscribeFromCatalogProducts();
       unsubscribeFromProductSettings.forEach((unsubscribe) => unsubscribe());
       window.removeEventListener("focus", refreshProductsOnFocus);
@@ -2242,6 +2470,9 @@ export default function Home() {
   useEffect(() => {
     const requestedSelection = requestedProductSelection.current;
     requestedProductSelection.current = null;
+    const productKey = quickProduct ? quickProduct.sku || quickProduct.id : null;
+    const preserveSelection = Boolean(productKey && productKey === quickSelectionProductKey.current && !requestedSelection);
+    quickSelectionProductKey.current = productKey;
     const requestedVariantName = requestedSelection?.variantName
       ?.trim()
       .toLowerCase();
@@ -2261,14 +2492,18 @@ export default function Home() {
             (variant) => getVariantStock(quickProduct, variant) > 0,
           )
         : undefined;
-    setSelectedVariant(
-      requestedVariant ??
+    setSelectedVariant((current) => {
+      const matches = preserveSelection && current && quickProduct && getProductVariantType(quickProduct) === "normal"
+        ? quickProduct.variants?.filter((variant) => variant.name === current.name && variant.size === current.size) || []
+        : [];
+      const preservedVariant = matches.find((variant) => variant.image === current?.image) || (matches.length === 1 ? matches[0] : undefined);
+      return requestedVariant ?? preservedVariant ??
         availableVariant ??
         (quickProduct && getProductVariantType(quickProduct) === "normal"
           ? quickProduct.variants?.[0]
           : null) ??
-        null,
-    );
+        null;
+    });
     const requestedSizeName = requestedSelection?.size
       ?.trim()
       .replace(/^size\s+/i, "")
@@ -2291,9 +2526,10 @@ export default function Home() {
             (size) => getSelectionStock(quickProduct, null, size) > 0,
           )
         : undefined;
-    setSelectedSize(
-      requestedSize ?? availableSize ?? quickProduct?.sizes?.[0] ?? null,
-    );
+    setSelectedSize((current) => {
+      const preservedSize = preserveSelection && current && quickProduct && getProductVariantType(quickProduct) === "size" && getProductSizes(quickProduct).includes(current) ? current : undefined;
+      return requestedSize ?? preservedSize ?? availableSize ?? quickProduct?.sizes?.[0] ?? null;
+    });
     setSelectedPromotion(null);
     setSelectedFreeSelections([]);
     setSelectedBundleSelections([]);
@@ -2302,7 +2538,7 @@ export default function Home() {
   useEffect(() => {
     let active = true;
     const syncCategories = async () => {
-      const stored = window.localStorage.getItem("fanzzy-categories");
+      const stored = browserLocalStorage.getItem("fanzzy-categories");
       let localCategories: StorefrontCategory[] = [];
       if (stored) {
         try {
@@ -2322,7 +2558,7 @@ export default function Home() {
               section: category.section || "normal",
             }));
         } catch {
-          window.localStorage.removeItem("fanzzy-categories");
+          browserLocalStorage.removeItem("fanzzy-categories");
         }
       }
       if (active && localCategories.length)
@@ -2470,9 +2706,11 @@ export default function Home() {
             amount: typeof request.amount === "string" ? request.amount : "₹0",
             status: (request.status === "Approved" ||
             request.status === "Rejected" ||
-            request.status === "Refunded"
+            request.status === "Refunded" ||
+            request.status === "Delivered"
               ? request.status
               : "Requested") as RefundRequestStatus,
+            requestType: (request.requestType === "Exchange" ? "Exchange" : "Return") as ReturnRequestKind,
             reason:
               typeof request.reason === "string"
                 ? request.reason
@@ -2504,6 +2742,8 @@ export default function Home() {
                     ),
                 )
               : undefined,
+            exchangeDetails: parseExchangeRequestDetails(request.exchangeDetails),
+            exchangeShipment: parseExchangeShipment(request.exchangeShipment),
           }))
           .filter((request) => request.orderId && request.userId);
       } catch {
@@ -2514,13 +2754,13 @@ export default function Home() {
       const remote = await fetchStoreSetting("refundRequests");
       const stored =
         remote.error
-          ? window.localStorage.getItem("fanzzy-refund-requests")
+          ? browserLocalStorage.getItem("fanzzy-refund-requests")
           : remote.value;
       if (active) setRefundRequests(parseRequests(stored));
     };
     const refreshRefundRequests = () => {
       setRefundRequests(
-        parseRequests(window.localStorage.getItem("fanzzy-refund-requests")),
+        parseRequests(browserLocalStorage.getItem("fanzzy-refund-requests")),
       );
       void loadRefundRequests().catch(() => undefined);
     };
@@ -2549,13 +2789,13 @@ export default function Home() {
     const loadPaymentSettings = async () => {
       const remote = await fetchStoreSetting("paymentMethods");
       const stored =
-        remote.value || window.localStorage.getItem("fanzzy-payment-methods");
+        remote.value || browserLocalStorage.getItem("fanzzy-payment-methods");
       if (active && stored) setPaymentSettings(parsePaymentSettings(stored));
     };
     const refreshPaymentSettings = () => {
       setPaymentSettings(
         parsePaymentSettings(
-          window.localStorage.getItem("fanzzy-payment-methods"),
+          browserLocalStorage.getItem("fanzzy-payment-methods"),
         ),
       );
       void loadPaymentSettings().catch(() => undefined);
@@ -2595,7 +2835,7 @@ export default function Home() {
     const syncAgentCoupons = async () => {
       const remote = await fetchStoreSetting("agents");
       const stored =
-        remote.value || window.localStorage.getItem("fanzzy-agents");
+        remote.value || browserLocalStorage.getItem("fanzzy-agents");
       setAgentCoupons(parseAgentCoupons(stored));
     };
     const runSyncAgentCoupons = () => {
@@ -2628,6 +2868,32 @@ export default function Home() {
       .catch(() => undefined);
     return () => {
       active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let publishTimer: number | null = null;
+    const syncMerchCollections = async () => {
+      const remote = await fetchStoreSetting("collections");
+      const stored = remote.value || browserLocalStorage.getItem("fanzzy-collections");
+      if (active) setMerchCollections(parseLiveMerchCollections(stored));
+      if (publishTimer !== null) window.clearTimeout(publishTimer);
+      const nextPublishAt = nextScheduledCollectionPublicationAt(stored);
+      if (nextPublishAt !== null)
+        publishTimer = window.setTimeout(refresh, Math.max(50, nextPublishAt - Date.now() + 50));
+    };
+    const refresh = () => { void syncMerchCollections(); };
+    refresh();
+    const unsubscribe = subscribeToStoreSetting("collections", refresh);
+    window.addEventListener("storage", refresh);
+    window.addEventListener("fanzzy-collections-updated", refresh);
+    return () => {
+      active = false;
+      if (publishTimer !== null) window.clearTimeout(publishTimer);
+      unsubscribe();
+      window.removeEventListener("storage", refresh);
+      window.removeEventListener("fanzzy-collections-updated", refresh);
     };
   }, []);
 
@@ -2830,12 +3096,93 @@ export default function Home() {
     };
   }, [authUser?.id, delhiveryOrderKey]);
 
+  const exchangeShipmentKey = useMemo(
+    () =>
+      refundRequests
+        .filter(
+          (request) =>
+            request.requestType === "Exchange" &&
+            request.status === "Approved" &&
+            request.exchangeShipment?.awb,
+        )
+        .map((request) => `${request.id}::${request.exchangeShipment?.awb}`)
+        .sort()
+        .join("|"),
+    [refundRequests],
+  );
+
+  useEffect(() => {
+    if (!authUser?.id || !exchangeShipmentKey) return;
+    let active = true;
+    const shipments = exchangeShipmentKey.split("|").map((value) => {
+      const [requestId, waybill] = value.split("::");
+      return { requestId, waybill };
+    });
+    const refreshExchangeTracking = async () => {
+      const updates = await Promise.all(
+        shipments.map(async ({ requestId, waybill }) => {
+          try {
+            const response = await siteApiFetch("/exchanges/delhivery/track", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ requestId, waybill }),
+              cache: "no-store",
+            });
+            if (!response.ok) return null;
+            const body = (await response.json()) as {
+              status?: RefundRequestStatus;
+              exchangeShipment?: ExchangeShipment;
+            };
+            return body.status && body.exchangeShipment
+              ? { requestId, status: body.status, exchangeShipment: body.exchangeShipment }
+              : null;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      if (!active) return;
+      const byRequest = new Map(
+        updates
+          .filter((update): update is NonNullable<typeof update> => Boolean(update))
+          .map((update) => [update.requestId, update]),
+      );
+      if (!byRequest.size) return;
+      setRefundRequests((current) =>
+        current.map((request) => {
+          const update = byRequest.get(request.id);
+          return update
+            ? { ...request, status: update.status, exchangeShipment: update.exchangeShipment }
+            : request;
+        }),
+      );
+    };
+    void refreshExchangeTracking();
+    const trackingTimer = window.setInterval(() => {
+      void refreshExchangeTracking();
+    }, 60_000);
+    return () => {
+      active = false;
+      window.clearInterval(trackingTimer);
+    };
+  }, [authUser?.id, exchangeShipmentKey]);
+
+  const activeMerchCollection = useMemo(
+    () => merchCollections.find((collection) => collection.id === activeMerchCollectionId) || null,
+    [activeMerchCollectionId, merchCollections],
+  );
+  const activeMerchCollectionSkus = useMemo(
+    () => new Set(activeMerchCollection?.productSkus || []),
+    [activeMerchCollection],
+  );
+
   const filteredProducts = useMemo(() => {
     const query = search.trim().toLowerCase();
     return products
       .filter((product) => {
-        const categoryMatch =
-          activeCategory === "All pieces"
+        const categoryMatch = activeMerchCollection
+          ? true
+          : activeCategory === "All pieces"
             ? activeCategorySection === "all" ||
               productCatalogSection(product.category, categories) ===
                 activeCategorySection
@@ -2845,12 +3192,13 @@ export default function Home() {
                 activeCategorySection,
                 categories,
               );
+        const collectionMatch = !activeMerchCollection || Boolean(product.sku && activeMerchCollectionSkus.has(product.sku));
         const searchMatch =
           !query ||
           `${product.name} ${product.category} ${product.vendorName || ""}`
             .toLowerCase()
             .includes(query);
-        return categoryMatch && searchMatch;
+        return collectionMatch && categoryMatch && searchMatch;
       })
       .sort((left, right) => {
         // Keep low-to-high as the initial storefront order, while allowing customers to change it.
@@ -2871,6 +3219,8 @@ export default function Home() {
   }, [
     activeCategory,
     activeCategorySection,
+    activeMerchCollection,
+    activeMerchCollectionSkus,
     categories,
     productSort,
     products,
@@ -3004,6 +3354,9 @@ export default function Home() {
   const cartHasSoldOutItems = cartStockIssues.some(
     (product) => getSelectionStock(product, product.variant, product.size) <= 0,
   );
+  const cartHasProductsWithoutPrice = cartItems.some(
+    (product) => !hasSellablePrice(product),
+  );
   // Keep the badge and the drawer in sync when an old cart line no longer
   // resolves to a product in the current catalog.
   const cartCount = cartItems.reduce((sum, item) => sum + item.quantity, 0);
@@ -3016,6 +3369,9 @@ export default function Home() {
   const selectedVariantStock = quickProduct
     ? getSelectionStock(quickProduct, selectedVariant, selectedSize)
     : 0;
+  const quickProductPriceAvailable = Boolean(
+    quickProduct && hasSellablePrice(quickProduct),
+  );
   const legacyCouponDiscount = appliedCoupon
     ? getCouponDiscount(appliedCoupon, subtotal)
     : 0;
@@ -3043,7 +3399,10 @@ export default function Home() {
     .slice(0, bogoFreeCount)
     .reduce((sum, price) => sum + price, 0);
   const onlinePromotionLines = cartItems.map((product) => ({ productId: product.sku || product.id, category: product.category, price: getCartLinePrice(product), quantity: product.quantity }));
-  const onlineCustomerContext = { couponCode: salesCouponCode || appliedCoupon?.code, customerPhone: authUser?.phone, historyAvailable: Boolean(authUser && firstPurchaseEligible), previousCustomerPhones: [], now: onlineOfferTime };
+  const appliedCheckoutCouponCode = normalizeCouponCode(
+    checkoutCouponCode || salesCouponCode || appliedCoupon?.code,
+  );
+  const onlineCustomerContext = { couponCode: appliedCheckoutCouponCode, customerPhone: authUser?.phone, historyAvailable: Boolean(authUser && firstPurchaseEligible), previousCustomerPhones: [], now: onlineOfferTime };
   const onlineOffer = calculateWebsiteSalesPromotion({ promotions: onlineSalesPromotions, lines: onlinePromotionLines, context: onlineCustomerContext, legacyCoupon: legacyCouponDiscount, legacyPromotion: legacyBogoDiscount, hasGroupedPromotion: cartItems.some((product) => Boolean(product.promotion)), delivery: deliveryCharge, pickup: fulfillmentMethod === "pickup" });
   const couponDiscount = onlineOffer.couponDiscount;
   const bogoDiscount = onlineOffer.promotionDiscount;
@@ -3069,7 +3428,7 @@ export default function Home() {
         if (alive) {
           // Local previews can share the admin's device cache. Live checkout
           // accepts only offers loaded from the authoritative server.
-          if (process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test") { let cachedOffers: string | null = null; try { cachedOffers = window.localStorage.getItem("fanzzy-sales-promotions"); } catch { /* Browser storage is optional. */ } setOnlineSalesPromotions(parseSalesPromotions(cachedOffers)); setOnlineOffersReady(true); setOnlineOfferTime(new Date()); }
+          if (process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test") { let cachedOffers: string | null = null; try { cachedOffers = browserLocalStorage.getItem("fanzzy-sales-promotions"); } catch { /* Browser storage is optional. */ } setOnlineSalesPromotions(parseSalesPromotions(cachedOffers)); setOnlineOffersReady(true); setOnlineOfferTime(new Date()); }
           else { setOnlineSalesPromotions([]); setOnlineOffersReady(false); }
           setFirstPurchaseEligible(false);
         }
@@ -3091,7 +3450,7 @@ export default function Home() {
     const ownerId = userId || "guest";
     const readCart = <T,>(key: string): T => {
       try {
-        const parsed = JSON.parse(window.localStorage.getItem(key) || "{}");
+        const parsed = JSON.parse(browserLocalStorage.getItem(key) || "{}");
         return parsed && typeof parsed === "object" ? (parsed as T) : ({} as T);
       } catch {
         return {} as T;
@@ -3216,15 +3575,15 @@ export default function Home() {
           setAuthOpen(false);
         }
         if (
-          window.localStorage.getItem(checkoutAfterAuthKey) === "1" &&
+          browserLocalStorage.getItem(checkoutAfterAuthKey) === "1" &&
           cartItems.length
         ) {
-          window.localStorage.removeItem(checkoutAfterAuthKey);
+          browserLocalStorage.removeItem(checkoutAfterAuthKey);
           setAuthOpen(false);
           setCheckoutOpen(true);
         }
-        if (window.localStorage.getItem(ordersAfterAuthKey) === "1") {
-          window.localStorage.removeItem(ordersAfterAuthKey);
+        if (browserLocalStorage.getItem(ordersAfterAuthKey) === "1") {
+          browserLocalStorage.removeItem(ordersAfterAuthKey);
           setAuthOpen(false);
           setOrdersOpen(true);
         }
@@ -3245,10 +3604,10 @@ export default function Home() {
       const remote = await fetchStoreSetting("announcement");
       if (!remote.error && remote.value !== null) {
         setAnnouncementText(remote.value);
-        window.localStorage.setItem("fanzzy-announcement", remote.value);
+        browserLocalStorage.setItem("fanzzy-announcement", remote.value);
         return;
       }
-      const stored = window.localStorage.getItem("fanzzy-announcement");
+      const stored = browserLocalStorage.getItem("fanzzy-announcement");
       if (stored !== null) setAnnouncementText(stored);
     };
     const runSyncAnnouncement = () => {
@@ -3270,7 +3629,7 @@ export default function Home() {
     const syncMarketing = async () => {
       const remote = await fetchStoreSetting("marketingRecords");
       const stored =
-        remote.value || window.localStorage.getItem("fanzzy-marketing-records");
+        remote.value || browserLocalStorage.getItem("fanzzy-marketing-records");
       if (!stored) {
         setMarketingRecords([]);
         setActiveCampaign(null);
@@ -3307,7 +3666,7 @@ export default function Home() {
     const syncPromotions = async () => {
       const remote = await fetchStoreSetting("promotionalOffers");
       const stored =
-        remote.value || window.localStorage.getItem(promotionStorageKey);
+        remote.value || browserLocalStorage.getItem(promotionStorageKey);
       if (!stored) {
         setPromotionalOffers([]);
         return;
@@ -3345,7 +3704,7 @@ export default function Home() {
       const settings = await fetchHomepageSettings();
       const remoteSlides = settings.heroSlides;
       const storedSlides =
-        remoteSlides.value || window.localStorage.getItem("fanzzy-hero-slides");
+        remoteSlides.error ? browserLocalStorage.getItem("fanzzy-hero-slides") : remoteSlides.value;
       if (storedSlides) {
         try {
           const parsed = JSON.parse(storedSlides);
@@ -3359,19 +3718,26 @@ export default function Home() {
                 )
                 .slice(0, 4)
             : [];
-          if (allowedSlides.length) {
+          if (!remoteSlides.error) browserLocalStorage.setItem("fanzzy-hero-slides", JSON.stringify(allowedSlides));
+          if (allowedSlides.length || !remoteSlides.error) {
             setHeroSlides(allowedSlides);
             return;
           }
         } catch {
-          window.localStorage.removeItem("fanzzy-hero-slides");
+          browserLocalStorage.removeItem("fanzzy-hero-slides");
         }
       }
       const legacy = settings.heroImage;
       const storedLegacy =
-        legacy.value || window.localStorage.getItem("fanzzy-hero-image");
-      if (storedLegacy && !storedLegacy.includes(blockedHeroImage))
+        legacy.error ? browserLocalStorage.getItem("fanzzy-hero-image") : legacy.value;
+      if (storedLegacy && !storedLegacy.includes(blockedHeroImage)) {
+        if (!legacy.error) browserLocalStorage.setItem("fanzzy-hero-image", storedLegacy);
         setHeroSlides([storedLegacy]);
+      } else if (!remoteSlides.error && !legacy.error) {
+        browserLocalStorage.removeItem("fanzzy-hero-slides");
+        browserLocalStorage.removeItem("fanzzy-hero-image");
+        setHeroSlides([]);
+      }
     };
     const runSyncHeroSlides = () => {
       void syncHeroSlides().catch(() => undefined);
@@ -3404,7 +3770,7 @@ export default function Home() {
       const remote = (await fetchHomepageSettings()).heroSlideDuration;
       const stored =
         remote.value ||
-        window.localStorage.getItem("fanzzy-hero-slide-duration");
+        browserLocalStorage.getItem("fanzzy-hero-slide-duration");
       const parsed = Number(stored);
       if (Number.isFinite(parsed))
         setHeroSlideDuration(Math.min(30, Math.max(2, parsed)));
@@ -3428,6 +3794,9 @@ export default function Home() {
   }, []);
 
   const announce = (message: string) => setToast(message);
+  const closeMobileNav = useCallback(() => {
+    setMobileNavOpen(false);
+  }, []);
   const openSearch = () => {
     setSearchOpen(false);
     document.getElementById("shop")?.scrollIntoView({ behavior: "smooth" });
@@ -3482,6 +3851,8 @@ export default function Home() {
     variant: ProductVariant | null = null,
     size: string | null = null,
   ) => {
+    if (!hasSellablePrice(product))
+      return announce(`${product.name} cannot be purchased until its price is set`);
     if (
       getProductVariantType(product) === "normal" &&
       product.variants?.length &&
@@ -3543,6 +3914,16 @@ export default function Home() {
     const chosen = offer.type === "bundle" ? bundle : [...paid, ...free];
     if (chosen.some((selection) => (selection.stock || 0) <= 0))
       return announce("One of the selected variants is out of stock");
+    if (
+      chosen.some((selection) => {
+        const product = products.find(
+          (item) =>
+            item.id === selection.productId || item.sku === selection.sku,
+        );
+        return !product || !hasSellablePrice(product);
+      })
+    )
+      return announce("One of the selected products has no selling price");
     const selectedQuantities = new Map<string, number>();
     chosen.forEach((selection) =>
       selectedQuantities.set(
@@ -3649,6 +4030,8 @@ export default function Home() {
     const product = catalogProducts.find((item) => item.id === productId);
     const variant = cartVariants[cartKey];
     const size = cartSizes[cartKey];
+    if (delta > 0 && product && !hasSellablePrice(product))
+      return announce(`${product.name} cannot be purchased until its price is set`);
     if (
       delta > 0 &&
       product &&
@@ -3706,13 +4089,16 @@ export default function Home() {
     announce("Item removed from cart");
   };
   const closeAuth = useCallback(() => {
-    window.localStorage.removeItem(checkoutAfterAuthKey);
-    window.localStorage.removeItem(ordersAfterAuthKey);
+    browserLocalStorage.removeItem(checkoutAfterAuthKey);
+    browserLocalStorage.removeItem(ordersAfterAuthKey);
     setAuthOpen(false);
     setAuthMessage("");
     setAuthOtp("");
     setOtpSent(false);
     setOtpCooldown(0);
+    setOtpCaptcha(null);
+    setOtpCaptchaAnswer("");
+    setOtpCaptchaError("");
     setAuthJustVerified(false);
   }, []);
   const activeOverlayLayers = useMemo(
@@ -3758,9 +4144,10 @@ export default function Home() {
   );
   const activeOverlayKey = activeOverlayLayers.join("|");
   const quickViewOpen = Boolean(quickProduct);
+  const modalScrollLocked = quickViewOpen || checkoutOpen;
 
   useLayoutEffect(() => {
-    if (!quickViewOpen) return;
+    if (!modalScrollLocked) return;
     const root = document.documentElement;
     const body = document.body;
     const position = { left: window.scrollX, top: window.scrollY };
@@ -3785,7 +4172,7 @@ export default function Home() {
       }
       root.style.scrollBehavior = previousScrollBehavior;
     };
-  }, [quickViewOpen]);
+  }, [modalScrollLocked]);
 
   useEffect(() => {
     const previousScrollRestoration = window.history.scrollRestoration;
@@ -3920,7 +4307,7 @@ export default function Home() {
         );
       }
       if (quickProduct)
-        window.sessionStorage.setItem(
+        browserSessionStorage.setItem(
           "fanzzy-overlay-product",
           JSON.stringify(quickProduct),
         );
@@ -4149,10 +4536,90 @@ export default function Home() {
     setProfileOpen(false);
     announce("Signed out successfully");
   };
+  const changeOtpCaptcha = async () => {
+    const phone = formatCustomerSmsPhone(authPhone, authCountry);
+    if (!phone || !otpCaptcha) return;
+    setAuthLoading(true);
+    setAuthMessage("");
+    setOtpCaptchaError("");
+    try {
+      const response = await customerAuthRequest("send-otp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ phone, captchaToken: otpCaptcha.token, refreshCaptcha: true }),
+      });
+      const result = await response.json() as {
+        error?: string;
+        captchaRequired?: boolean;
+        captcha?: { token?: string; image?: string; expiresAt?: number };
+      };
+      if (!response.ok) {
+        setAuthMessage(result.error || "Could not change the security check. Please try again.");
+        return;
+      }
+      if (!result.captchaRequired) {
+        setOtpCaptcha(null);
+      } else if (result.captcha?.token && result.captcha.image?.startsWith("data:image/svg+xml;base64,")
+        && typeof result.captcha.expiresAt === "number" && Number.isFinite(result.captcha.expiresAt)) {
+        setOtpCaptcha({ token: result.captcha.token, image: result.captcha.image, expiresAt: result.captcha.expiresAt, verified: false });
+        setAuthMessage("Please enter and verify the CAPTCHA to resend the OTP.");
+      } else {
+        setAuthMessage("Could not change the security check. Please try again.");
+        return;
+      }
+      setOtpCaptchaAnswer("");
+    } catch {
+      setAuthMessage("Could not change the security check. Check your connection and try again.");
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+  const verifyOtpCaptcha = async () => {
+    const phone = formatCustomerSmsPhone(authPhone, authCountry);
+    if (!phone || !otpCaptcha || !otpCaptchaAnswer.trim()) return;
+    const captchaToken = otpCaptcha.token;
+    setAuthLoading(true);
+    setAuthMessage("");
+    setOtpCaptchaError("");
+    try {
+      const response = await customerAuthRequest("send-otp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ phone, captchaToken, captchaAnswer: otpCaptchaAnswer, verifyCaptcha: true }),
+      });
+      const result = await response.json() as {
+        error?: string;
+        captchaRequired?: boolean;
+        captchaVerified?: boolean;
+        captcha?: { token?: string; image?: string; expiresAt?: number };
+      };
+      if (response.ok && result.captchaVerified) {
+        setOtpCaptcha((current) => current?.token === captchaToken ? { ...current, verified: true } : current);
+        setOtpCaptchaAnswer("");
+        setAuthMessage("CAPTCHA verified. You can now resend the OTP.");
+      } else if (response.ok && result.captchaRequired === false) {
+        setOtpCaptcha(null);
+        setOtpCaptchaAnswer("");
+        setAuthMessage("You can now resend the OTP.");
+      } else {
+        const next = result.captcha;
+        if (next?.token && next.image?.startsWith("data:image/svg+xml;base64,")
+          && typeof next.expiresAt === "number" && Number.isFinite(next.expiresAt)) {
+          setOtpCaptcha({ token: next.token, image: next.image, expiresAt: next.expiresAt, verified: false });
+          setOtpCaptchaAnswer("");
+        }
+        setOtpCaptchaError(result.error || "Could not verify CAPTCHA. Please try again.");
+      }
+    } catch {
+      setOtpCaptchaError("Could not verify CAPTCHA. Check your connection and try again.");
+    } finally {
+      setAuthLoading(false);
+    }
+  };
   const sendOtp = async () => {
-    const phone = authPhone.trim();
+    const phone = formatCustomerSmsPhone(authPhone, authCountry);
     if (!phone) {
-      setAuthMessage("Enter your mobile number to receive a code.");
+      setAuthMessage("Enter a valid mobile number for the selected country.");
       return;
     }
     if (otpCooldown > 0) {
@@ -4161,22 +4628,49 @@ export default function Home() {
       );
       return;
     }
+    if (otpCaptcha && !otpCaptcha.verified) {
+      setAuthMessage("Please enter and verify the CAPTCHA to resend the OTP.");
+      return;
+    }
     setAuthLoading(true);
     setAuthMessage("");
     try {
       const response = await customerAuthRequest("send-otp", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ phone }),
+        body: JSON.stringify({
+          phone,
+          ...(otpCaptcha
+            ? { captchaToken: otpCaptcha.token }
+            : {}),
+        }),
       });
       const responseText = await response.text();
-      let result: { error?: string; pendingToken?: string } = {};
+      let result: {
+        error?: string;
+        pendingToken?: string;
+        channel?: string;
+        testCode?: string;
+        captchaRequired?: boolean;
+        captcha?: { token?: string; image?: string; expiresAt?: number };
+      } = {};
       if (responseText) {
         try {
-          result = JSON.parse(responseText) as { error?: string };
+          result = JSON.parse(responseText) as typeof result;
         } catch {
           // Static hosts can return an HTML/empty error page instead of JSON.
         }
+      }
+      if (response.ok || result.captchaRequired) {
+        const challenge = result.captcha;
+        setOtpCaptcha(
+          result.captchaRequired && challenge?.token && challenge.image?.startsWith("data:image/svg+xml;base64,")
+            && typeof challenge.expiresAt === "number" && Number.isFinite(challenge.expiresAt)
+            ? { token: challenge.token, image: challenge.image, expiresAt: challenge.expiresAt, verified: false }
+            : null,
+        );
+        setOtpCaptchaAnswer("");
+        setOtpCaptchaError("");
       }
       if (!response.ok) {
         setAuthMessage(
@@ -4191,8 +4685,12 @@ export default function Home() {
       }
       setOtpSent(true);
       saveCustomerAuthTokens(result);
-      setOtpCooldown(60);
-      setAuthMessage("OTP sent successfully by SMS");
+      setOtpCooldown(45);
+      setAuthMessage(
+        result.channel === "local-test" && result.testCode
+          ? `Local test code: ${result.testCode}. No SMS is sent in this preview.`
+          : "OTP sent successfully by SMS",
+      );
     } catch {
       setAuthMessage(
         "Could not connect to the SMS OTP service. Check your connection and try again.",
@@ -4238,6 +4736,9 @@ export default function Home() {
       setAuthOtp("");
       setOtpSent(false);
       setOtpCooldown(0);
+      setOtpCaptcha(null);
+      setOtpCaptchaAnswer("");
+      setOtpCaptchaError("");
       setAuthJustVerified(true);
       setAuthMessage("Verification successful");
     } catch {
@@ -4248,6 +4749,8 @@ export default function Home() {
   };
   const openCheckout = async () => {
     if (!cartItems.length) return announce("Add a piece to your cart first");
+    if (cartHasProductsWithoutPrice)
+      return announce("Remove products with no selling price before checkout");
     if (cartStockIssues.length)
       return announce(
         cartHasSoldOutItems
@@ -4255,7 +4758,7 @@ export default function Home() {
           : "Reduce item quantities before checkout",
       );
     if (!authUser) {
-      window.localStorage.setItem(checkoutAfterAuthKey, "1");
+      browserLocalStorage.setItem(checkoutAfterAuthKey, "1");
       setCartOpen(false);
       setQuickProduct(null);
       setAuthMessage("");
@@ -4290,7 +4793,7 @@ export default function Home() {
       setOrdersOpen(true);
       return;
     }
-    window.localStorage.setItem(ordersAfterAuthKey, "1");
+    browserLocalStorage.setItem(ordersAfterAuthKey, "1");
     setAuthMessage("Sign in with a one-time SMS code to view your orders.");
     setAuthOpen(true);
   };
@@ -4305,6 +4808,8 @@ export default function Home() {
     } catch { /* Existing agent coupons remain available if the refresh fails. */ }
     const salesCoupon = evaluateSalesPromotions(couponOffers.filter((promotion) => promotion.type === "coupon"), onlinePromotionLines, { ...onlineCustomerContext, now: websitePromotionClock(onlineOfferTime), couponCode: code });
     setSalesCouponCode("");
+    setValidatedCheckoutCouponCode("");
+    setAppliedCoupon(null);
     const findCoupon = (source: MarketingRecord[]) =>
       source.find(
         (record) =>
@@ -4316,21 +4821,21 @@ export default function Home() {
     if (!coupon) {
       const remote = await fetchStoreSetting("agents");
       const freshAgentCoupons = parseAgentCoupons(
-        remote.value || window.localStorage.getItem("fanzzy-agents"),
+        remote.value || browserLocalStorage.getItem("fanzzy-agents"),
       );
       if (freshAgentCoupons.length) {
         setAgentCoupons(freshAgentCoupons);
         coupon = findCoupon([...freshAgentCoupons, ...marketingRecords]);
       }
     }
-    if (salesCoupon.promotion && !cartItems.some((item) => item.promotion)) { setAppliedCoupon(coupon || null); setSalesCouponCode(code); setCouponInput(code); return announce(`${code} applied`); }
+    if (salesCoupon.promotion && !cartItems.some((item) => item.promotion)) { setAppliedCoupon(coupon || null); setSalesCouponCode(code); setValidatedCheckoutCouponCode(code); setCouponInput(code); return announce(`${code} applied`); }
     if (!coupon) {
-      setAppliedCoupon(null);
       return announce("That coupon is not active or does not exist");
     }
     if (!getCouponDiscount(coupon, subtotal))
       return announce("This coupon has no valid discount");
     setAppliedCoupon(coupon);
+    setValidatedCheckoutCouponCode(code);
     setCouponInput(code);
     announce(`${code} applied`);
   };
@@ -4434,7 +4939,7 @@ export default function Home() {
     });
     if (!changed) return false;
     setProducts(next);
-    writeOptionalBrowserCache("fanzzy-products", next);
+    writeOptionalBrowserCache(dataCacheKey("fanzzy-products"), next);
     const variantCache = Object.fromEntries(
       next
         .filter((product) => product.variants?.length)
@@ -4443,7 +4948,7 @@ export default function Home() {
           [product.id, product.variants],
         ]),
     );
-    writeOptionalBrowserCache(localProductVariantsKey, variantCache);
+    writeOptionalBrowserCache(dataCacheKey("fanzzy-product-variants"), variantCache);
     window.dispatchEvent(new Event("fanzzy-products-updated"));
     return true;
   };
@@ -4456,7 +4961,7 @@ export default function Home() {
     let adjustedIds: string[] = [];
     try {
       const parsed = JSON.parse(
-        window.localStorage.getItem(storageKey) || "[]",
+        browserLocalStorage.getItem(storageKey) || "[]",
       ) as unknown;
       if (Array.isArray(parsed))
         adjustedIds = parsed.filter(
@@ -4484,9 +4989,10 @@ export default function Home() {
   const requestRefund = async (
     order: CustomerOrder,
     requestedItems: RequestedReturnItem[] = [],
+    requestType: ReturnRequestKind = "Return",
   ) => {
     if (!authUser || order.status !== "Delivered")
-      return announce("Refund requests are available after delivery.");
+      return announce(`${requestType} requests are available after delivery.`);
     const returnChoices = onlineRefundChoices(order);
     const selectedItemIds = new Set<string>();
     const validRequestedItems: RequestedReturnItem[] = [];
@@ -4507,23 +5013,64 @@ export default function Home() {
       validRequestedItems.push({ orderItemId: choice.id, quantity });
     }
     if (returnChoices.length > 1 && !validRequestedItems.length) {
-      return announce("Select one or more items to return.");
+      return announce(`Select one or more items to ${requestType === "Exchange" ? "exchange" : "return"}.`);
+    }
+    if (requestType === "Exchange") {
+      if (validRequestedItems.length !== 1) {
+        return announce("Select one product line at a time for an exchange.");
+      }
+      if (!exchangeReason) return announce("Select the reason for your exchange.");
+      const selectedChoice = returnChoices.find((choice) => choice.id === validRequestedItems[0]?.orderItemId);
+      const replacementOptions = selectedChoice ? getExchangeReplacementOptions(selectedChoice) : [];
+      const sizeIssue = exchangeReason === "Size too small" || exchangeReason === "Size too large";
+      const requestedReplacementOptions = sizeIssue
+        ? replacementOptions.filter((option) => Boolean(option.size.trim()))
+        : [];
+      if (requestedReplacementOptions.length && !requestedReplacementOptions.some((option) => option.key === exchangeReplacement?.key)) {
+        return announce("Select an available replacement size.");
+      }
+      if ((exchangeReason === "Wrong product received" || exchangeReason === "Damaged product") && !exchangeEvidenceFiles.length) {
+        return announce("Upload at least one image so our team can review this exchange.");
+      }
     }
     const existing = refundRequestForOrder(order.id);
     if (existing)
       return announce(
         existing.status === "Requested"
-          ? "Refund request already sent"
-          : `Refund request: ${existing.status}`,
+          ? `${existing.requestType} request already sent`
+          : `${existing.requestType} request: ${existing.status}`,
       );
     setRefundSubmittingId(order.id);
     try {
+      let exchangeDetails: ExchangeRequestDetails | undefined;
+      if (requestType === "Exchange" && exchangeReason) {
+        const evidenceImages: string[] = [];
+        for (const file of exchangeEvidenceFiles) {
+          const upload = await uploadStoreImage(file, "exchange-requests");
+          if (upload.error || !upload.url) {
+            throw new Error(`Could not upload ${file.name}. Please try again.`);
+          }
+          evidenceImages.push(upload.url);
+        }
+        const selectedChoice = returnChoices.find((choice) => choice.id === validRequestedItems[0]?.orderItemId);
+        const replacementOptions = selectedChoice ? getExchangeReplacementOptions(selectedChoice) : [];
+        const sizeIssue = exchangeReason === "Size too small" || exchangeReason === "Size too large";
+        const requestedReplacementOptions = sizeIssue
+          ? replacementOptions.filter((option) => Boolean(option.size.trim()))
+          : [];
+        const selectedReplacement = requestedReplacementOptions.find((option) => option.key === exchangeReplacement?.key);
+        exchangeDetails = {
+          reason: exchangeReason,
+          replacement: selectedReplacement,
+          evidenceImages: evidenceImages.length ? evidenceImages : undefined,
+        };
+      }
       const remote = await fetchStoreSetting("refundRequests");
       let allRequests: RefundRequest[] = [];
       try {
         const parsed = JSON.parse(
           (remote.error
-            ? window.localStorage.getItem("fanzzy-refund-requests")
+            ? browserLocalStorage.getItem("fanzzy-refund-requests")
             : remote.value) || "[]",
         ) as unknown;
         if (Array.isArray(parsed))
@@ -4562,10 +5109,14 @@ export default function Home() {
         phone: order.phone || authUser.phone,
         amount: order.total,
         status: "Requested",
-        reason: "Customer requested a refund",
+        requestType,
+        reason: exchangeDetails
+          ? `${exchangeDetails.reason}${exchangeDetails.reasonNote ? ` · ${exchangeDetails.reasonNote}` : ""}`
+          : "Customer requested a return",
         createdAt: new Date().toISOString(),
         requestedItemIds: validRequestedItems.map((item) => item.orderItemId),
         requestedItems: validRequestedItems,
+        exchangeDetails,
       };
       const nextRequests = [
         nextRequest,
@@ -4577,42 +5128,36 @@ export default function Home() {
       );
       if (saveError)
         throw new Error("Refund request could not be sent. Please try again.");
-      window.localStorage.setItem(
+      browserLocalStorage.setItem(
         "fanzzy-refund-requests",
         JSON.stringify(nextRequests),
       );
       setRefundRequests(nextRequests);
       setReturnSelectionOrder(null);
+      setReturnRequestType("Return");
       setReturnItemQuantities({});
+      resetExchangeRequestDetails();
       window.dispatchEvent(new Event("fanzzy-refund-requests-updated"));
       if (typeof BroadcastChannel !== "undefined") {
         const channel = new BroadcastChannel("fanzzy-refund-requests");
         channel.postMessage({ type: "updated", requests: nextRequests });
         channel.close();
       }
-      announce(`Refund request sent for ${order.id}`);
+      announce(`${requestType} request sent for ${order.id}`);
     } catch (error) {
       announce(
         error instanceof Error
           ? error.message
-          : "Refund request could not be sent. Please try again.",
+          : `${requestType} request could not be sent. Please try again.`,
       );
     } finally {
       setRefundSubmittingId(null);
     }
   };
-  const openReturnRequest = (order: CustomerOrder) => {
-    const returnChoices = onlineRefundChoices(order);
-    if (returnChoices.length < 2) {
-      void requestRefund(
-        order,
-        returnChoices[0]
-          ? [{ orderItemId: returnChoices[0].id, quantity: 1 }]
-          : [],
-      );
-      return;
-    }
+  const openReturnRequest = (order: CustomerOrder, requestType: ReturnRequestKind) => {
     setReturnItemQuantities({});
+    setReturnRequestType(requestType);
+    resetExchangeRequestDetails();
     setReturnSelectionOrder(order);
   };
   const returnSelectionChoices = returnSelectionOrder
@@ -4759,6 +5304,7 @@ export default function Home() {
     setCouponInput("");
     setAppliedCoupon(null);
     setSalesCouponCode("");
+    setValidatedCheckoutCouponCode("");
     setIsPaying(false);
     if (newOrder.inventoryAdjusted === true)
       decrementLocalInventoryOnce(newOrder);
@@ -4859,6 +5405,12 @@ export default function Home() {
       .replace(/-/g, "")
       .toUpperCase();
     const orderId = `#FZ-${orderToken}`;
+    // Prefer the synchronously stored, validated value. This prevents an
+    // Agent coupon from disappearing if Apply and Place order occur in the
+    // same React update cycle.
+    const persistedCouponCode = normalizeCouponCode(
+      checkoutCouponCodeRef.current || appliedCheckoutCouponCode,
+    );
     const pendingOrder: CustomerOrder = {
       id: orderId,
       userId: authUser.id,
@@ -4880,7 +5432,7 @@ export default function Home() {
           }
         : {}),
       paymentStatus: "pending",
-      ...(salesCouponCode || appliedCoupon?.code ? { coupon: salesCouponCode || appliedCoupon?.code } : {}),
+      ...(persistedCouponCode ? { coupon: persistedCouponCode } : {}),
       couponDiscount,
       promotionDiscount: bogoDiscount,
       shippingTotal: deliveryTotal,
@@ -5127,6 +5679,100 @@ export default function Home() {
         candidate.billName?.trim().toLowerCase() === orderedName,
     );
   };
+  const getExchangeReplacementOptions = (
+    choice: ReturnType<typeof onlineRefundChoices>[number],
+  ): ExchangeReplacement[] => {
+    const product = products.find((candidate) =>
+      matchesProductKey(candidate, choice.productId) ||
+      candidate.name.trim().toLowerCase() === choice.productName.trim().toLowerCase(),
+    );
+    if (!product) return [];
+    const originalVariant = choice.variantName.trim().toLowerCase();
+    const originalSize = choice.size.trim().toLowerCase();
+    const isOriginalSelection = (variantName: string, size: string) =>
+      variantName.trim().toLowerCase() === originalVariant &&
+      size.trim().toLowerCase() === originalSize;
+    if (product.variants?.length) {
+      return product.variants.flatMap((variant, index) => {
+        const variantName = (variant.name || `Option ${index + 1}`).trim();
+        const size = (variant.size || "").trim();
+        const stock = Math.max(0, Number(variant.stock ?? product.sizeStock?.[size] ?? product.stock) || 0);
+        if (stock < 1 || isOriginalSelection(variantName, size)) return [];
+        return [{
+          key: `${product.id}::${variantName}::${size}`,
+          productId: product.id,
+          productName: product.name,
+          variantName,
+          size,
+          image: variant.image || product.image,
+          stock,
+        }];
+      });
+    }
+    return (product.sizes || []).flatMap((size) => {
+      const normalizedSize = size.trim();
+      const stock = Math.max(0, Number(product.sizeStock?.[normalizedSize] ?? product.stock) || 0);
+      if (!normalizedSize || stock < 1 || isOriginalSelection("", normalizedSize)) return [];
+      return [{
+        key: `${product.id}::::${normalizedSize}`,
+        productId: product.id,
+        productName: product.name,
+        variantName: "",
+        size: normalizedSize,
+        image: product.image,
+        stock,
+      }];
+    });
+  };
+  const resetExchangeRequestDetails = () => {
+    setExchangeReason("");
+    setExchangeReplacement(null);
+    setExchangeEvidenceFiles([]);
+    setExchangeEvidenceError("");
+  };
+  const selectExchangeEvidence = (files: FileList | null) => {
+    const candidates = Array.from(files || []);
+    const validImages = candidates.filter(
+      (file) => file.type.startsWith("image/") && file.size <= 4 * 1024 * 1024,
+    ).slice(0, 3);
+    if (validImages.length !== candidates.length) {
+      setExchangeEvidenceError("Use up to 3 images in JPG, PNG, or WebP format, each no larger than 4 MB.");
+    } else {
+      setExchangeEvidenceError("");
+    }
+    setExchangeEvidenceFiles(validImages);
+  };
+  const selectedExchangeChoice = returnRequestType === "Exchange"
+    ? returnSelectionChoices.find((choice) => Object.prototype.hasOwnProperty.call(returnItemQuantities, choice.id))
+    : undefined;
+  const exchangeReplacementOptions = selectedExchangeChoice
+    ? getExchangeReplacementOptions(selectedExchangeChoice)
+    : [];
+  const exchangeSizeIssue = exchangeReason === "Size too small" || exchangeReason === "Size too large";
+  const exchangeRequestedReplacementOptions = exchangeSizeIssue
+    ? exchangeReplacementOptions.filter((option) => Boolean(option.size.trim()))
+    : [];
+  const exchangeEvidenceRequired = exchangeReason === "Wrong product received" || exchangeReason === "Damaged product";
+  const exchangeDetailsReady = returnRequestType !== "Exchange" || (
+    Boolean(exchangeReason) &&
+    (!exchangeRequestedReplacementOptions.length || Boolean(exchangeReplacement)) &&
+    (!exchangeEvidenceRequired || exchangeEvidenceFiles.length > 0)
+  );
+  const returnSubmitWarning = (() => {
+    if (refundSubmittingId === returnSelectionOrder?.id) return "";
+    if (!Object.keys(returnItemQuantities).length) {
+      return `Select at least one item to ${returnRequestType === "Exchange" ? "exchange" : "return"}.`;
+    }
+    if (returnRequestType !== "Exchange") return "";
+    if (!exchangeReason) return "Choose an exchange reason to continue.";
+    if (exchangeSizeIssue && exchangeRequestedReplacementOptions.length && !exchangeReplacement) {
+      return "Choose a preferred replacement size to continue.";
+    }
+    if (exchangeEvidenceRequired && !exchangeEvidenceFiles.length) {
+      return "Upload at least one image so our team can review this exchange.";
+    }
+    return "";
+  })();
   const openOrderedProduct = (
     item: NonNullable<CustomerOrder["items"]>[number],
   ) => {
@@ -5404,7 +6050,12 @@ export default function Home() {
       </div>
 
       <header className="site-header">
-        <a href="#top" className="wordmark" aria-label="fanZZy home">
+        <a
+          href="#top"
+          className="wordmark"
+          aria-label="fanZZy home"
+          onClick={(event) => scrollToPageAnchor(event, "top")}
+        >
           <img
             {...storefrontImageProps("/fanzzy-mark.png", "110px")}
             decoding="async"
@@ -5414,11 +6065,31 @@ export default function Home() {
           <span className="navbar-brand-name">fanZZy</span>
         </a>
         <nav className="desktop-nav" aria-label="Main navigation">
-          <a href="#shop">Shop</a>
-          <a href="#categories">Collections</a>
-          <a href="#story">The journal</a>
+          <a
+            href="#shop"
+            onClick={(event) => scrollToPageAnchor(event, "shop")}
+          >
+            Shop
+          </a>
+          <a
+            href="#categories"
+            onClick={(event) => scrollToPageAnchor(event, "categories")}
+          >
+            Collections
+          </a>
+          <a
+            href="#story"
+            onClick={(event) => scrollToPageAnchor(event, "story")}
+          >
+            The journal
+          </a>
           <a href={`${siteBasePath}/track-order`}>Track order</a>
-          <a href="#footer">About</a>
+          <a
+            href="#footer"
+            onClick={(event) => scrollToPageAnchor(event, "footer")}
+          >
+            About
+          </a>
         </nav>
         <div className="header-actions">
           <label className="navbar-search">
@@ -5514,7 +6185,9 @@ export default function Home() {
         </div>
         <button
           className="mobile-menu"
-          onClick={() => setMobileNavOpen((current) => !current)}
+          onClick={() =>
+            mobileNavOpen ? closeMobileNav() : setMobileNavOpen(true)
+          }
           aria-label={mobileNavOpen ? "Close menu" : "Open menu"}
           aria-expanded={mobileNavOpen}
         >
@@ -5529,22 +6202,46 @@ export default function Home() {
           aria-label="Mobile navigation"
         >
           <nav aria-label="Mobile navigation links">
-            <a href="#shop" onClick={() => setMobileNavOpen(false)}>
+            <a
+              href="#shop"
+              onClick={(event) => {
+                closeMobileNav();
+                scrollToPageAnchor(event, "shop");
+              }}
+            >
               Shop <span>↗</span>
             </a>
-            <a href="#categories" onClick={() => setMobileNavOpen(false)}>
+            <a
+              href="#categories"
+              onClick={(event) => {
+                closeMobileNav();
+                scrollToPageAnchor(event, "categories");
+              }}
+            >
               Collections <span>↗</span>
             </a>
-            <a href="#story" onClick={() => setMobileNavOpen(false)}>
+            <a
+              href="#story"
+              onClick={(event) => {
+                closeMobileNav();
+                scrollToPageAnchor(event, "story");
+              }}
+            >
               The journal <span>↗</span>
             </a>
             <a
               href={`${siteBasePath}/track-order`}
-              onClick={() => setMobileNavOpen(false)}
+              onClick={closeMobileNav}
             >
               Track order <span>↗</span>
             </a>
-            <a href="#footer" onClick={() => setMobileNavOpen(false)}>
+            <a
+              href="#footer"
+              onClick={(event) => {
+                closeMobileNav();
+                scrollToPageAnchor(event, "footer");
+              }}
+            >
               About <span>↗</span>
             </a>
           </nav>
@@ -5597,7 +6294,7 @@ export default function Home() {
       )}
 
       {heroSlides.length > 0 && (
-        <section className="hero hero-background" id="top">
+        <section className="hero hero-background">
           <div className="hero-slide-layer" key={heroSlides[heroSlideIndex]}>
             <img
               {...storefrontImageProps(heroSlides[heroSlideIndex], "100vw")}
@@ -5650,8 +6347,8 @@ export default function Home() {
                       >
                         <img
                           {...storefrontImageProps(
-                            category.image ||
-                              categoryImageFallback(category.name, index),
+                            offlineCategoryImage(category, products, categoryImageFallback(category.name, index),
+                              process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test" && ["live-read-only", "production-snapshot"].includes(process.env.NEXT_PUBLIC_FANZZY_DATA_MODE || "")),
                             "(max-width: 640px) 46vw, 24vw",
                           )}
                           loading={index < 4 ? "eager" : "lazy"}
@@ -5723,6 +6420,34 @@ export default function Home() {
         </section>
       )}
 
+      {merchCollections.length > 0 && (
+        <section className="section-block landing-collections-section" aria-labelledby="landing-collections-title">
+          <div className="merch-collections-heading">
+            <div>
+              <p className="eyebrow">CURATED COLLECTIONS</p>
+              <h2 id="landing-collections-title">Explore our <em>edits.</em></h2>
+            </div>
+            <a className="text-link" href={`${siteBasePath}/collections`}>View all collections <span>↗</span></a>
+          </div>
+          <div className="merch-collection-grid">
+            {merchCollections.map((collection, index) => {
+              const coverProduct = collection.productSkus
+                .map((sku) => products.find((product) => product.sku === sku))
+                .find((product): product is Product => Boolean(product));
+              return <a className="merch-collection-card" href={`${siteBasePath}/?collection=${encodeURIComponent(collection.id)}#shop`} key={collection.id}>
+                <img {...storefrontImageProps(collection.coverImage || coverProduct?.image || categoryImageFallback(collection.name, index), "(max-width: 640px) 92vw, 32vw")} loading="lazy" decoding="async" alt={`${collection.name} collection`} />
+                <span className="merch-collection-overlay" />
+                <span>
+                  <small>{collection.featured ? "FEATURED COLLECTION" : "CURATED COLLECTION"}</small>
+                  <strong>{collection.name}</strong>
+                  <em>{collection.productSkus.length} pieces · Explore ↗</em>
+                </span>
+              </a>;
+            })}
+          </div>
+        </section>
+      )}
+
       <section className="manifesto">
         <p className="eyebrow">THE FANZZY STANDARD</p>
         <h2>
@@ -5743,13 +6468,11 @@ export default function Home() {
       >
         <div className="section-heading">
           <div>
-            <p className="eyebrow">CURATED FOR YOU</p>
-            <h2>
-              Pieces worth <em>keeping.</em>
-            </h2>
+            <p className="eyebrow">{activeMerchCollection ? "CURATED COLLECTION" : "CURATED FOR YOU"}</p>
+            {activeMerchCollection ? <h2>{activeMerchCollection.name} <em>edit.</em></h2> : <h2>Pieces worth <em>keeping.</em></h2>}
           </div>
-          <a className="text-link" href="#footer">
-            Shop all <span>↗</span>
+          <a className="text-link" href={activeMerchCollection ? `${siteBasePath}/#shop` : "#shop"} onClick={activeMerchCollection ? undefined : (event) => scrollToPageAnchor(event, "shop")}>
+            {activeMerchCollection ? "All pieces" : "Shop all"} <span>↗</span>
           </a>
         </div>
         {promotionalOffers.length > 0 && (
@@ -5779,7 +6502,7 @@ export default function Home() {
           </div>
         )}
         <div className="filter-row">
-          <div className="filter-pills">
+          {activeMerchCollection ? <a className="text-link" href={`${siteBasePath}/#shop`}>← Browse all pieces</a> : <div className="filter-pills">
             <button
               className={activeCategory === "All pieces" ? "active" : ""}
               onClick={() => selectCategory("All pieces")}
@@ -5818,7 +6541,7 @@ export default function Home() {
                 )}
               </button>
             ))}
-          </div>
+          </div>}
           <div className="filter-tools">
             <label className="product-sort-control">
               <span>Sort by</span>
@@ -5841,12 +6564,13 @@ export default function Home() {
             </span>
           </div>
         </div>
+        {catalogLoadFailed && <p role="status" className="muted">The latest pieces could not be loaded. <button type="button" className="text-link" onClick={() => { setCatalogLoading(true); window.dispatchEvent(new Event("fanzzy-products-updated")); }}>Retry loading pieces</button></p>}
         <div className="product-grid">
           {catalogLoading ? (
             <p className="muted">Loading pieces…</p>
           ) : !filteredProducts.length ? (
             <p className="muted">
-              No pieces found. Try another category or search.
+              {activeMerchCollection ? "No pieces have been added to this collection yet." : "No pieces found. Try another category or search."}
             </p>
           ) : (
             filteredProducts.map((product) => {
@@ -5917,7 +6641,11 @@ export default function Home() {
             is made for these small rituals — the ones that make a day feel like
             yours.
           </p>
-          <a className="button button-dark" href="#footer">
+          <a
+            className="button button-dark"
+            href="#story"
+            onClick={(event) => scrollToPageAnchor(event, "story")}
+          >
             Read our story <span>↗</span>
           </a>
           <div className="editorial-sign">
@@ -6025,7 +6753,11 @@ export default function Home() {
 
       <footer className="site-footer" id="footer">
         <div className="footer-brand">
-          <a href="#top" className="wordmark wordmark-light">
+          <a
+            href="#top"
+            className="wordmark wordmark-light"
+            onClick={(event) => scrollToPageAnchor(event, "top")}
+          >
             <img
               {...storefrontImageProps("/fanzzy-mark.png", "110px")}
               decoding="async"
@@ -6041,17 +6773,78 @@ export default function Home() {
         </div>
         <div>
           <p className="eyebrow light">Explore</p>
-          <a href="#shop">New arrivals</a>
-          <a href="#shop">Bestsellers</a>
-          <a href="#categories">Collections</a>
-          <a href="#shop">Gift cards</a>
+          <a
+            href="#shop"
+            onClick={(event) => scrollToPageAnchor(event, "shop")}
+          >
+            New arrivals
+          </a>
+          <a
+            href="#shop"
+            onClick={(event) => scrollToPageAnchor(event, "shop")}
+          >
+            Bestsellers
+          </a>
+          <a
+            href="#categories"
+            onClick={(event) => scrollToPageAnchor(event, "categories")}
+          >
+            Collections
+          </a>
+          <a
+            href="#shop"
+            onClick={(event) => scrollToPageAnchor(event, "shop")}
+          >
+            Gift cards
+          </a>
         </div>
         <div>
           <p className="eyebrow light">Need a hand?</p>
-          <a href="#footer">Contact us</a>
-          <a href="#footer">Shipping & returns</a>
-          <a href="#footer">Care guide</a>
-          <a href="#footer">FAQs</a>
+          <a
+            href="#footer"
+            onClick={(event) => scrollToPageAnchor(event, "footer")}
+          >
+            Contact us
+          </a>
+          <a className="contact-link" href="tel:+919249536162">
+            <svg
+              className="contact-icon"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path d="M7.1 3.8 5.7 5.2c-.8.8-.9 2-.4 3.1 2.2 4.7 5.7 8.2 10.4 10.4 1 .5 2.3.3 3.1-.4l1.4-1.4c.5-.5.5-1.3 0-1.8l-2.7-2.7c-.5-.5-1.2-.5-1.7-.1l-1.5 1.1a13.8 13.8 0 0 1-4.7-4.7l1.1-1.5c.4-.5.3-1.3-.1-1.7L8.9 3.8c-.5-.5-1.3-.5-1.8 0Z" />
+            </svg>
+            9249536162
+          </a>
+          <a className="contact-link" href="mailto:fanzzy@vestanoretail.com">
+            <svg
+              className="contact-icon"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <rect x="3.5" y="5.5" width="17" height="13" rx="1.5" />
+              <path d="m4.5 7 7.5 6 7.5-6" />
+            </svg>
+            fanzzy@vestanoretail.com
+          </a>
+          <a
+            href="#footer"
+            onClick={(event) => scrollToPageAnchor(event, "footer")}
+          >
+            Shipping &amp; returns
+          </a>
+          <a
+            href="#footer"
+            onClick={(event) => scrollToPageAnchor(event, "footer")}
+          >
+            Care guide
+          </a>
+          <a
+            href="#footer"
+            onClick={(event) => scrollToPageAnchor(event, "footer")}
+          >
+            FAQs
+          </a>
         </div>
         <div>
           <p className="eyebrow light">Follow along</p>
@@ -6076,7 +6869,13 @@ export default function Home() {
           >
             Pinterest ↗
           </a>
-          <a href="#footer">WhatsApp ↗</a>
+          <a
+            href="https://wa.me/919249536162"
+            target="_blank"
+            rel="noreferrer"
+          >
+            WhatsApp ↗
+          </a>
           <p className="footer-small">
             Made with intention in India.
             <br />© Fanzzy 2024
@@ -6660,7 +7459,9 @@ export default function Home() {
                           <strong>{product.name}</strong>
                           <small>
                             {product.category} ·{" "}
-                            {formatINR(getCustomerPrice(product))}
+                            {hasSellablePrice(product)
+                              ? formatINR(getCustomerPrice(product))
+                              : "Price unavailable"}
                           </small>
                         </span>
                         <b>↗</b>
@@ -6668,6 +7469,7 @@ export default function Home() {
                       <div className="saved-card-actions">
                         <button
                           className="module-secondary"
+                          disabled={!hasSellablePrice(product)}
                           onClick={() => {
                             addToCart(product);
                             setSavedOpen(false);
@@ -6844,7 +7646,13 @@ export default function Home() {
                     order.refundStatus === "Refunded";
                   const displayedStatus = refundCompleted
                     ? "Refunded"
-                    : order.status;
+                    : refundRequest?.requestType === "Exchange" &&
+                        refundRequest.status !== "Delivered"
+                      ? `Exchange ${refundRequest.status}`
+                      : order.status;
+                  const displayedStatusClass = displayedStatus
+                    .toLowerCase()
+                    .replace(/\s+/g, "-");
                   return (
                   <article className="customer-order-card" key={order.id}>
                     <div className="customer-order-head">
@@ -6859,7 +7667,7 @@ export default function Home() {
                         </small>
                       </div>
                       <span
-                        className={`customer-order-status ${displayedStatus.toLowerCase()}`}
+                        className={`customer-order-status ${displayedStatusClass}`}
                       >
                         {displayedStatus}
                       </span>
@@ -7018,22 +7826,62 @@ export default function Home() {
                     {order.status === "Delivered" && (
                       <div className="customer-refund-action">
                         {refundRequest ? (
-                          <span>
-                            {refundCompleted
-                              ? "Refund completed"
-                              : `Refund request: ${refundRequest.status}`}
-                          </span>
-                        ) : (
-                          <button
-                            className="module-secondary"
-                            type="button"
-                            disabled={refundSubmittingId === order.id}
-                            onClick={() => openReturnRequest(order)}
+                          <div
+                            className={`customer-return-request-status ${refundRequest.requestType === "Exchange" ? "is-exchange" : "is-return"}`}
+                            role="status"
+                            aria-label={`${refundRequest.requestType} request ${refundRequest.status}`}
                           >
-                            {refundSubmittingId === order.id
-                              ? "Sending return request…"
-                              : "Return"}
-                          </button>
+                            <span>
+                              {refundRequest.requestType === "Exchange"
+                                ? "Exchange request"
+                                : refundCompleted
+                                  ? "Return refund"
+                                  : "Return request"}
+                            </span>
+                            <strong>
+                              {refundCompleted && refundRequest.requestType !== "Exchange"
+                                ? "Completed"
+                                : refundRequest.requestType === "Exchange" && refundRequest.status === "Delivered"
+                                  ? "Replacement delivered"
+                                : refundRequest.status}
+                            </strong>
+                            <small>
+                              {refundRequest.requestType === "Exchange"
+                                ? [
+                                    refundRequest.exchangeDetails?.reason,
+                                    refundRequest.exchangeDetails?.replacement?.size
+                                      ? `Preferred size: ${refundRequest.exchangeDetails.replacement.size}`
+                                      : undefined,
+                                    refundRequest.exchangeShipment?.liveStatus
+                                      ? `Delhivery: ${refundRequest.exchangeShipment.liveStatus}`
+                                      : refundRequest.exchangeShipment?.awb
+                                        ? `Replacement AWB: ${refundRequest.exchangeShipment.awb}`
+                                        : undefined,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" · ") || "We’ll review your exchange request shortly."
+                                : `Request ID ${refundRequest.id}`}
+                            </small>
+                          </div>
+                        ) : (
+                          <div>
+                            <button
+                              className="module-secondary"
+                              type="button"
+                              disabled={refundSubmittingId === order.id}
+                              onClick={() => openReturnRequest(order, "Return")}
+                            >
+                              Return
+                            </button>
+                            <button
+                              className="module-secondary"
+                              type="button"
+                              disabled={refundSubmittingId === order.id}
+                              onClick={() => openReturnRequest(order, "Exchange")}
+                            >
+                              Exchange
+                            </button>
+                          </div>
                         )}
                       </div>
                     )}
@@ -7127,7 +7975,9 @@ export default function Home() {
           onClick={() => {
             if (refundSubmittingId !== returnSelectionOrder.id) {
               setReturnSelectionOrder(null);
+              setReturnRequestType("Return");
               setReturnItemQuantities({});
+              resetExchangeRequestDetails();
             }
           }}
         >
@@ -7145,13 +7995,15 @@ export default function Home() {
               disabled={refundSubmittingId === returnSelectionOrder.id}
               onClick={() => {
                 setReturnSelectionOrder(null);
+                setReturnRequestType("Return");
                 setReturnItemQuantities({});
+                resetExchangeRequestDetails();
               }}
             >
               ×
             </button>
-            <p className="eyebrow">SELECT RETURN ITEMS</p>
-            <h2 id="return-selection-title">What would you like to return?</h2>
+            <p className="eyebrow">SELECT {returnRequestType.toUpperCase()} ITEMS</p>
+            <h2 id="return-selection-title">What would you like to {returnRequestType === "Exchange" ? "exchange" : "return"}?</h2>
             <form
               className="customer-cancel-confirmation-form"
               onSubmit={(event) => {
@@ -7164,20 +8016,23 @@ export default function Home() {
                       quantity: Math.floor(Number(quantity)),
                     }),
                   ),
+                  returnRequestType,
                 );
               }}
             >
               <p>
-                Choose the product lines you want to return. Our team will
-                review your request before a refund is issued.
+                {returnRequestType === "Exchange"
+                  ? "Choose the product lines you want to exchange. Our team will review your request and arrange the replacement."
+                  : "Choose the product lines you want to return. Our team will review your request before a refund is issued."}
               </p>
               <fieldset
                 className="customer-cancel-items"
                 disabled={refundSubmittingId === returnSelectionOrder.id}
               >
                 <legend>
-                  Select items to return <span aria-hidden="true">*</span>
+                  Select items to {returnRequestType === "Exchange" ? "exchange" : "return"} <span aria-hidden="true">*</span>
                 </legend>
+                {returnRequestType === "Exchange" && <p className="customer-exchange-hint">Choose one product line. You can exchange more items in a separate request.</p>}
                 {returnSelectionChoices.map((choice) => {
                   const selected = Object.prototype.hasOwnProperty.call(
                     returnItemQuantities,
@@ -7196,14 +8051,19 @@ export default function Home() {
                         <input
                           type="checkbox"
                           checked={selected}
-                          onChange={(event) =>
+                          onChange={(event) => {
+                            if (returnRequestType === "Exchange") {
+                              resetExchangeRequestDetails();
+                              setReturnItemQuantities(event.target.checked ? { [choice.id]: "1" } : {});
+                              return;
+                            }
                             setReturnItemQuantities((current) => {
                               const next = { ...current };
                               if (event.target.checked) next[choice.id] = "1";
                               else delete next[choice.id];
                               return next;
-                            })
-                          }
+                            });
+                          }}
                         />
                         <span>
                           <strong>{label}</strong>
@@ -7231,11 +8091,61 @@ export default function Home() {
                   );
                 })}
               </fieldset>
+              {returnRequestType === "Exchange" && (
+                <section className="customer-exchange-details" aria-label="Exchange details">
+                  <label>
+                    Exchange reason <span aria-hidden="true">*</span>
+                    <select
+                      value={exchangeReason}
+                      disabled={!selectedExchangeChoice || refundSubmittingId === returnSelectionOrder.id}
+                      onChange={(event) => {
+                        setExchangeReason(event.target.value as ExchangeReason | "");
+                        setExchangeReplacement(null);
+                        setExchangeEvidenceError("");
+                      }}
+                    >
+                      <option value="">Choose a reason</option>
+                      {exchangeReasons.map((reason) => <option key={reason} value={reason}>{reason}</option>)}
+                    </select>
+                  </label>
+                  {!selectedExchangeChoice && <p className="customer-exchange-hint">Select a product above before choosing an exchange reason.</p>}
+                  {exchangeSizeIssue && <fieldset className="customer-exchange-replacement" disabled={!selectedExchangeChoice || refundSubmittingId === returnSelectionOrder.id}>
+                    <legend>Preferred replacement size</legend>
+                    {!selectedExchangeChoice ? (
+                      <p>Select a product above to see available sizes.</p>
+                    ) : exchangeRequestedReplacementOptions.length ? (
+                      <div className="customer-exchange-options">
+                        {exchangeRequestedReplacementOptions.map((option) => (
+                          <button
+                            className={exchangeReplacement?.key === option.key ? "active" : ""}
+                            key={option.key}
+                            type="button"
+                            onClick={() => setExchangeReplacement(option)}
+                          >
+                            <strong>Size {option.size}</strong>
+                            <small>{option.size && option.variantName ? `Size ${option.size} · ` : ""}{option.stock} available</small>
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <p>No alternate size is currently available. You can still submit the request and our team will contact you about a replacement.</p>
+                    )}
+                  </fieldset>}
+                  <label className="customer-exchange-evidence">
+                    Images for review {exchangeEvidenceRequired ? <span aria-hidden="true">*</span> : <em>optional</em>}
+                    <input type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={(event) => selectExchangeEvidence(event.target.files)} />
+                    <small>{exchangeEvidenceRequired ? "Required for damaged or incorrect products. " : "Optional. "}Upload up to 3 JPG, PNG, or WebP images, each up to 4 MB.</small>
+                  </label>
+                  {exchangeEvidenceFiles.length > 0 && <ul className="customer-exchange-files">{exchangeEvidenceFiles.map((file) => <li key={`${file.name}-${file.lastModified}`}>{file.name}</li>)}</ul>}
+                  {exchangeEvidenceError && <p className="customer-exchange-error" role="alert">{exchangeEvidenceError}</p>}
+                </section>
+              )}
               <p className="customer-cancel-selection-summary">
                 <strong>{Object.keys(returnItemQuantities).length}</strong> product
                 {Object.keys(returnItemQuantities).length === 1 ? "" : "s"} selected · {" "}
                 <strong>{Object.values(returnItemQuantities).reduce((total, quantity) => total + Math.max(0, Math.floor(Number(quantity) || 0)), 0)}</strong> unit{Object.values(returnItemQuantities).reduce((total, quantity) => total + Math.max(0, Math.floor(Number(quantity) || 0)), 0) === 1 ? "" : "s"}
               </p>
+              {returnSubmitWarning && <p className="customer-return-submit-warning" id="return-submit-warning" role="status"><strong>Before you continue:</strong> {returnSubmitWarning}</p>}
               <div className="confirmation-actions">
                 <button
                   className="module-secondary"
@@ -7243,7 +8153,9 @@ export default function Home() {
                   disabled={refundSubmittingId === returnSelectionOrder.id}
                   onClick={() => {
                     setReturnSelectionOrder(null);
+                    setReturnRequestType("Return");
                     setReturnItemQuantities({});
+                    resetExchangeRequestDetails();
                   }}
                 >
                   Cancel
@@ -7253,21 +8165,20 @@ export default function Home() {
                   type="submit"
                   disabled={
                     !Object.keys(returnItemQuantities).length ||
+                    !exchangeDetailsReady ||
                     refundSubmittingId === returnSelectionOrder.id
                   }
                   aria-disabled={
                     !Object.keys(returnItemQuantities).length ||
+                    !exchangeDetailsReady ||
                     refundSubmittingId === returnSelectionOrder.id
                   }
-                  title={
-                    !Object.keys(returnItemQuantities).length
-                      ? "Select at least one item to return"
-                      : undefined
-                  }
+                  aria-describedby={returnSubmitWarning ? "return-submit-warning" : undefined}
+                  title={returnSubmitWarning || undefined}
                 >
                   {refundSubmittingId === returnSelectionOrder.id
                     ? "Sending request…"
-                    : "Send return request"}
+                    : `Send ${returnRequestType.toLowerCase()} request`}
                 </button>
               </div>
             </form>
@@ -7905,23 +8816,54 @@ export default function Home() {
               password is required.
             </p>
             <div className="otp-auth-form">
-              <label>
-                Mobile number
-                <input
-                  type="tel"
-                  value={authPhone}
-                  onChange={(event) => {
-                    setAuthPhone(event.target.value);
-                    setAuthOtp("");
-                    setOtpSent(false);
-                    setOtpCooldown(0);
-                  }}
-                  placeholder="+91 98765 43210"
-                  inputMode="tel"
-                  autoComplete="tel"
-                  disabled={authLoading}
-                />
-              </label>
+              <div className="otp-phone-row">
+                <label>
+                  Country code
+                  <select
+                    name="country-code"
+                    autoComplete="tel-country-code"
+                    value={authCountry}
+                    onChange={(event) => {
+                      setAuthCountry(event.target.value as typeof authCountry);
+                      setAuthOtp("");
+                      setOtpSent(false);
+                      setOtpCooldown(0);
+                      setOtpCaptcha(null);
+                      setOtpCaptchaAnswer("");
+                      setOtpCaptchaError("");
+                      setAuthMessage("");
+                    }}
+                    disabled={authLoading}
+                  >
+                    {CUSTOMER_SMS_COUNTRIES.map(({ country, callingCode }) => (
+                      <option key={country} value={country}>
+                        {new Intl.DisplayNames(["en"], { type: "region" }).of(country) || country} ({callingCode})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Mobile number
+                  <input
+                    type="tel"
+                    value={authPhone}
+                    onChange={(event) => {
+                      setAuthPhone(event.target.value);
+                      setAuthOtp("");
+                      setOtpSent(false);
+                      setOtpCooldown(0);
+                      setOtpCaptcha(null);
+                      setOtpCaptchaAnswer("");
+                      setOtpCaptchaError("");
+                      setAuthMessage("");
+                    }}
+                    placeholder="98765 43210"
+                    inputMode="tel"
+                    autoComplete="tel-national"
+                    disabled={authLoading}
+                  />
+                </label>
+              </div>
               {otpSent && (
                 <label>
                   6-digit verification code
@@ -7943,6 +8885,41 @@ export default function Home() {
                   />
                 </label>
               )}
+              {otpCaptcha && !otpCaptcha.verified && (
+                <div className="otp-captcha-field">
+                  <label htmlFor="otp-captcha-answer">Security check</label>
+                  <img className="otp-captcha-image" src={otpCaptcha.image} alt="CAPTCHA: type the characters shown in this image" width={255} height={80} />
+                  <button className="otp-captcha-change" type="button" onClick={() => void changeOtpCaptcha()} disabled={authLoading}>
+                    ↻ Change CAPTCHA
+                  </button>
+                  <label htmlFor="otp-captcha-answer">
+                    Type the characters above exactly as shown (case-sensitive)
+                    <input
+                      id="otp-captcha-answer"
+                      value={otpCaptchaAnswer}
+                      onChange={(event) => {
+                        setOtpCaptchaAnswer(
+                          event.target.value.replace(/[^A-Za-z0-9]/g, "").slice(0, 5),
+                        );
+                        setOtpCaptchaError("");
+                      }}
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      maxLength={5}
+                      placeholder="Enter code shown"
+                      disabled={authLoading || otpCaptcha.verified}
+                      aria-invalid={Boolean(otpCaptchaError)}
+                      aria-describedby={otpCaptchaError ? "otp-captcha-error" : undefined}
+                    />
+                  </label>
+                  {otpCaptchaError && <p id="otp-captcha-error" className="otp-captcha-error" role="alert">{otpCaptchaError}</p>}
+                  {!otpCaptcha.verified && <p className="otp-captcha-instruction">Please enter and verify the CAPTCHA to resend the OTP.</p>}
+                  <button className="otp-captcha-verify" type="button" onClick={() => void verifyOtpCaptcha()} disabled={authLoading || otpCaptcha.verified || !otpCaptchaAnswer.trim()}>
+                    {otpCaptcha.verified ? "CAPTCHA verified ✓" : "Verify CAPTCHA"}
+                  </button>
+                </div>
+              )}
               {otpSent ? (
                 <>
                   <button
@@ -7962,7 +8939,7 @@ export default function Home() {
                       className="auth-resend"
                       type="button"
                       onClick={() => void sendOtp()}
-                      disabled={authLoading || otpCooldown > 0}
+                      disabled={authLoading || otpCooldown > 0 || Boolean(otpCaptcha && !otpCaptcha.verified)}
                     >
                       {otpCooldown > 0
                         ? `Resend SMS in ${otpCooldown}s`
@@ -7976,7 +8953,7 @@ export default function Home() {
                     className="google-sign-in"
                     type="button"
                     onClick={() => void sendOtp()}
-                    disabled={authLoading}
+                    disabled={authLoading || Boolean(otpCaptcha && !otpCaptcha.verified)}
                   >
                     <span className="email-otp-mark" aria-hidden="true">
                       ✦
@@ -8024,6 +9001,7 @@ export default function Home() {
                 ×
               </button>
             </div>
+            <div className="checkout-scroll-content" role="region" aria-label="Checkout form" tabIndex={0}>
             <p className="checkout-intro">
               We’ll use your WhatsApp number to confirm your order and delivery
               updates.
@@ -8371,6 +9349,7 @@ export default function Home() {
                     onChange={(event) => {
                       setCouponInput(event.target.value.toUpperCase());
                       setSalesCouponCode("");
+                      setValidatedCheckoutCouponCode("");
                       setAppliedCoupon(null);
                     }}
                     placeholder="Enter coupon code"
@@ -8384,9 +9363,9 @@ export default function Home() {
                     Apply
                   </button>
                 </div>
-                {(appliedCoupon || salesCouponCode) && (
+                {appliedCheckoutCouponCode && (
                   <p className="coupon-success">
-                    {salesCouponCode || appliedCoupon?.code} applied{couponDiscount > 0 ? ` · ${formatINR(couponDiscount)} off` : " · the best eligible offer will apply"}
+                    {appliedCheckoutCouponCode} applied{couponDiscount > 0 ? ` · ${formatINR(couponDiscount)} off` : " · the best eligible offer will apply"}
                   </p>
                 )}
                 {!onlineOffersReady && <p className="coupon-success" role="status">Checking current offers before checkout…</p>}
@@ -8458,6 +9437,7 @@ export default function Home() {
                   : "Saving your order and opening secure payment…"}
               </p>
             )}
+            </div>
           </section>
         </div>
       )}
@@ -8498,7 +9478,7 @@ export default function Home() {
                 src={
                   quickProductImageOverride ||
                   selectedVariant?.image ||
-                  quickProduct.image
+                  quickProduct.image || undefined
                 }
                 alt={
                   selectedVariant?.name
@@ -8517,8 +9497,11 @@ export default function Home() {
               <p className="eyebrow">{quickProduct.category}</p>
               <h2>{quickProduct.name}</h2>
               <div className="price-row">
-                <span>{formatINR(websiteProductOffer(onlineSalesPromotions, { productId: quickProduct.sku || quickProduct.id, category: quickProduct.category, price: quickProduct.price }, onlineOfferTime).price)}</span>
-                <del>{formatINR(websiteProductOffer(onlineSalesPromotions, { productId: quickProduct.sku || quickProduct.id, category: quickProduct.category, price: quickProduct.price }, onlineOfferTime).name ? quickProduct.price : getComparePrice(quickProduct))}</del>
+                {quickProductPriceAvailable ? <>
+                  <span>{formatINR(websiteProductOffer(onlineSalesPromotions, { productId: quickProduct.sku || quickProduct.id, category: quickProduct.category, price: quickProduct.price }, onlineOfferTime).price)}</span>
+                  {(websiteProductOffer(onlineSalesPromotions, { productId: quickProduct.sku || quickProduct.id, category: quickProduct.category, price: quickProduct.price }, onlineOfferTime).name ? quickProduct.price : getComparePrice(quickProduct)) > websiteProductOffer(onlineSalesPromotions, { productId: quickProduct.sku || quickProduct.id, category: quickProduct.category, price: quickProduct.price }, onlineOfferTime).price &&
+                    <del>{formatINR(websiteProductOffer(onlineSalesPromotions, { productId: quickProduct.sku || quickProduct.id, category: quickProduct.category, price: quickProduct.price }, onlineOfferTime).name ? quickProduct.price : getComparePrice(quickProduct))}</del>}
+                </> : <span>Price unavailable</span>}
               </div>
               {getProductVariantType(quickProduct) === "normal" &&
               quickProduct.variants?.length ? (
@@ -8591,7 +9574,7 @@ export default function Home() {
                   </div>
                 </div>
               ) : null}
-              {quickOffers.length > 0 && (
+              {quickProductPriceAvailable && quickOffers.length > 0 && (
                 <div className="storefront-promotion-picker">
                   <span className="promotion-picker-label">
                     Special offer available
@@ -8808,7 +9791,7 @@ export default function Home() {
                   <button
                     className="button button-dark full-width"
                     type="button"
-                    disabled={selectedVariantStock <= 0}
+                    disabled={selectedVariantStock <= 0 || !quickProductPriceAvailable}
                     onClick={() => {
                       addToCart(
                         quickProduct,
@@ -8821,7 +9804,9 @@ export default function Home() {
                       );
                     }}
                   >
-                    {selectedVariantStock > 0 ? "Buy now" : "Sold out"}{" "}
+                    {quickProductPriceAvailable
+                      ? selectedVariantStock > 0 ? "Buy now" : "Sold out"
+                      : "Price unavailable"}{" "}
                     <span>↗</span>
                   </button>
                 </div>

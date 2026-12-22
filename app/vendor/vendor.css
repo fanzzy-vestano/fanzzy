@@ -15,7 +15,8 @@
 /* Keep the vendor storefront hero compact after the storefront polish rules. */
 .vendor-store-hero{min-height:240px;padding:30px clamp(24px,5vw,72px)}
 .vendor-store-logo{height:88px;width:88px}
-.vendor-store-hero h1{font-size:clamp(2.5rem,3.3vw,3.9rem)}
+.vendor-store-hero>div:last-child{flex:1;min-width:0}
+.vendor-store-hero h1{font-size:clamp(2.5rem,3.3vw,3.9rem);overflow-wrap:anywhere}
 @media(max-width:720px){.vendor-store-hero{min-height:220px;padding:26px 20px}.vendor-store-logo{height:76px;width:76px}.vendor-store-hero h1{font-size:clamp(2.25rem,11vw,3.25rem)}}
 
 /* Keep storefront products at catalogue-card size instead of stretching one item full width. */

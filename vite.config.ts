@@ -1,5 +1,7 @@
 import vinext from "vinext";
 import { defineConfig } from "vite";
+import { localReadOnlyPlugin } from "./scripts/live-readonly-proxy.mjs";
+import { isolatedAuditPlugin } from "./scripts/isolated-audit-plugin.mjs";
 
 // macOS Seatbelt blocks FSEvents, so Codex previews need polling for HMR.
 const isCodexSeatbeltSandbox = process.env.CODEX_SANDBOX === "seatbelt";
@@ -39,15 +41,26 @@ export default defineConfig(async ({ command }) => {
   process.env.WRANGLER_LOG_PATH ??= ".wrangler/logs";
   process.env.MINIFLARE_REGISTRY_PATH ??= ".wrangler/registry";
 
+  // Windows local tests use Vinext's Node runtime. The Workers development
+  // runtime can fail before opening its HTTP listener on Windows.
+  const useNodeLocalRuntime = isLocalTest && process.platform === "win32";
   // Wrangler snapshots its log path while the Cloudflare plugin is imported.
-  const { cloudflare } = await import("@cloudflare/vite-plugin");
+  const workerPlugins = useNodeLocalRuntime ? [] : [
+    (await import("@cloudflare/vite-plugin")).cloudflare({
+      viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
+      ...(isLocalTest ? { persistState: false } : {}),
+      config: localBindingConfig,
+    }),
+  ];
 
   return {
+    ...(isLocalTest && process.env.FANZZY_LOCAL_OFFLINE_SNAPSHOT === "1" ? { cacheDir: process.env.FANZZY_LOCAL_WRITABLE_SANDBOX === "1" ? "node_modules/.vite-writable-sandbox" : "node_modules/.vite-offline-snapshot" } : {}),
     define: {
       // GitHub Pages is a public static host. Admin authentication there must
       // use Supabase's browser session, never a password embedded in the app.
       "process.env.NEXT_PUBLIC_STATIC_BUILD": JSON.stringify(process.env.GITHUB_PAGES === "true"),
       "process.env.NEXT_PUBLIC_FANZZY_ENV": JSON.stringify(isLocalTest ? "local-test" : process.env.NEXT_PUBLIC_FANZZY_ENV || ""),
+      "process.env.NEXT_PUBLIC_FANZZY_DATA_MODE": JSON.stringify(process.env.NEXT_PUBLIC_FANZZY_DATA_MODE || ""),
       "process.env.NEXT_PUBLIC_SUPABASE_URL": JSON.stringify(process.env.NEXT_PUBLIC_SUPABASE_URL || ""),
       "process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY": JSON.stringify(process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || ""),
       "process.env.NEXT_PUBLIC_CUSTOMER_AUTH_API_URL": JSON.stringify(
@@ -69,17 +82,20 @@ export default defineConfig(async ({ command }) => {
     // socket then masks the actual storefront with a secondary `send` error.
     // HMR itself remains available where the socket is supported.
     server: {
+      ...(isLocalTest && process.env.FANZZY_LOCAL_OFFLINE_SNAPSHOT === "1" ? { fs: { deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/.local-*/**", "**/work/**"] } } : {}),
+      ...(process.env.FANZZY_LOCAL_LIVE_READ_ONLY === "1" || process.env.FANZZY_LOCAL_AUDIT === "1" ? { strictPort: true, watch: { ignored: ["**/app/globals.css", "**/.local-*/**", "**/work/**"] } } : {}),
       forwardConsole: false,
-      ...(isLocalTest && process.env.NEXT_PUBLIC_SUPABASE_URL?.startsWith("http:") ? { proxy: { "/local-db": { target: `http://127.0.0.1:${localDatabasePort}`, changeOrigin: false, rewrite: (path: string) => path.replace(/^\/local-db/, ""), ws: false } } } : {}),
+      ...(isLocalTest && process.env.NEXT_PUBLIC_SUPABASE_URL?.startsWith("http:") ? { proxy: {
+        "/local-db": { target: `http://127.0.0.1:${localDatabasePort}`, changeOrigin: false, rewrite: (path: string) => path.replace(/^\/local-db/, ""), ws: false },
+        ...(process.env.FANZZY_LOCAL_OFFLINE_SNAPSHOT === "1" ? { "/images/offline-snapshot": { target: `http://127.0.0.1:${localDatabasePort}`, changeOrigin: false, rewrite: (path: string) => path.replace(/^\/images\/offline-snapshot/, "/images"), ws: false } } : {}),
+      } } : {}),
       ...(isCodexSeatbeltSandbox ? { watch: { useFsEvents: false, usePolling: true } } : {}),
     },
     plugins: [
+      ...(process.env.FANZZY_LOCAL_LIVE_READ_ONLY === "1" ? [localReadOnlyPlugin()] : []),
+      ...(isLocalTest && process.env.FANZZY_LOCAL_AUDIT === "1" ? [isolatedAuditPlugin()] : []),
       vinext(),
-      cloudflare({
-        viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
-        ...(isLocalTest ? { persistState: false } : {}),
-        config: localBindingConfig,
-      }),
+      ...workerPlugins,
     ],
   };
 });

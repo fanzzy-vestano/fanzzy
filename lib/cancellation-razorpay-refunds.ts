@@ -16,7 +16,12 @@ type RazorpayRefund = {
   currency?: string;
   receipt?: string;
   status?: string;
-  error?: { description?: string };
+  error?: { description?: string; code?: string; reason?: string; field?: string };
+};
+
+type RazorpayBalance = {
+  balance?: number;
+  currency?: string;
 };
 
 const orderIdPattern = /^#FZ-[A-Z0-9-]{6,64}$/i;
@@ -73,6 +78,20 @@ async function createRefund(paymentId: string, amount: number, receipt: string, 
   const known = await existingRefund(paymentId, amount, receipt);
   if (known) return known;
 
+  const balance = await razorpayRead<RazorpayBalance>("balance");
+  const availableBalance = Number(balance.balance);
+  if (
+    balance.currency === "INR" &&
+    Number.isSafeInteger(availableBalance) &&
+    availableBalance < amount
+  ) {
+    const testMode = process.env.RAZORPAY_KEY_ID?.startsWith("rzp_test_") ? "Test Mode " : "";
+    throw new CheckoutError(
+      `Razorpay ${testMode}balance is below the ₹${amount / 100} refund amount. Add funds in Razorpay Dashboard, then try again.`,
+      409,
+    );
+  }
+
   let response: Response;
   let result: RazorpayRefund;
   try {
@@ -86,6 +105,10 @@ async function createRefund(paymentId: string, amount: number, receipt: string, 
         headers: {
           "content-type": "application/json",
           authorization: providerAuthorization(),
+          // Razorpay accepts this deterministic value for safe retries. It is
+          // derived from the exact cancellation, so repeat clicks cannot make
+          // an additional refund for the same record.
+          "x-refund-idempotency": receipt,
         },
         body: JSON.stringify({
           amount,
@@ -111,7 +134,13 @@ async function createRefund(paymentId: string, amount: number, receipt: string, 
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 240);
-    throw new CheckoutError(message || "Razorpay did not accept this refund.", 502);
+    const providerDetails = [result.error?.code, result.error?.reason, result.error?.field]
+      .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+      .join(" · ");
+    throw new CheckoutError(
+      [message || "Razorpay did not accept this refund.", providerDetails].filter(Boolean).join(" — "),
+      502,
+    );
   }
 
   return result;

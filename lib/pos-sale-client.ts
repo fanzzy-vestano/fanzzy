@@ -1,7 +1,7 @@
 import { browserLocalStorage, prepareBrowserStorage, flushBrowserStorage } from "./browser-storage";
 import { adminApiFetch } from "./site-api-client";
 
-type Sale = { id: string; total?: string; items?: unknown[]; customerName?: string; phone?: string; couponDiscount?: number; posPaymentMethod?: string };
+type Sale = { id: string; total?: string; items?: unknown[]; customerName?: string; phone?: string; couponDiscount?: number; posPaymentMethod?: string; posSplitPayment?: { cash: number; upi: number }; posExchange?: unknown };
 export type PosInventorySnapshot = {
   sku: string; stock: number; status: "Published" | "Low stock" | "Draft";
   variants: Array<{ name: string; size?: string; image: string; stock?: number; price?: number }>;
@@ -11,7 +11,7 @@ export type PosSaleResult<T> = { order: T; orders: T[]; products: PosInventorySn
 const pendingKey = "fanzzy-pos-sale-attempt";
 
 export const posBillFingerprint = (order: Sale) => JSON.stringify([
-  order.total, order.items, order.customerName, order.phone, order.couponDiscount, order.posPaymentMethod,
+  order.total, order.items, order.customerName, order.phone, order.couponDiscount, order.posPaymentMethod, order.posSplitPayment, order.posExchange,
 ]);
 
 export function readPendingPosSale<T extends Sale>(): T | null {

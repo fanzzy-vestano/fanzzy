@@ -10,21 +10,41 @@ import { pathToFileURL } from "node:url";
 const identifier = (name) => { if (!/^[a-z_][a-z0-9_]*$/i.test(name)) throw new Error("Invalid database field"); return `"${name}"`; };
 const privateVendorTables = ["vendor_users", "vendor_bank_accounts", "vendor_commission_rules", "vendor_sessions", "vendor_orders", "vendor_order_items", "vendor_order_status_history", "vendor_payouts", "vendor_payout_items", "vendor_notifications", "vendor_audit_logs"];
 const knownTables = new Set(["products", "categories", "store_settings", "vendors", ...privateVendorTables]);
-export async function startLocalDatabase(env) {
+export async function startLocalDatabase(env, options = {}) {
   if (env.FANZZY_ENV !== "local-test" || !/^http:\/\/(127\.0\.0\.1|localhost):\d+\/local-db$/.test(env.NEXT_PUBLIC_SUPABASE_URL)) throw new Error("Local database requires explicit loopback local-test configuration.");
   const root = resolve(import.meta.dirname, "..");
   const snapshotMode = env.FANZZY_DATA_MODE === "production-snapshot";
+  const browserQa = env.FANZZY_BROWSER_QA === "1";
   if (!new Set(["test-fixtures", "production-snapshot"]).has(env.FANZZY_DATA_MODE || "test-fixtures")) throw new Error("Unsupported local data mode.");
   const snapshotFile = join(root, ".local-real-preview", "snapshot.json");
   let snapshot = null;
   if (snapshotMode) {
-    if (!existsSync(snapshotFile)) throw new Error("The local real-data snapshot is missing. Run node scripts/snapshot-production-readonly.mjs first.");
-    try { snapshot = JSON.parse(readFileSync(snapshotFile, "utf8")); } catch { throw new Error("The local real-data snapshot is invalid."); }
-    if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.products) || !Array.isArray(snapshot.categories) || !Array.isArray(snapshot.settings) || !Array.isArray(snapshot.vendors)) throw new Error("The local real-data snapshot has an unsupported format.");
+    if (options.snapshot) {
+      if (env.FANZZY_LOCAL_WRITABLE_SANDBOX !== "1" || env.FANZZY_LOCAL_DATABASE_DIRECTORY !== ".local-writable-sandbox") throw new Error("An imported sandbox copy requires its own local database directory.");
+      snapshot = structuredClone(options.snapshot);
+    } else {
+      if (!existsSync(snapshotFile)) throw new Error("The saved local real-data snapshot is missing.");
+      try { snapshot = JSON.parse(readFileSync(snapshotFile, "utf8")); } catch { throw new Error("The local real-data snapshot is invalid."); }
+    }
+    if (!snapshot || snapshot.version !== 1 || !Number.isFinite(Date.parse(snapshot.capturedAt)) || !Array.isArray(snapshot.products) || !Array.isArray(snapshot.categories) || !Array.isArray(snapshot.settings) || !Array.isArray(snapshot.vendors)) throw new Error("The local real-data snapshot has an unsupported format.");
   }
-  const data = join(root, snapshotMode ? ".local-real-preview" : ".local-test", "postgres");
-  const databasePort = snapshotMode ? 55433 : 55432;
-  const apiPort = snapshotMode ? 54322 : 54321;
+  const configuredDataDirectory = env.FANZZY_LOCAL_DATABASE_DIRECTORY?.trim();
+  if (configuredDataDirectory && !/^\.?[a-z0-9][a-z0-9-]*$/i.test(configuredDataDirectory)) {
+    throw new Error("FANZZY_LOCAL_DATABASE_DIRECTORY must be a single local directory name.");
+  }
+  const dataDirectory = configuredDataDirectory || (snapshotMode ? ".local-real-preview" : browserQa ? ".local-browser-qa" : ".local-test");
+  const data = join(root, dataDirectory, "postgres");
+  // Allow one local-test worktree to run beside another without sharing its
+  // embedded PostgreSQL listener. This setting is ignored by every non-test
+  // runtime because this module is only loaded by scripts/dev-test.mjs.
+  const configuredDatabasePort = Number(env.FANZZY_LOCAL_POSTGRES_PORT);
+  const databasePort = Number.isInteger(configuredDatabasePort) && configuredDatabasePort >= 1024 && configuredDatabasePort <= 65535
+    ? configuredDatabasePort
+    : snapshotMode ? 55433 : browserQa ? 56321 : 55432;
+  const configuredApiPort = Number(env.FANZZY_LOCAL_DATABASE_PORT);
+  const apiPort = Number.isInteger(configuredApiPort) && configuredApiPort >= 1024 && configuredApiPort <= 65535
+    ? configuredApiPort
+    : snapshotMode ? 54322 : browserQa ? 54323 : 54321;
   if (relative(root, data).startsWith("..")) throw new Error("Local database must remain inside this project.");
   const runtime = resolve(process.env.FANZZY_TEST_PG_RUNTIME || join(root, "../../../payment-audit-2026-10-19/db-test/node_modules"));
   const { initdb, pg_ctl } = await import(pathToFileURL(join(runtime, "@embedded-postgres/windows-x64/dist/index.js")));
@@ -36,8 +56,26 @@ export async function startLocalDatabase(env) {
   }
   let started = false;
   try { execFileSync(pg_ctl, ["-D", data, "status"], { stdio: "pipe", windowsHide: true }); }
-  catch { execFileSync(pg_ctl, ["-D", data, "-l", join(data, "server.log"), "-o", `-h 127.0.0.1 -p ${databasePort} -c max_connections=64`, "-w", "start"], { stdio: "ignore", windowsHide: true, timeout: 60000 }); started = true; }
-  const pool = new pg.Pool({ host: "127.0.0.1", port: databasePort, user: "postgres", database: "postgres", password: "", ssl: false, max: 20, statement_timeout: 15000, connectionTimeoutMillis: 5000 });
+  // Keep pg_ctl's startup output outside the database directory. On Windows,
+  // recovery syncs that directory and cannot reopen a log file held by pg_ctl.
+  catch { execFileSync(pg_ctl, ["-D", data, "-l", join(root, dataDirectory, "postgres-startup.log"), "-o", `-h 127.0.0.1 -p ${databasePort} -c max_connections=64`, "-w", "start"], { stdio: "ignore", windowsHide: true, timeout: 60000 }); started = true; }
+  const connection = { host: "127.0.0.1", port: databasePort, user: "postgres", password: "", ssl: false, statement_timeout: 15000, connectionTimeoutMillis: 5000 };
+  let databaseName = "postgres";
+  if (snapshotMode) {
+    // A new capture gets its own database so an older preview remains recoverable.
+    databaseName = `fanzzy_snapshot_${Date.parse(snapshot.capturedAt)}`;
+    const bootstrap = new pg.Client({ ...connection, database: "postgres" });
+    try {
+      await bootstrap.connect();
+      await bootstrap.query("select pg_advisory_lock(7192026, 54322)");
+      if (!(await bootstrap.query("select 1 from pg_database where datname=$1", [databaseName])).rowCount) {
+        await bootstrap.query(`create database ${identifier(databaseName)}`);
+      }
+    } finally {
+      await bootstrap.end();
+    }
+  }
+  const pool = new pg.Pool({ ...connection, database: databaseName, max: 20 });
   await pool.query(`do $$ begin
     if not exists(select 1 from pg_roles where rolname='anon') then create role anon; end if;
     if not exists(select 1 from pg_roles where rolname='authenticated') then create role authenticated; end if;
@@ -50,6 +88,8 @@ export async function startLocalDatabase(env) {
   await pool.query(`alter table products add column if not exists vendor_id text;
     alter table products add column if not exists vendor_status text;
     alter table products add column if not exists public_vendor_visible boolean default true;
+    alter table products add column if not exists barcode text;
+    create unique index if not exists products_barcode_unique on products(barcode) where barcode is not null;
     create table if not exists vendors(id text primary key,slug text,business_name text,logo_url text,cover_url text,description text,featured boolean default false,status text default 'Active',store_visibility text default 'Visible');
     create table if not exists local_test_meta(key text primary key,value text);`);
   // The original local bootstrap used text vendor IDs. Preserve those IDs and
@@ -82,6 +122,10 @@ export async function startLocalDatabase(env) {
           "insert into categories(name,pieces,image,sort_order,section,created_at) values($1,$2,$3,$4,$5,$6) on conflict(name) do update set pieces=excluded.pieces,image=excluded.image,sort_order=excluded.sort_order,section=excluded.section,created_at=excluded.created_at",
           [name, Math.max(0, Math.floor(Number(category.pieces) || 0)), category.image || null, Math.max(0, Math.floor(Number(category.sort_order) || 0)), category.section === "luxury" ? "luxury" : "normal", category.created_at || new Date().toISOString()],
         );
+      }
+      // Preserve fields omitted by the legacy snapshot importer.
+      for (const product of snapshot.products) {
+        if (product.sku) await client.query("update products set customer_visible=$2,barcode=$3 where sku=$1", [product.sku, product.customer_visible !== false, product.barcode || null]);
       }
       for (const setting of snapshot.settings) {
         const key = String(setting?.key || "").trim();
@@ -117,7 +161,9 @@ export async function startLocalDatabase(env) {
       const settings = {
         orders: [], product_variants: {}, product_variant_type: {}, product_sizes: {}, product_size_stock: {}, product_image_adjustments: {},
         product_barcodes: { "LOCAL-RING": "99001", "LOCAL-NECKLACE": "99002", "LOCAL-BANGLE": "99003" },
-        sales_promotions: [], promotional_offers: [], marketing_records: [], agents: [], customers: [], collections: [], refund_requests: [],
+        sales_promotions: [], promotional_offers: [], marketing_records: [
+          { id: "local-save-10", kind: "Coupon", name: "SAVE_10 local test", detail: "10% off the cart subtotal", status: "Active", code: "SAVE_10", discount: "10% off" },
+        ], agents: [], customers: [], collections: [], refund_requests: [],
         delivery_charge: { enabled: true, amount: 30, freeAboveEnabled: true, freeAbove: 500 },
         payment_methods: { online: true, cod: true, codCharge: 0, provider: "Razorpay" },
         pickup_hubs: [{ id: "local-counter", name: "Local test counter", place: "Local preview", active: true }],
@@ -310,9 +356,25 @@ export async function startLocalDatabase(env) {
     }
   }
   await pool.query(readFileSync(join(root, "supabase/migrations/20261019_transactional_checkout.sql"), "utf8"));
+  await pool.query(readFileSync(join(root, "supabase/migrations/20261021_atomic_pos_sales.sql"), "utf8"));
   await pool.query(readFileSync(join(root, "supabase/migrations/20261028_online_sales_promotions.sql"), "utf8"));
-  const allowedOrigins = new Set([new URL(env.NEXT_PUBLIC_SUPABASE_URL).origin, "http://localhost:3000"]);
-  const publicSettings = ["announcement", "hero_image", "hero_slides", "hero_slide_duration", "delivery_charge", "pickup_hubs", "payment_methods", "collections", "agents", "orders", "refund_requests", "walk_in_returns", "local_test_refund_requests", "category_catalog", "product_variants", "product_variant_type", "product_sizes", "product_size_stock", "product_image_adjustments", "promotional_offers", "marketing_records", "product_hsn_codes", "product_bill_names"];
+  await pool.query(readFileSync(join(root, "supabase/migrations/20261118_purchase_orders.sql"), "utf8"));
+  await pool.query(readFileSync(join(root, "supabase/migrations/20261125_physical_scanner_pos_upi.sql"), "utf8"));
+  await pool.query(readFileSync(join(root, "supabase/migrations/20261128_pos_split_cash_upi.sql"), "utf8"));
+  const localAppOrigin = (() => {
+    try {
+      const candidate = new URL(env.FANZZY_LOCAL_APP_ORIGIN || "http://localhost:3000");
+      if (candidate.protocol === "http:" && ["localhost", "127.0.0.1"].includes(candidate.hostname) && candidate.port && !candidate.username && !candidate.password && !candidate.search && !candidate.hash) {
+        return candidate.origin;
+      }
+    } catch {
+      // Fall through to the standard loopback origin.
+    }
+    return "http://localhost:3000";
+  })();
+  const allowedOrigins = new Set([new URL(env.NEXT_PUBLIC_SUPABASE_URL).origin, localAppOrigin]);
+  const publicSettings = ["announcement", "hero_image", "hero_slides", "hero_slide_duration", "delivery_charge", "pickup_hubs", "payment_methods", "collections", "agents", "category_catalog", "product_variants", "product_variant_type", "product_sizes", "product_size_stock", "product_image_adjustments", "promotional_offers", "marketing_records", "product_hsn_codes", "product_bill_names"];
+  if (!snapshotMode) publicSettings.push("orders", "refund_requests", "walk_in_returns", "local_test_refund_requests");
   const isAdmin = (request) => {
     const cookie = (request.headers.cookie || "").split(";").map((part) => part.trim()).find((part) => part.startsWith("fanzzy_admin_session="));
     const signature = cookie?.slice("fanzzy_admin_session=authenticated.".length) || "";
@@ -326,10 +388,12 @@ export async function startLocalDatabase(env) {
     const send = (body, status = 200, extra = {}) => { response.writeHead(status, { ...headers, ...extra }); response.end(request.method === "HEAD" ? undefined : JSON.stringify(body)); };
     try {
       const url = new URL(request.url, "http://127.0.0.1:54321");
+      if (options.serveImage?.(request, response)) return;
       if (request.method === "OPTIONS") { send(null, 204); return; }
       if (url.pathname === "/health") { await pool.query("select 1"); send({ ready: true, database: "persistent-local-postgresql" }); return; }
       const service = request.headers.apikey === env.SUPABASE_SERVICE_ROLE_KEY && request.headers.authorization === `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`;
       const admin = service || isAdmin(request);
+      if (options.storage && await options.storage(request, response, { admin, url })) return;
       if (!service && request.headers.apikey !== env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY) { send({ message: "Local API key required" }, 401); return; }
       if (url.pathname === "/auth/v1/settings") { send({ external: { google: false } }); return; }
       if (url.pathname === "/auth/v1/logout") { send({}); return; }
@@ -343,6 +407,42 @@ export async function startLocalDatabase(env) {
         if (!service) { send({ message: "Server checkout credential required" }, 403); return; }
         const result = await pool.query("select public.fanzzy_checkout($1,$2,$3,$4::jsonb) as result", [body.p_action, body.p_order_id || "", body.p_actor || "", JSON.stringify(body.p_data || {})]);
         send(result.rows[0].result); return;
+      }
+      if (url.pathname === "/rest/v1/rpc/commit_pos_sale") {
+        if (!service || request.method !== "POST") { send({ message: "Server POS credential required" }, 403); return; }
+        try {
+          const result = await pool.query(
+            "select public.commit_pos_sale($1::jsonb,$2::boolean) as result",
+            [JSON.stringify(body.p_order || {}), body.p_verified_upi === true],
+          );
+          send(result.rows[0].result);
+        } catch (error) {
+          send({ code: error.code, message: error.message || "POS transaction failed" }, error.code === "23505" ? 409 : 400);
+        }
+        return;
+      }
+      if (url.pathname === "/rest/v1/rpc/finalize_pos_payment") {
+        if (!service || request.method !== "POST") { send({ message: "Server POS credential required" }, 403); return; }
+        try {
+          const result = await pool.query(
+            "select public.finalize_pos_payment($1,$2,$3::bigint) as result",
+            [body.p_razorpay_order_id || "", body.p_payment_id || "", body.p_amount],
+          );
+          send(result.rows[0].result);
+        } catch (error) {
+          send({ code: error.code, message: error.message || "POS payment finalization failed" }, error.code === "23505" ? 409 : 400);
+        }
+        return;
+      }
+      if (url.pathname === "/rest/v1/rpc/fanzzy_purchase_order") {
+        if (!service || request.method !== "POST") { send({ message: "Server purchase order credential required" }, 403); return; }
+        try {
+          const result = await pool.query("select public.fanzzy_purchase_order($1,$2::uuid,$3,$4::jsonb) as result", [body.p_action, body.p_id || null, body.p_actor, JSON.stringify(body.p_data || {})]);
+          send(result.rows[0].result);
+        } catch (error) {
+          send({ code: error.code, message: error.code === "P0001" ? error.message : "Purchase order transaction failed" }, 400);
+        }
+        return;
       }
       const table = url.pathname.slice("/rest/v1/".length);
       if (!knownTables.has(table)) { send({ code: "42P01", message: "This table is not available in the local test database" }, 404); return; }
@@ -358,10 +458,11 @@ export async function startLocalDatabase(env) {
         else if (operator === "not" && value === "is.null") conditions.push(`${column} is not null`);
         else { const sqlOperator = { eq: "=", neq: "<>", gt: ">", gte: ">=", lt: "<", lte: "<=", like: "like", ilike: "ilike" }[operator]; if (!sqlOperator) throw new Error("Unsupported local filter"); conditions.push(`${column} ${sqlOperator} ${add(value)}`); }
       }
-      // Fixture mode exposes only explicit LOCAL-* records. The real-data
-      // preview has its own database directory and only serves its snapshot.
-      if (!snapshotMode && table === "products") conditions.push("sku like 'LOCAL-%'");
-      if (!snapshotMode && table === "categories") conditions.push("name in ('Rings','Necklaces','Bracelets')");
+      // Fixture mode has its own isolated PostgreSQL directory. Do not hide
+      // records created while testing: a product could be saved successfully,
+      // appear in the current React state, and then seem to vanish after a
+      // refresh because its SKU was not one of the seeded LOCAL-* fixtures.
+      // The real-data preview still uses its separate, read-only snapshot.
       if (!admin && table === "products") conditions.push("status <> 'Draft'");
       if (!admin && table === "vendors") conditions.push("status = 'Active' and store_visibility = 'Visible'");
       if (!admin && table === "store_settings") conditions.push(`(key = any(${add(publicSettings)}) or key like 'vendor_categories:%')`);
@@ -416,7 +517,7 @@ export async function startLocalDatabase(env) {
     } catch (error) { send({ code: error.code || "LOCAL_DATABASE", message: error.message }, 400); }
   });
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(apiPort, "127.0.0.1", resolve); });
-  console.log(`Local PostgreSQL ready · API http://127.0.0.1:${apiPort} · data ${snapshotMode ? ".local-real-preview/postgres (read-only production snapshot)" : ".local-test/postgres"}`);
+  console.log(`Local PostgreSQL ready · API http://127.0.0.1:${apiPort} · data ${dataDirectory}/postgres${snapshotMode ? " (production snapshot)" : " (synthetic fixtures)"}`);
   let stopping = false;
   return { stop: async () => { if (stopping) return; stopping = true; await new Promise((resolve) => server.close(resolve)); await pool.end(); if (started) execFileSync(pg_ctl, ["-D", data, "-m", "fast", "-w", "stop"], { stdio: "ignore", windowsHide: true, timeout: 30000 }); } };
 }

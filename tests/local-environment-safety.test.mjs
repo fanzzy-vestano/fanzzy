@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   buildVinextDevArgs,
   buildSanitizedLocalTestEnv,
+  configureLocalPreviewUrls,
   parseEnvFile,
   validateLocalTestEnv,
 } from "../scripts/dev-test.mjs";
@@ -77,6 +78,23 @@ test("local database configuration accepts only explicit loopback database URLs"
     const env = buildSanitizedLocalTestEnv({ ...validFileEnv, NEXT_PUBLIC_SUPABASE_URL: url }, {});
     assert.match(validateLocalTestEnv(env).join("\n"), /loopback/);
   }
+});
+
+test("isolated database requests use the selected preview port in both local modes", () => {
+  for (const realDataPreview of [false, true]) {
+    const env = buildSanitizedLocalTestEnv({
+      ...validFileEnv,
+      NEXT_PUBLIC_SUPABASE_URL: "http://localhost:3000/local-db",
+    }, {});
+    configureLocalPreviewUrls(env, "3001", realDataPreview);
+    assert.equal(env.FANZZY_LOCAL_APP_ORIGIN, "http://localhost:3001");
+    assert.equal(env.NEXT_PUBLIC_SUPABASE_URL, "http://localhost:3001/local-db");
+    assert.equal(env.SUPABASE_URL, env.NEXT_PUBLIC_SUPABASE_URL);
+    assert.deepEqual(validateLocalTestEnv(env), []);
+  }
+  const hostedTest = buildSanitizedLocalTestEnv(validFileEnv, {});
+  configureLocalPreviewUrls(hostedTest, "3001", false);
+  assert.equal(hostedTest.NEXT_PUBLIC_SUPABASE_URL, validFileEnv.NEXT_PUBLIC_SUPABASE_URL);
 });
 
 test("local-test child env is derived from the file and blocks inherited production overrides", () => {

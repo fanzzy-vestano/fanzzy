@@ -42,6 +42,7 @@ function extractHandler(file, name, owner) {
   let initializer;
   function visit(node) {
     if (ts.isVariableDeclaration(node) && node.name.getText(ast) === name) initializer = node.initializer;
+    if (ts.isJsxAttribute(node) && node.name.getText(ast) === name && ts.isJsxExpression(node.initializer)) initializer = node.initializer.expression;
     ts.forEachChild(node, visit);
   }
   visit(base);
@@ -53,35 +54,37 @@ function extractHandler(file, name, owner) {
   return scope => new Function(...Object.keys(scope), code)(...Object.values(scope));
 }
 const noop = () => {};
+const validProfile = { storeName: "Local store", email: "local@example.invalid", whatsapp: "+919876543210", address: "Synthetic address" };
+const settingHelpers = { sanitizePhoneInput: value => value, isValidPhoneNumber: value => /^\+?\d{7,15}$/.test(value), setProfile: noop };
 
 test("device-only store settings save and restore after refresh with full localStorage", async () => {
   const { IDBFactory } = createRequire(import.meta.url)("fake-indexeddb"), indexedDB = new IDBFactory();
   const first = fakeWindow("full").win; first.indexedDB = indexedDB;
   const storage = loadBrowserStorage(first);
   let message = "";
-  const profile = { storeName: "Local store", email: "local@example.invalid" }, shipping = { freeAbove: "800" };
+  const profile = validProfile, shipping = { freeAbove: "800" };
   await extractHandler("app/admin/page.tsx", "saveSettings", "SettingsWorkspace")({
-    window: first, ...storage, profile, shipping, payments: {}, billDesign: {}, roles: [],
+    window: first, ...storage, ...settingHelpers, profile, shipping, payments: {}, billDesign: {}, roles: [],
     saveStoreSetting: async () => null, onNotify: value => { message = value; },
   })();
   assert.equal(message, "Store settings saved");
   const fresh = fakeWindow("full").win; fresh.indexedDB = indexedDB;
-  let restoredProfile, restoredShipping, ready = false;
+  let restoredProfile, restoredShipping;
   await extractHandler("app/admin/page.tsx", "loadSettings", "SettingsWorkspace")({
     window: fresh, ...loadBrowserStorage(fresh), active: true, profile: {}, shipping: {}, defaultAdminRoles: [],
     defaultPaymentSettings: {}, defaultBillDesignSettings: {}, parsePaymentSettings: value => value,
     fetchStoreSetting: async () => ({ value: null, error: null }),
     setProfile: value => { restoredProfile = value; }, setShipping: value => { restoredShipping = value; },
-    setPayments: noop, setBillDesign: noop, setRoles: noop, setSettingsReady: value => { ready = value; },
+    setPayments: noop, setBillDesign: noop, setRoles: noop,
   })();
-  assert.deepEqual(restoredProfile, profile); assert.deepEqual(restoredShipping, shipping); assert(ready);
+  assert.deepEqual(restoredProfile, profile); assert.deepEqual(restoredShipping, shipping);
 });
 
 test("store settings do not report success when a backend setting fails", async () => {
   const win = fakeWindow("normal").win, storage = loadBrowserStorage(win);
   let message = "";
   await extractHandler("app/admin/page.tsx", "saveSettings", "SettingsWorkspace")({
-    window: win, ...storage, profile: {}, shipping: {}, payments: {}, billDesign: {}, roles: [],
+    window: win, ...storage, ...settingHelpers, profile: validProfile, shipping: {}, payments: {}, billDesign: {}, roles: [],
     saveStoreSetting: async () => new Error("offline"), onNotify: value => { message = value; },
   })();
   assert.match(message, /could not be saved/);
@@ -163,8 +166,8 @@ for (const mode of ["full", "blocked"]) {
       : Response.json({ user, sessionToken: "session_LOCAL" });
     const auth = loadBrowserModule("lib/customer-auth-client.ts", win, {}, storage, { fetch, process: { env: {} } });
     let message = "", verified = false, signedIn;
-    const scope = { window: win, ...storage, ...auth, authPhone: user.phone, authOtp: "123456", otpCooldown: 0,
-      setAuthLoading: noop, setAuthMessage: value => { message = value; }, setOtpSent: noop, setOtpCooldown: noop,
+    const scope = { window: win, ...storage, ...auth, authCountry: "IN", authPhone: user.phone, authOtp: "123456", otpCooldown: 0, otpCaptcha: null, otpCaptchaAnswer: "",
+      setAuthLoading: noop, setAuthMessage: value => { message = value; }, setOtpSent: noop, setOtpCooldown: noop, setOtpCaptcha: noop, setOtpCaptchaAnswer: noop, setOtpCaptchaError: noop,
       setAuthUser: value => { signedIn = value; }, setCheckoutForm: noop, setAuthOtp: noop,
       setAuthJustVerified: value => { verified = value; } };
     await extractHandler("app/page.tsx", "sendOtp", "Home")(scope)();
@@ -178,7 +181,7 @@ for (const mode of ["full", "blocked"]) {
   test("signed-out checkout/orders and vendor cart work with " + mode + " storage", async () => {
     const { win } = fakeWindow(mode), storage = loadBrowserStorage(win);
     let authOpened = false, cartUpdated = false;
-    const scope = { window: win, ...storage, authUser: null, cartItems: [{}], cartStockIssues: [],
+    const scope = { window: win, ...storage, authUser: null, cartItems: [{ price: 10 }], cartStockIssues: [], cartHasProductsWithoutPrice: false,
       checkoutAfterAuthKey: "checkout", ordersAfterAuthKey: "orders", setCartOpen: noop, setQuickProduct: noop,
       setAuthMessage: noop, setAuthOpen: value => { authOpened = value; } };
     await extractHandler("app/page.tsx", "openCheckout", "Home")(scope)();
@@ -199,14 +202,14 @@ for (const mode of ["full", "blocked"]) {
     let saved = false, updated = false, toast = "", zoomed = false;
     await extractHandler("app/page.tsx", "requestRefund", "Home")({
       window: win, ...storage, authUser: { id: "LOCAL" }, refundRequestForOrder: () => null,
-      setRefundSubmittingId: noop, fetchStoreSetting: async () => ({ value: "[]" }),
+      setReturnSelectionOrder: noop, setReturnRequestType: noop, setReturnItemQuantities: noop, resetExchangeRequestDetails: noop, onlineRefundChoices: () => [{ id: "local-item", quantity: 1 }], setRefundSubmittingId: noop, fetchStoreSetting: async () => ({ value: "[]" }),
       saveStoreSetting: async () => { saved = true; return null; },
       setRefundRequests: () => { updated = true; }, announce: value => { toast = value; },
     })({ id: "#LOCAL", status: "Delivered", total: "₹10" });
     assert(saved && updated);
-    assert.match(toast, /Refund request sent/);
-    extractHandler("app/page.tsx", "openZoomedImage", "Home")({
-      window: win, ...storage, zoomedImage: null, overlayScrollY: { current: null },
+    assert.match(toast, /Return request sent/);
+    extractHandler("app/page.tsx", "onImageZoom", "Home")({
+      window: win, ...storage, product: { image: "/fixture", name: "Synthetic zoom" }, zoomedImage: null, overlayScrollY: { current: null },
       overlayReturnScrollStorageKey: "scroll", setZoomedImage: () => { zoomed = true; },
     })({ src: "/fixture" });
     assert(zoomed);
@@ -219,7 +222,7 @@ for (const owner of ["CollectionsWorkspace", "CustomersWorkspace", "AgentsWorksp
     const storage = loadBrowserStorage(win);
     let backendSaved = false, notified = false;
     await extractHandler("app/admin/page.tsx", "persist", owner)({
-      window: win, ...storage, setRecords: noop, setCustomers: noop, setAgents: noop, setOffers: noop,
+      window: win, ...storage, dataCacheKey: value => value, onRecordsChange: noop, setRecords: noop, setCustomers: noop, setAgents: noop, setOffers: noop,
       promotionStorageKey: "promos", saveStoreSetting: async () => { backendSaved = true; return null; },
       onNotify: () => { notified = true; },
     })([], "Saved");
@@ -234,7 +237,7 @@ test("admin initialization, settings, suppliers and order edits survive rejected
   })();
   let count = 0, message = "";
   await extractHandler("app/admin/page.tsx", "saveSettings", "SettingsWorkspace")({
-    window: win, ...storage, profile: {}, shipping: {}, payments: {}, billDesign: {}, roles: [],
+    window: win, ...storage, ...settingHelpers, profile: validProfile, shipping: {}, payments: {}, billDesign: {}, roles: [],
     saveStoreSetting: async () => { count++; return null; }, onNotify: value => { message = value; },
   })();
   assert.equal(count, 2);
@@ -249,7 +252,7 @@ test("admin initialization, settings, suppliers and order edits survive rejected
   assert.equal(busy, false);
   let ordersSaved = false;
   await extractHandler("app/admin/page.tsx", "persistOrders", "OrdersWorkspace")({
-    window: win, ...storage, filterVisibleOrders: value => value, setOrders: noop,
+    window: win, ...storage, dataCacheKey: value => value, filterVisibleOrders: value => value, setOrders: noop,
     fetchStoreOrders: async () => ({ data: [] }), saveStoreOrders: async () => { ordersSaved = true; return null; },
   })([]);
   assert(ordersSaved);
@@ -277,7 +280,7 @@ test("admin refund status updates show success after backend saving", async () =
   const { win } = fakeWindow(), storage = loadBrowserStorage(win);
   let updated = false, notice = "";
   await extractHandler("app/admin/page.tsx", "updateStatus", "RefundRequestsWorkspace")({
-    window: win, ...storage, busyId: null, setBusyId: noop,
+    window: win, ...storage, onlineOrders: [], busyId: null, setBusyId: noop,
     fetchStoreSetting: async () => ({ value: '[{"id":"LOCAL"}]' }),
     parseRefundRequests: JSON.parse, saveStoreSetting: async () => null,
     setRequests: () => { updated = true; }, onNotify: value => { notice = value; },
@@ -323,7 +326,7 @@ test("catalog retries compact persistence when full image cache cannot fit", () 
     if (value.includes("data:")) throw new DOMException("Storage full", "QuotaExceededError");
     nativeSet(key, value);
   };
-  extractHandler("app/page.tsx", "persistStorefrontProductCache")({ window: b.win, ...storage, storefrontProductCacheKey: "catalog" })([
+  extractHandler("app/page.tsx", "persistStorefrontProductCache")({ window: b.win, ...storage, dataCacheKey: () => "catalog" })([
     { id: "product", image: "data:image/png;base64,fixture", variants: [] },
   ]);
   assert.equal(attempts, 2);

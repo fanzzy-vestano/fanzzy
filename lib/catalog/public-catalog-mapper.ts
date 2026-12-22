@@ -1,3 +1,5 @@
+import { productDisplayPrice } from "./product-display-price.mjs";
+
 export const PUBLIC_CATALOG_VERSION = 1;
 
 export type PublicCatalogSection = "normal" | "luxury";
@@ -193,26 +195,6 @@ const isDemoProduct = (product: { name?: unknown; sku?: unknown }) =>
   demoProductNames.has(String(product.name ?? "").trim().toLowerCase()) ||
   /^LST-(AUR|SOL|MUS|ORB)-\d+$/i.test(String(product.sku ?? ""));
 
-const getDisplayDiscountPercent = (product: { id?: string; sku?: string; price: number }) => {
-  const salePrice = Number(product.price);
-  if (!Number.isFinite(salePrice) || salePrice <= 0) return 0;
-  const key = normalizeProductKey(product.id || product.sku);
-  const maxExclusive = salePrice < 100 ? 9 : 10;
-  const hash = Array.from(key).reduce((total, character) => (total * 31 + character.charCodeAt(0)) % maxExclusive, 0);
-  return (salePrice < 100 ? 68 : 51) + hash;
-};
-
-const getDisplayComparePrice = (product: { id?: string; sku?: string; price: number }) => {
-  const salePrice = Number(product.price);
-  const discount = getDisplayDiscountPercent(product);
-  if (!Number.isFinite(salePrice) || salePrice <= 0 || discount <= 0) return salePrice;
-  const idealMrp = Math.max(salePrice + 1, Math.ceil(salePrice / (1 - discount / 100)));
-  for (let mrp = Math.max(salePrice + 1, idealMrp - 2); mrp <= idealMrp + 2; mrp += 1) {
-    if (Math.round(((mrp - salePrice) / mrp) * 100) === discount) return mrp;
-  }
-  return idealMrp;
-};
-
 const storedCompareAt = (value: unknown) => {
   if (value === undefined || value === null || value === "") return undefined;
   const parsed = numberOr(value, Number.NaN);
@@ -304,6 +286,7 @@ const isLuxuryCategory = (category: string, knownCategories: PublicCatalogCatego
 
 const isPublicProduct = (row: Record<string, unknown>, vendors: Map<string, PublicCatalogVendor>) => {
   if (isDemoProduct(row)) return false;
+  if (row.customer_visible === false) return false;
   const status = text(row.status) || "Published";
   if (status === "Draft") return false;
   const vendorId = text(row.vendor_id);
@@ -380,8 +363,9 @@ export function buildPublicCatalogResponse(input: PublicCatalogMapperInput): Pub
           : stock <= 0;
       const vendorId = text(row.vendor_id);
       const vendor = vendorId ? vendors.get(vendorId) : undefined;
-      const displayDiscountPercent = getDisplayDiscountPercent({ id: text(row.id), sku: text(row.sku), price });
-      const displayCompareAt = getDisplayComparePrice({ id: text(row.id), sku: text(row.sku), price });
+      const displayPricing = productDisplayPrice(price, row.compare_at);
+      const displayDiscountPercent = displayPricing.discountPercent;
+      const displayCompareAt = displayPricing.compareAt;
 
       return {
         sku,

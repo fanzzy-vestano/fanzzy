@@ -69,7 +69,7 @@ export async function authorizeMobileQuote(order: InputOrder, website = false, l
     return response.json();
   };
   const [products, vendors, settings] = await Promise.all([
-    read("products?select=sku,name,category,stock,price,status,image,vendor_id,vendor_status,public_vendor_visible"),
+    read("products?select=sku,name,category,stock,price,status,image,customer_visible,vendor_id,vendor_status,public_vendor_visible"),
     read("vendors?select=id,slug,business_name,status,store_visibility"),
     read("store_settings?key=in.(product_variants,product_variant_type,product_sizes,product_size_stock,payment_methods,delivery_charge,promotional_offers,sales_promotions,marketing_records,agents,pickup_hubs)&select=key,value"),
   ]) as [Array<Record<string, unknown>>, Array<Record<string, unknown>>, Setting[]];

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import ts from "typescript";
+import * as phoneNumbers from "libphonenumber-js";
 
 const root = new URL("../../", import.meta.url);
 export function compileBrowserModule(file) {
@@ -20,6 +21,7 @@ export function loadBrowserModule(file, window, imports = {}, storage = loadBrow
   const names = ["exports", "window", "require", ...Object.keys(extras)];
   new Function(...names, compileBrowserModule(file))(exports, window, name => {
     if (name === "./browser-storage") return storage;
+    if (name === "libphonenumber-js") return phoneNumbers;
     if (name in imports) return imports[name];
     throw Error("Unmocked import: " + name);
   }, ...Object.values(extras));

@@ -12,7 +12,7 @@ const routeForNode = routeSource.replace(
 const transpiledRoute = ts.transpileModule(routeForNode, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText;
-const { createPublicCatalogGET, POST, withCatalogStageTimeout } = await import(`data:text/javascript;base64,${Buffer.from(transpiledRoute).toString("base64")}`);
+const { createPublicCatalogGET, POST, readPublicProducts, isLocalLegacyCatalogPreview, safePublicImageUrl, withCatalogStageTimeout } = await import(`data:text/javascript;base64,${Buffer.from(transpiledRoute).toString("base64")}`);
 
 const allowedImage = "https://pdrcrkxeyqxqgpwfxqpu.supabase.co/storage/v1/object/public/fanzzy-assets/products/pub.webp";
 const allowedHover = "https://pdrcrkxeyqxqgpwfxqpu.supabase.co/storage/v1/object/public/fanzzy-assets/products/pub-hover.webp";
@@ -65,6 +65,7 @@ const fixtureRows = () => ({
     { sku: "LOW-1", name: "Low Stock", category: "Earrings", stock: 1, price: 500, status: "Low stock", image: "http://not-secure.test/image.jpg" },
     { sku: "SOLD-1", name: "Sold Out", category: "Earrings", stock: 0, price: 500, status: "Published", image: "data:image/png;base64,private" },
     { sku: "DRAFT-1", name: "Draft Product", category: "Earrings", stock: 2, price: 500, status: "Draft", image: allowedImage },
+    { sku: "DISABLED-1", name: "Disabled Product", category: "Earrings", stock: 2, price: 500, status: "Published", customer_visible: false, image: allowedImage },
     { sku: "LST-AUR-01", name: "Aurora Drop Earrings", category: "Earrings", stock: 2, price: 500, status: "Published", image: allowedImage },
     { sku: "VENDOR-1", name: "Vendor Public", category: "Vendor Secret", stock: 3, price: 700, status: "Published", image: "https://cdn.example/vendor.jpg", vendor_id: "vendor-public", vendor_status: "Approved", public_vendor_visible: true, vendor_rejection_reason: "PRIVATE-REJECTION" },
     { sku: "VENDOR-2", name: "Vendor Hidden", category: "Vendor Secret", stock: 3, price: 700, status: "Published", vendor_id: "vendor-hidden", vendor_status: "Approved", public_vendor_visible: true },
@@ -108,6 +109,7 @@ test("product projection uses sku as the product identifier", () => {
   const productSelect = routeSource.match(/const PRODUCT_SELECT = \[([\s\S]*?)\]\.join\(","\);/)?.[1] || "";
 
   assert.match(productSelect, /"sku"/);
+  assert.match(productSelect, /"customer_visible"/);
   assert.doesNotMatch(productSelect, /"id"/);
 });
 
@@ -115,6 +117,125 @@ test("category projections keep metadata optional with a name-only fallback", ()
   assert.match(routeSource, /const CATEGORY_SELECT = "name,pieces,image,sort_order,section"/);
   assert.match(routeSource, /const CATEGORY_SELECT_WITHOUT_SECTION = "name,pieces,image,sort_order"/);
   assert.match(routeSource, /const CATEGORY_SELECT_BASE = "name"/);
+});
+
+test("product schema fallback preserves required customer visibility", async () => {
+  const selected = [];
+  const client = {
+    from: () => ({
+      select: (columns) => {
+        selected.push(columns);
+        return {
+          neq() { return this; },
+          order() { return Promise.resolve(selected.length < 4
+            ? { data: null, error: { code: "42703", message: "vendor_id is missing" } }
+            : { data: [{ sku: "QA-1", customer_visible: true }], error: null }); },
+        };
+      },
+    }),
+  };
+  const result = await readPublicProducts(client);
+  assert.equal(selected.length, 4);
+  assert.ok(selected.every((columns) => columns.includes("customer_visible")));
+  assert.match(selected[1], /vendor_id/);
+  assert.match(selected[2], /vendor_id/);
+  assert.doesNotMatch(selected[3], /vendor_id/);
+  assert.equal(result.data[0].sku, "QA-1");
+});
+
+test("missing customer visibility fails closed", async () => {
+  const client = {
+    from: () => ({ select: () => ({
+      neq() { return this; },
+      order() { return Promise.resolve({ data: null, error: { code: "42703", message: "customer_visible is missing" } }); },
+    }) }),
+  };
+  const result = await readPublicProducts(client);
+  assert.equal(result.data, null);
+  assert.match(result.error.message, /visibility schema is unavailable/);
+});
+
+const localLegacyEnv = {
+  FANZZY_ENV: "local-test", NEXT_PUBLIC_FANZZY_ENV: "local-test",
+  FANZZY_LOCAL_LIVE_READ_ONLY: "1", NEXT_PUBLIC_FANZZY_DATA_MODE: "live-read-only",
+  NEXT_PUBLIC_SUPABASE_URL: "http://127.0.0.1:3020/local-db",
+};
+
+test("legacy publication fallback requires the explicit local read-only mode and loopback proxy", () => {
+  assert.equal(isLocalLegacyCatalogPreview(localLegacyEnv), true);
+  for (const key of Object.keys(localLegacyEnv)) {
+    assert.equal(isLocalLegacyCatalogPreview({ ...localLegacyEnv, [key]: undefined }), false, key);
+  }
+  for (const url of ["https://pdrcrkxeyqxqgpwfxqpu.supabase.co", "http://example.test:3020/local-db", "http://localhost/local-db", "http://localhost:3020/other", "http://user:pass@localhost:3020/local-db", "http://localhost:3020/local-db?remote=1"]) {
+    assert.equal(isLocalLegacyCatalogPreview({ ...localLegacyEnv, NEXT_PUBLIC_SUPABASE_URL: url }), false, url);
+  }
+});
+
+test("local legacy catalog preserves prices, publication exclusions, vendor ownership and private-field filtering", async () => {
+  const selected = [];
+  const rows = [
+    { sku: "QA-LEGACY", name: "QA legacy piece", status: "Published", price: 125, stock: 4, cost: 90, image: allowedImage },
+    { sku: "QA-LOW", name: "QA low stock", status: "Low stock", price: 100, stock: 1 },
+    { sku: "QA-DRAFT", name: "QA draft piece", status: "Draft", price: 100, stock: 2 },
+    { sku: "QA-ARCHIVED", name: "QA archived piece", status: "Archived", price: 100, stock: 2 },
+    { sku: "QA-HIDDEN", name: "QA hidden piece", status: "Published", customer_visible: false, price: 100, stock: 2 },
+    { sku: "QA-VENDOR", name: "QA private vendor piece", status: "Published", vendor_id: "private-vendor", price: 100, stock: 2 },
+    { sku: "QA-VENDOR-PUBLIC", name: "QA public vendor piece", status: "Published", vendor_id: "vendor-public", vendor_status: "Approved", public_vendor_visible: true, price: 100, stock: 2 },
+  ];
+  const client = { from: () => ({ select: columns => {
+    selected.push(columns);
+    return { neq() { return this; }, order() { return Promise.resolve(columns === "*"
+      ? { data: rows, error: null }
+      : { data: null, error: { code: "42703", message: "customer_visible is missing" } }); } };
+  } }) };
+  const result = await readPublicProducts(client, localLegacyEnv);
+  assert.equal(selected.at(-1), "*");
+  assert.equal(result.data.find(row => row.sku === "QA-VENDOR").vendor_id, "private-vendor");
+  const response = await createPublicCatalogGET(async () => ({ ...fixtureRows(), products: result.data }))();
+  const payload = await response.json();
+  assert.equal(response.status, 200);
+  assert.deepEqual(payload.products.map(row => row.sku).sort(), ["QA-LEGACY", "QA-LOW", "QA-VENDOR-PUBLIC"]);
+  assert.equal(payload.products.find(row => row.sku === "QA-LEGACY").price, 125);
+  assert.equal(JSON.stringify(payload).includes('"cost"'), false);
+  // The same missing column still blocks an ordinary environment.
+  selected.length = 0;
+  assert.equal((await readPublicProducts(client, {})).data, null);
+  assert.equal(selected.includes("*"), false);
+});
+
+test("local fallback does not retry permission or network errors", async () => {
+  for (const error of [{ code: "42501" }, new Error("offline")]) {
+    const selected = [];
+    const client = { from: () => ({ select: columns => {
+      selected.push(columns);
+      return { neq() { return this; }, order() { return Promise.resolve({ data: null, error }); } };
+    } }) };
+    assert.equal((await readPublicProducts(client, localLegacyEnv)).error, error);
+    assert.equal(selected.length, 1);
+  }
+});
+
+test("older product schema can omit optional image and MRP fields", async () => {
+  const selected = [];
+  const client = {
+    from: () => ({
+      select: (columns) => {
+        selected.push(columns);
+        return {
+          neq() { return this; },
+          order() { return Promise.resolve(selected.length < 5
+            ? { data: null, error: { code: "42703", message: "compare_at is missing" } }
+            : { data: [{ sku: "QA-OLDER", customer_visible: true, vendor_id: "qa-vendor" }], error: null }); },
+        };
+      },
+    }),
+  };
+  const result = await readPublicProducts(client);
+  assert.equal(selected.length, 5);
+  assert.ok(selected.every((columns) => columns.includes("customer_visible")));
+  assert.doesNotMatch(selected[4], /compare_at|hover_image|tag|tone/);
+  assert.match(selected[4], /vendor_id/);
+  assert.equal(result.data[0].sku, "QA-OLDER");
 });
 
 test("unsupported methods are rejected", async () => {
@@ -127,7 +248,7 @@ test("unsupported methods are rejected", async () => {
   assert.equal(payload.error, "Method not allowed.");
 });
 
-test("GET excludes draft, demo, hidden vendor, pending, rejected, and private products", async () => {
+test("GET excludes draft, disabled, demo, hidden vendor, pending, rejected, and private products", async () => {
   const payload = await body(await createPublicCatalogGET(loadFixture)());
   const skus = payload.products.map((product) => product.sku);
 
@@ -263,4 +384,13 @@ test("GET enforces the approved production image URL allowlist", async () => {
   assert.equal(payload.vendors[0].coverUrl, undefined);
   assert.equal(archive.image, undefined);
   assert.equal(blockedCategory.image, undefined);
+});
+
+test("known editorial and local images are allowed while unsafe URLs stay blocked", () => {
+  assert.equal(safePublicImageUrl("https://images.unsplash.com/photo-123?auto=format"), "https://images.unsplash.com/photo-123?auto=format");
+  assert.equal(safePublicImageUrl("/images/qa-product.webp"), "/images/qa-product.webp");
+  assert.equal(safePublicImageUrl("/assets/qa-product.webp"), "/assets/qa-product.webp");
+  for (const unsafe of ["javascript:alert(1)", "data:image/png;base64,abc", "http://images.unsplash.com/photo-123", "https://evil.test/photo-123", "//evil.test/image.jpg", "https://images.unsplash.com.evil.test/photo-123"]) {
+    assert.equal(safePublicImageUrl(unsafe), undefined);
+  }
 });

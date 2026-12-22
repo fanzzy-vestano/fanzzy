@@ -1,7 +1,7 @@
 import { filterCatalogProducts, type CatalogScope } from "../catalog/catalog-visibility";
 import { supabase } from "./client";
 import { countProductsByCategoryKey, mergeCatalogCategories } from "../catalog-categories";
-import { prepareStoreImage } from "../store-image-upload";
+import { prepareStoreImage, validateStoreImage } from "../store-image-upload";
 import { filterOrderHistory, type OrderHistoryDeletion } from "../order-history";
 import { adminApiFetch, customerApiFetch, usesExternalSiteApi } from "../site-api-client";
 
@@ -32,6 +32,8 @@ export type CatalogProduct = {
   vendorSlug?: string;
   vendorStatus?: string;
   publicVendorVisible?: boolean;
+  /** Independent customer-facing publication setting. Legacy rows stay visible. */
+  customerVisible?: boolean;
 };
 
 export type CatalogCategory = {
@@ -94,6 +96,7 @@ const settingKeys = {
   productBillNames: "product_bill_names",
   productSupplierNames: "product_supplier_names",
   suppliers: "suppliers",
+  purchaseVendorProfilesV1: "purchase_vendor_profiles_v1",
   purchaseEntries: "purchase_entries",
   productInitialQuantities: "product_initial_quantities",
   productInitialQuantitiesV2: "product_initial_quantities_v2",
@@ -102,6 +105,10 @@ const settingKeys = {
   productInitialQuantitiesV5: "product_initial_quantities_v5",
   categoryCatalog: "category_catalog",
   productPricing: "product_pricing",
+  productDetailsV1: "product_details_v1",
+  weightedAverageCostsV1: "weighted_average_costs_v1",
+  inventoryMovements: "inventory_movements",
+  productLowStockThresholds: "product_low_stock_thresholds",
   productVariants: "product_variants",
   productVariantType: "product_variant_type",
   productSizes: "product_sizes",
@@ -111,14 +118,15 @@ const settingKeys = {
   promotionalOffers: "promotional_offers",
   salesPromotions: "sales_promotions",
   refundRequests: "refund_requests",
+  posRefunds: "pos_refunds",
   walkInReturns: "walk_in_returns",
   printerName: "printer_name",
   billDesign: "bill_design",
 } as const;
 
 const localTestStoreSettingKey = (key: keyof typeof settingKeys) =>
-  process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test" && process.env.NEXT_PUBLIC_FANZZY_DATA_MODE !== "production-snapshot" && key === "refundRequests"
-    ? "local_test_refund_requests"
+  process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test" && !["production-snapshot", "live-read-only"].includes(process.env.NEXT_PUBLIC_FANZZY_DATA_MODE || "") && (key === "refundRequests" || key === "posRefunds")
+    ? `local_test_${settingKeys[key]}`
     : settingKeys[key];
 
 const asError = (value: unknown) => value instanceof Error ? value : new Error(String(value || "Supabase request failed"));
@@ -143,6 +151,7 @@ const asProduct = (row: Record<string, unknown>): CatalogProduct => ({
   vendorId: typeof row.vendor_id === "string" ? row.vendor_id : undefined,
   vendorStatus: typeof row.vendor_status === "string" ? row.vendor_status : undefined,
   publicVendorVisible: row.public_vendor_visible === false ? false : row.public_vendor_visible === true ? true : undefined,
+  customerVisible: row.customer_visible === false ? false : true,
   vendorName: row.vendors && typeof row.vendors === "object" && !Array.isArray(row.vendors) && typeof (row.vendors as Record<string, unknown>).business_name === "string" ? String((row.vendors as Record<string, unknown>).business_name) : undefined,
   vendorSlug: row.vendors && typeof row.vendors === "object" && !Array.isArray(row.vendors) && typeof (row.vendors as Record<string, unknown>).slug === "string" ? String((row.vendors as Record<string, unknown>).slug) : undefined,
 });
@@ -177,7 +186,7 @@ export async function fetchCatalogProducts(scope: CatalogScope = "all") {
 export async function saveCatalogProduct(product: CatalogProduct) {
   if (!supabase) return new Error("Supabase is not configured");
   try {
-    const { error } = await supabase.from("products").upsert({
+    const row = {
       sku: product.sku,
       name: product.name,
       category: product.category,
@@ -187,11 +196,63 @@ export async function saveCatalogProduct(product: CatalogProduct) {
       status: product.status,
       image: product.image,
       hover_image: product.hoverImage ?? product.image,
+      barcode: product.barcode?.trim() || null,
       compare_at: product.compareAt ?? null,
       tag: product.tag ?? null,
       tone: product.tone ?? null,
+      customer_visible: product.customerVisible !== false,
       updated_at: new Date().toISOString(),
-    }, { onConflict: "sku" });
+    };
+    let { error } = await supabase.from("products").upsert(row, { onConflict: "sku" });
+    // A local preview may have started before this column was added to its
+    // persistent database. Upgrade only that local database, then retry once.
+    if (error && typeof window !== "undefined" && process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test"
+      && /(customer_visible|barcode)/i.test(error.message)) {
+      const upgrade = await fetch("/api/admin/local-catalog-schema", { method: "POST", credentials: "same-origin" });
+      if (!upgrade.ok) {
+        const result = await upgrade.json().catch(() => ({})) as { error?: string };
+        return new Error(result.error || "Could not update the local product database");
+      }
+      ({ error } = await supabase.from("products").upsert(row, { onConflict: "sku" }));
+    }
+    return error;
+  } catch (error) {
+    return asError(error);
+  }
+}
+
+/** Barcode synchronization must never save rounded display prices or stock. */
+export async function updateCatalogProductBarcode(sku: string, barcode: string) {
+  if (!supabase) return new Error("Supabase is not configured");
+  if (!sku.trim() || !/^\d{5}$/.test(barcode.trim())) return new Error("A product and five-digit barcode are required");
+  try {
+    const { error } = await supabase.from("products")
+      .update({ barcode: barcode.trim() })
+      .eq("sku", sku);
+    return error;
+  } catch (error) { return asError(error); }
+}
+
+/** Change website publication without writing stock, prices, or purchase data. */
+export async function updateCatalogProductVisibility(sku: string, customerVisible: boolean) {
+  if (!supabase) return new Error("Supabase is not configured");
+  if (!sku.trim()) return new Error("Choose a product first");
+  try {
+    const update = () => supabase!.from("products")
+      .update({ customer_visible: customerVisible, updated_at: new Date().toISOString() })
+      .eq("sku", sku)
+      .select("sku")
+      .single();
+    let { error } = await update();
+    if (error && typeof window !== "undefined" && process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test"
+      && /customer_visible/i.test(error.message)) {
+      const upgrade = await fetch("/api/admin/local-catalog-schema", { method: "POST", credentials: "same-origin" });
+      if (!upgrade.ok) {
+        const result = await upgrade.json().catch(() => ({})) as { error?: string };
+        return new Error(result.error || "Could not update the local product database");
+      }
+      ({ error } = await update());
+    }
     return error;
   } catch (error) {
     return asError(error);
@@ -451,7 +512,10 @@ export async function fetchStoreOrders<T>() {
 }
 export async function saveStoreOrders(orders: unknown[]) {
   try {
-    if (!await loadAdminOrdersApi()) return new Error("Customer order writes require the authenticated checkout API.");
+    // The server validates the signed admin/POS cookie. Do not rely on a
+    // Supabase browser session here: the POS sign-in intentionally uses the
+    // server-side admin cookie and would otherwise be prevented from saving
+    // a completed cash sale.
     const patches: Array<{ id: string; changes: Record<string, unknown>; before: Record<string, unknown> }> = [];
     for (const value of orders) {
       if (!value || typeof value !== "object" || !("id" in value)) throw new Error("Order data is invalid.");
@@ -540,9 +604,10 @@ export function subscribeToStoreSetting(key: keyof typeof settingKeys, onChange:
   };
 }
 
-export async function uploadStoreImage(file: File, folder: "products" | "homepage" | "categories" | "vendors") {
+export async function uploadStoreImage(file: File, folder: "products" | "homepage" | "categories" | "collections" | "vendors" | "exchange-requests") {
   if (!supabase) return { url: null, error: new Error("Supabase is not configured") };
   try {
+    await validateStoreImage(file);
     file = await prepareStoreImage(file, folder);
     const extension = file.name.split(".").pop()?.toLowerCase() || "jpg";
     const uniqueId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;

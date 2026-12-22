@@ -4,6 +4,24 @@ type CategoryRecord = {
   image?: string;
 };
 
+export const categoryNameKey = (name: string) => name.trim().toLocaleLowerCase();
+
+/** Categories are stored remotely by display name, so names must be unique across sections. */
+export function isCategoryNameAvailable<T extends CategoryRecord>(
+  categories: T[],
+  candidateName: string,
+  excluded?: Pick<CategoryRecord, "name" | "section">,
+) {
+  const candidateKey = categoryNameKey(candidateName);
+  if (!candidateKey) return false;
+  const excludedKey = excluded ? categoryNameKey(excluded.name) : "";
+  const excludedSection = excluded?.section || "normal";
+  return !categories.some((category) => {
+    if (categoryNameKey(category.name) !== candidateKey) return false;
+    return !excluded || categoryNameKey(category.name) !== excludedKey || (category.section || "normal") !== excludedSection;
+  });
+}
+
 /** Preserve the first source's metadata, filling missing images from later copies. */
 export function mergeCatalogCategories<T extends CategoryRecord>(...sources: T[][]): T[] {
   const categories = new Map<string, T>();

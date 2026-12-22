@@ -1,0 +1,12 @@
+{
+  "name": "fanzzy-purchasing-browser-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test purchase-workflow.test.mjs",
+    "test:persist": "node --test purchase-persist.test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.65.1"
+  }
+}

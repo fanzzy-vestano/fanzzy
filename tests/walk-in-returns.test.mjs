@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  getWalkInReturnOrder,
   processWalkInReturn,
   summarizeReturnableOrder,
   validateReturnSubmission,
@@ -129,6 +130,8 @@ const installReturnsApi = (t, state) => {
         refund_requests: state.refundRequests || [],
         refundRequests: state.refundRequests || [],
         walk_in_returns: state.returns || [],
+        pos_refunds: state.posRefunds || [],
+        local_test_pos_refunds: state.posRefunds || [],
         product_damages: state.damages || {},
         product_variants: state.variants || {},
         product_size_stock: state.sizeStock || {},
@@ -139,6 +142,18 @@ const installReturnsApi = (t, state) => {
 
     if (method === "GET" && url.includes("/products?select=sku,stock")) {
       return jsonResponse(state.products || []);
+    }
+
+    if (method === "POST" && url.includes("/rpc/fanzzy_checkout")) {
+      const body = JSON.parse(String(init.body || "{}"));
+      if (body.p_action !== "patch") throw new Error(`Unexpected checkout action: ${body.p_action}`);
+      writes.push({ kind: "order-patch", body });
+      for (const patch of body.p_data?.patches || []) {
+        const index = (state.orders || []).findIndex((order) => order?.id === patch.id);
+        if (index < 0) return jsonResponse({ message: "Saved order was not found" }, 400);
+        state.orders[index] = { ...state.orders[index], ...patch.changes };
+      }
+      return jsonResponse(state.orders || []);
     }
 
     if (method === "POST" && url.includes("/store_settings?on_conflict=key")) {
@@ -328,6 +343,82 @@ test("completed card refunds require a terminal reference", () => {
   assert.equal(result.refundReference, "TERMINAL-123");
 });
 
+test("an exchange must apply the full returned value as credit", () => {
+  const summary = summarizeReturnableOrder(sampleOrder, []);
+  assert.throws(() => validateReturnSubmission({
+    orderItemId: summary.lines[0].id,
+    quantity: 1,
+    reason: "Size or variant issue",
+    refundMethod: "Cash",
+    settlementStatus: "Completed",
+    cashAmount: 50,
+    returnMode: "Exchange",
+    exchangeCreditApplied: 850,
+  }, summary), /Exchange credit must cover the full returned product value/);
+});
+
+test("an exchange return restocks the item with its full value applied as credit", async (t) => {
+  const writes = installReturnsApi(t, {
+    orders: [structuredClone(sampleOrder)],
+    returns: [],
+    sizeStock: { "RING-6": { "6": 3 } },
+    variantTypes: { "RING-6": "size" },
+    products: [{ sku: "RING-6", stock: 3 }],
+  });
+  const summary = summarizeReturnableOrder(sampleOrder, []);
+
+  const record = await processWalkInReturn({
+    orderId: sampleOrder.id,
+    orderItemId: summary.lines[0].id,
+    quantity: 1,
+    reason: "Size or variant issue",
+    refundMethod: "Cash",
+    settlementStatus: "Completed",
+    cashAmount: 0,
+    returnMode: "Exchange",
+    exchangeCreditApplied: 900,
+    clientRequestId: "exchange-return-1",
+  }, config);
+
+  assert.equal(record.returnMode, "Exchange");
+  assert.equal(record.exchangeCreditApplied, 900);
+  assert.equal(record.refundAmount, 0);
+  assert.equal(record.refundStatus, "Exchange completed");
+  const sizeWrite = writes.find((write) => write.kind === "setting" && write.body[0].key === "product_size_stock");
+  assert.equal(JSON.parse(sizeWrite.body[0].value)["RING-6"]["6"], 4);
+});
+
+test("a replacement consumes the full returned value without recording a cash refund", async (t) => {
+  const writes = installReturnsApi(t, {
+    orders: [structuredClone(sampleOrder)],
+    returns: [],
+    sizeStock: { "RING-6": { "6": 3 } },
+    variantTypes: { "RING-6": "size" },
+    products: [{ sku: "RING-6", stock: 3 }],
+  });
+  const summary = summarizeReturnableOrder(sampleOrder, []);
+
+  const record = await processWalkInReturn({
+    orderId: sampleOrder.id,
+    orderItemId: summary.lines[0].id,
+    quantity: 1,
+    reason: "Product quality issue",
+    refundMethod: "Cash",
+    settlementStatus: "Completed",
+    cashAmount: 0,
+    returnMode: "Replacement",
+    exchangeCreditApplied: 900,
+    clientRequestId: "replacement-return-1",
+  }, config);
+
+  assert.equal(record.returnMode, "Replacement");
+  assert.equal(record.exchangeCreditApplied, 900);
+  assert.equal(record.refundAmount, 0);
+  assert.equal(record.refundStatus, "Replacement completed");
+  const sizeWrite = writes.find((write) => write.kind === "setting" && write.body[0].key === "product_size_stock");
+  assert.equal(JSON.parse(sizeWrite.body[0].value)["RING-6"]["6"], 4);
+});
+
 test("non-POS orders cannot be refunded from the POS workspace", async (t) => {
   const onlineOrder = { ...sampleOrder, id: "#FZ-WEB-1", posSale: false, posPaymentMethod: undefined };
   const writes = installReturnsApi(t, {
@@ -390,14 +481,48 @@ test("remaining quantity accounts for previous partial returns", () => {
   }, summary), /remaining eligible/);
 });
 
+test("a fully refunded POS sale marks its products as already returned in Admin", async (t) => {
+  installReturnsApi(t, {
+    orders: [structuredClone(sampleOrder)],
+    returns: [],
+    posRefunds: [{
+      id: "POS-RFD-TERMINAL-001",
+      orderId: sampleOrder.id,
+      customerName: sampleOrder.customerName,
+      amount: 1800,
+      paymentMethod: "Cash",
+      reason: "Returned at POS counter",
+      createdAt: "2026-11-28T04:30:00.000Z",
+    }],
+  });
+
+  const summary = await getWalkInReturnOrder(sampleOrder.id, config);
+  assert.ok(summary);
+  assert.equal(summary.terminalRefundIsFullOrder, true);
+  assert.equal(summary.terminalRefundAmount, 1800);
+  assert.deepEqual(summary.lines.map((line) => line.remainingEligible), [0]);
+  assert.equal(summary.returns[0].id.startsWith("POS-RFD-"), true);
+
+  await assert.rejects(() => processWalkInReturn({
+    orderId: sampleOrder.id,
+    orderItemId: summary.lines[0].id,
+    quantity: 1,
+    reason: "Customer changed their mind",
+    refundMethod: "Cash",
+    settlementStatus: "Completed",
+    cashAmount: 900,
+  }, config), /already been fully returned/);
+});
+
 test("non-damaged return restocks the exact size and records the refund", async (t) => {
-  const writes = installReturnsApi(t, {
+  const state = {
     orders: [structuredClone(sampleOrder)],
     returns: [],
     sizeStock: { "RING-6": { "6": 3 } },
     variantTypes: { "RING-6": "size" },
     products: [{ sku: "RING-6", stock: 3 }],
-  });
+  };
+  const writes = installReturnsApi(t, state);
   const summary = summarizeReturnableOrder(sampleOrder, []);
 
   const record = await processWalkInReturn({
@@ -418,6 +543,9 @@ test("non-damaged return restocks the exact size and records the refund", async 
   assert.equal(record.inventoryAdjustment.restockedQuantity, 1);
   const sizeWrite = writes.find((write) => write.kind === "setting" && write.body[0].key === "product_size_stock");
   assert.equal(JSON.parse(sizeWrite.body[0].value)["RING-6"]["6"], 4);
+  assert.equal(state.orders[0].returnStatus, "Partially returned");
+  assert.equal(state.orders[0].refundStatus, "Refund completed");
+  assert.equal(writes.some((write) => write.kind === "order-patch"), true);
 });
 
 test("damaged return records damage without increasing sellable stock", async (t) => {

@@ -5,6 +5,12 @@ import { join, resolve } from "node:path";
 
 const productionHost = "pdrcrkxeyqxqgpwfxqpu.supabase.co";
 const pageSize = 1000;
+const previewSettingKeys = [
+  "announcement", "hero_image", "hero_slides", "hero_slide_duration", "category_catalog",
+  "collections", "product_variants", "product_variant_type", "product_sizes", "product_size_stock",
+  "product_image_adjustments", "product_barcodes", "product_hsn_codes", "product_bill_names",
+  "product_pricing", "orders",
+];
 
 const readEnv = (file) => {
   const values = {};
@@ -23,11 +29,18 @@ const readEnv = (file) => {
 
 const readAll = async (baseUrl, serviceKey, table, select) => {
   const rows = [];
+  const orderKey = { products: "sku", categories: "name", store_settings: "key", vendors: "id" }[table];
   for (let offset = 0; ; offset += pageSize) {
     const url = new URL(`/rest/v1/${table}`, baseUrl);
     url.searchParams.set("select", select);
+    url.searchParams.set("order", `${orderKey}.asc`);
+    if (table === "store_settings") {
+      url.searchParams.set("or", `(key.in.(${previewSettingKeys.join(",")}),key.like.deleted-order:*)`);
+    }
     const response = await fetch(url, {
       method: "GET",
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
       headers: {
         apikey: serviceKey,
         Authorization: `Bearer ${serviceKey}`,
@@ -65,15 +78,28 @@ async function main() {
   const serviceKey = String(env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
   let parsedUrl;
   try { parsedUrl = new URL(baseUrl); } catch { throw new Error("The production Supabase URL is not configured."); }
-  if (parsedUrl.protocol !== "https:" || parsedUrl.hostname !== productionHost) throw new Error("Refusing to read from an unexpected Supabase project.");
+  if (parsedUrl.origin !== `https://${productionHost}` || parsedUrl.username || parsedUrl.password) throw new Error("Refusing to read from an unexpected Supabase project.");
   if (!serviceKey) throw new Error("The production service role key is not configured.");
 
-  const [products, categories, settings, vendors] = await Promise.all([
+  const [products, categories, savedSettings, vendors] = await Promise.all([
     readAllWithFallback(baseUrl, serviceKey, "products", ["sku,name,category,stock,price,cost,status,image,hover_image,compare_at,tag,tone,created_at,updated_at,vendor_id,vendor_status,public_vendor_visible", "sku,name,category,stock,price,cost,status,image,hover_image,compare_at,tag,tone,created_at,updated_at"]),
     readAllWithFallback(baseUrl, serviceKey, "categories", ["name,pieces,image,sort_order,section,created_at", "name,pieces,image,sort_order,created_at"]),
     readAllWithFallback(baseUrl, serviceKey, "store_settings", ["key,value,updated_at", "key,value"]),
     readOptional(baseUrl, serviceKey, "vendors", ["id,slug,business_name,logo_url,cover_url,description,featured,status,store_visibility"]),
   ]);
+
+  const orderSetting = savedSettings.find(({ key }) => key === "orders");
+  const orders = typeof orderSetting?.value === "string" ? JSON.parse(orderSetting.value) : orderSetting?.value;
+  if (!products.length || !Array.isArray(orders)) throw new Error("The live catalog or order history was unavailable.");
+  const orderIdentities = (order) => ["id", "razorpayPaymentId", "razorpayOrderId"].flatMap((key) => {
+    const value = order?.[key];
+    return typeof value === "string" && value.trim() ? [`${key}:${value.trim()}`] : [];
+  });
+  const deleted = new Set(savedSettings.filter(({ key }) => key.startsWith("deleted-order:"))
+    .flatMap(({ value }) => orderIdentities((typeof value === "string" ? JSON.parse(value) : value)?.order)));
+  const visibleOrders = orders.filter((order) => !orderIdentities(order).some((identity) => deleted.has(identity)));
+  orderSetting.value = JSON.stringify(visibleOrders);
+  const settings = savedSettings.filter(({ key }) => previewSettingKeys.includes(key));
 
   const directory = join(root, ".local-real-preview");
   mkdirSync(directory, { recursive: true });
@@ -90,7 +116,7 @@ async function main() {
   const temporary = `${destination}.tmp`;
   writeFileSync(temporary, JSON.stringify(snapshot), { encoding: "utf8", mode: 0o600 });
   renameSync(temporary, destination);
-  console.log(`Read-only local snapshot created: ${products.length} products, ${categories.length} categories, ${settings.length} settings, ${vendors.length} vendors.`);
+  console.log(`Read-only local snapshot created: ${visibleOrders.length} orders, ${products.length} products, ${categories.length} categories.`);
 }
 
 main().catch((error) => {

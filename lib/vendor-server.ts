@@ -1,6 +1,7 @@
 import { createHash, randomBytes, scrypt as nodeScrypt, timingSafeEqual, createCipheriv } from "node:crypto";
 import { promisify } from "node:util";
 import { delhiveryTrackingUrl, trackDelhiveryShipment } from "./delhivery";
+import { isValidPhoneNumber, sanitizePhoneInput } from "./indian-mobile-number";
 import { allocateProRata, calculateCommission, groupOrderItemsByVendor, resolveCommissionRule, slugifyVendorName, type CommissionRule, type VendorAccountStatus, type VendorOrderStatus, type VendorProductStatus } from "./vendor-marketplace";
 import { assertLocalTestServerSafety } from "./runtime-safety";
 
@@ -229,22 +230,22 @@ export const createVendorSessionCookie = (token: string) => `${VENDOR_COOKIE}=${
 export async function getVendorSession(request: Request): Promise<VendorSession | null> {
   const token = cookieValue(request);
   if (!token || !hmacSecret()) return null;
-  const rows = await rest<Array<{
+  const sessions = await rest<Array<{
     vendor_id: string;
     vendor_user_id: string;
     session_version: number;
     expires_at: string;
-    vendor: VendorRecord | null;
-    user: { id: string; email: string } | null;
   }>>(
     "vendor_sessions",
-    `token_hash=eq.${encodeURIComponent(hashToken(token))}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=vendor_id,vendor_user_id,session_version,expires_at,vendor:vendors!vendor_sessions_vendor_id_fkey(*),user:vendor_users!vendor_sessions_vendor_user_id_fkey(id,email)`,
+    `token_hash=eq.${encodeURIComponent(hashToken(token))}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=vendor_id,vendor_user_id,session_version,expires_at`,
     { privileged: true },
   );
-  const session = rows[0];
+  const session = sessions[0];
   if (!session) return null;
-  const vendor = session.vendor;
-  const user = session.user;
+  const vendors = await rest<VendorRecord[]>("vendors", `id=eq.${encodeURIComponent(session.vendor_id)}&select=*`, { privileged: true });
+  const users = await rest<Array<{ id: string; email: string }>>("vendor_users", `id=eq.${encodeURIComponent(session.vendor_user_id)}&select=id,email`, { privileged: true });
+  const vendor = vendors[0] || null;
+  const user = users[0] || null;
   if (!vendor || !user || vendor.status !== "Active" || vendor.session_version !== session.session_version) return null;
   return { vendorId: vendor.id, userId: user.id, email: user.email, vendor };
 }
@@ -310,19 +311,29 @@ export async function createVendor(input: VendorInput, actorId: string) {
   const ownerName = String(input.ownerName || input.owner_name || "").trim();
   const loginEmail = String(input.loginEmail || input.login_email || "").trim().toLowerCase();
   const password = String(input.initialPassword || "");
+  const phoneInput = String(input.phone || "").trim();
+  const whatsappInput = String(input.whatsappNumber || input.whatsapp || "").trim();
   if (!businessName || !ownerName || !/^\S+@\S+\.\S+$/.test(loginEmail)) throw new VendorDataError("Business name, owner name, and a valid login email are required.", 400);
   if (password.length < 8) throw new VendorDataError("Vendor passwords must be at least 8 characters.", 400);
+  if (phoneInput && !isValidPhoneNumber(phoneInput)) throw new VendorDataError("Enter a valid supplier phone number with 7 to 15 digits.", 400);
+  if (whatsappInput && !isValidPhoneNumber(whatsappInput)) throw new VendorDataError("Enter a valid supplier WhatsApp number with 7 to 15 digits.", 400);
   const existingVendor = await rest<Array<{ id: string }>>(
     "vendors",
     `login_email=eq.${encodeURIComponent(loginEmail)}&select=id&limit=1`,
     { privileged: true },
   );
   if (existingVendor[0]) throw new VendorDataError("A vendor with this login email already exists.", 409);
+  const existingBusinessName = await rest<Array<{ id: string }>>(
+    "vendors",
+    `business_name=ilike.${encodeURIComponent(businessName)}&select=id&limit=1`,
+    { privileged: true },
+  );
+  if (existingBusinessName[0]) throw new VendorDataError("A supplier with this business name already exists.", 409);
   const slugBase = slugifyVendorName(businessName);
   const slug = `${slugBase}-${randomBytes(3).toString("hex")}`;
   const vendorRows = await rest<VendorRecord[]>("vendors", "", { privileged: true, method: "POST", body: [{
     slug, business_name: businessName, owner_name: ownerName, login_email: loginEmail,
-    phone: String(input.phone || "").trim(), whatsapp: String(input.whatsappNumber || input.whatsapp || "").trim(),
+    phone: sanitizePhoneInput(phoneInput), whatsapp: sanitizePhoneInput(whatsappInput),
     logo_url: input.logoUrl || input.logo_url || null, cover_url: input.coverUrl || input.cover_url || null,
     description: String(input.description || "").trim(), address: String(input.address || "").trim(), city: String(input.city || "").trim(), state: String(input.state || "").trim(), pin_code: String(input.pin_code || input.pinCode || "").trim(), gst_number: String(input.gst_number || input.gstNumber || "").trim(), pan_number: String(input.pan_number || input.panNumber || "").trim(),
     status: input.status || "Active", store_visibility: input.store_visibility || input.storeVisibility || "Visible", featured: booleanInput(input.featured), automatic_approval: booleanInput(input.automatic_approval) || booleanInput(input.automaticApproval), commission_mode: input.commission_mode || "percentage", commission_rate: Number(input.commissionPercentage ?? input.commission_rate ?? 0) || 0, commission_fixed: Number(input.commission_fixed || 0) || 0,
@@ -344,7 +355,7 @@ export async function resetVendorPassword(vendorId: string, password: string, ac
   if (password.length < 8) throw new VendorDataError("Vendor passwords must be at least 8 characters.", 400);
   const users = await rest<Array<{ id: string }>>("vendor_users", `vendor_id=eq.${encodeURIComponent(vendorId)}&select=id`, { privileged: true });
   if (!users[0]) throw new VendorDataError("Vendor login is not configured.", 404);
-  await rest("vendor_users", `id=eq.${encodeURIComponent(users[0].id)}`, { privileged: true, method: "PATCH", body: { password_hash: await passwordDigest(password), failed_attempts: 0, locked_until: null, updated_at: new Date().toISOString() } });
+  await rest("vendor_users", `id=eq.${encodeURIComponent(users[0].id)}`, { privileged: true, method: "PATCH", body: { password_hash: await passwordDigest(password), failed_attempts: 0, locked_until: null } });
   if (forceLogout) {
     const vendors = await rest<VendorRecord[]>("vendors", `id=eq.${encodeURIComponent(vendorId)}&select=session_version`, { privileged: true });
     await rest("vendors", `id=eq.${encodeURIComponent(vendorId)}`, { privileged: true, method: "PATCH", body: { session_version: (vendors[0]?.session_version || 1) + 1, updated_at: new Date().toISOString() } });
@@ -373,7 +384,7 @@ export async function getPublicVendor(slug: string) {
   const vendors = await rest<VendorRecord[]>("vendors", `slug=eq.${encodeURIComponent(slug)}&status=eq.Active&store_visibility=eq.Visible&select=id,slug,business_name,logo_url,cover_url,description,featured`);
   const vendor = vendors[0];
   if (!vendor) throw new VendorDataError("Vendor store not found.", 404);
-  const products = await rest<Array<Record<string, unknown>>>("products", `vendor_id=eq.${encodeURIComponent(vendor.id)}&vendor_status=eq.Approved&public_vendor_visible=eq.true&status=neq.Draft&select=*&order=created_at.desc`);
+  const products = await rest<Array<Record<string, unknown>>>("products", `vendor_id=eq.${encodeURIComponent(vendor.id)}&vendor_status=eq.Approved&public_vendor_visible=eq.true&customer_visible=eq.true&status=neq.Draft&select=*&order=created_at.desc`);
   return { vendor: { id: vendor.id, slug: vendor.slug, businessName: vendor.business_name, logoUrl: vendor.logo_url || undefined, coverUrl: vendor.cover_url || undefined, description: vendor.description, featured: vendor.featured }, products };
 }
 
@@ -420,9 +431,20 @@ export async function deleteVendorCommissionRule(ruleId: string, actorId: string
 export async function updateVendorAdmin(vendorId: string, data: Record<string, unknown>, actorId: string) {
   if (data.status !== undefined && !["Active", "Suspended", "Inactive"].includes(String(data.status))) throw new VendorDataError("Invalid vendor account status.", 400);
   if (data.storeVisibility !== undefined && !["Visible", "Hidden"].includes(String(data.storeVisibility))) throw new VendorDataError("Invalid store visibility.", 400);
+  if (data.phone !== undefined && String(data.phone).trim() && !isValidPhoneNumber(String(data.phone))) throw new VendorDataError("Enter a valid supplier phone number with 7 to 15 digits.", 400);
+  if (data.whatsappNumber !== undefined && String(data.whatsappNumber).trim() && !isValidPhoneNumber(String(data.whatsappNumber))) throw new VendorDataError("Enter a valid supplier WhatsApp number with 7 to 15 digits.", 400);
+  const requestedBusinessName = String(data.businessName ?? data.business_name ?? "").trim();
+  if (requestedBusinessName) {
+    const duplicateBusinessName = await rest<Array<{ id: string }>>(
+      "vendors",
+      `business_name=ilike.${encodeURIComponent(requestedBusinessName)}&id=neq.${encodeURIComponent(vendorId)}&select=id&limit=1`,
+      { privileged: true },
+    );
+    if (duplicateBusinessName[0]) throw new VendorDataError("A supplier with this business name already exists.", 409);
+  }
   const allowed: Record<string, unknown> = {};
   const fields: Array<[string, string]> = [["businessName", "business_name"], ["ownerName", "owner_name"], ["phone", "phone"], ["whatsappNumber", "whatsapp"], ["description", "description"], ["address", "address"], ["city", "city"], ["state", "state"], ["pinCode", "pin_code"], ["gstNumber", "gst_number"], ["panNumber", "pan_number"], ["logoUrl", "logo_url"], ["coverUrl", "cover_url"], ["status", "status"], ["storeVisibility", "store_visibility"], ["featured", "featured"], ["automaticApproval", "automatic_approval"], ["commissionMode", "commission_mode"], ["commissionPercentage", "commission_rate"], ["commissionFixed", "commission_fixed"]];
-  for (const [input, output] of fields) if (data[input] !== undefined) allowed[output] = ["featured", "automatic_approval"].includes(output) ? booleanInput(data[input]) : ["commission_rate", "commission_fixed"].includes(output) ? Number(data[input]) || 0 : data[input];
+  for (const [input, output] of fields) if (data[input] !== undefined) allowed[output] = ["featured", "automatic_approval"].includes(output) ? booleanInput(data[input]) : ["commission_rate", "commission_fixed"].includes(output) ? Number(data[input]) || 0 : ["phone", "whatsapp"].includes(output) ? sanitizePhoneInput(String(data[input])) : data[input];
   allowed.updated_at = new Date().toISOString();
   const rows = await rest<VendorRecord[]>("vendors", `id=eq.${encodeURIComponent(vendorId)}`, { privileged: true, method: "PATCH", body: allowed, headers: { Prefer: "return=representation" } });
   if (!rows[0]) throw new VendorDataError("Vendor not found.", 404);
@@ -621,7 +643,7 @@ export async function saveVendorProduct(vendorId: string, data: Record<string, u
   if (skuRows[0] && skuRows[0].vendor_id !== vendorId) throw new VendorDataError("This SKU already belongs to another catalog product.", 409);
   const requestedStatus = String(data.vendor_status || "Draft") as VendorProductStatus;
   const vendorStatus = admin ? requestedStatus : vendor.automatic_approval ? "Approved" : requestedStatus === "Approved" ? "Pending Approval" : requestedStatus;
-  const rows = await rest<Array<Record<string, unknown>>>("products", "", { privileged: true, method: "POST", body: [{ sku, name, category: productCategory, stock: Math.max(0, Math.floor(Number(data.stock) || 0)), price: Math.max(0, numericProductValue(data.price)), cost: Math.max(0, numericProductValue(data.cost)), status: vendorStatus === "Approved" ? "Published" : "Draft", image: String(data.image || ""), hover_image: String(data.hover_image || data.image || ""), compare_at: data.compare_at == null ? null : numericProductValue(data.compare_at), tag: data.tag || null, tone: data.tone || null, vendor_id: vendorId, vendor_status: vendorStatus, vendor_rejection_reason: data.vendor_rejection_reason || null, public_vendor_visible: vendorStatus === "Approved", low_stock_limit: Math.max(0, Math.floor(Number(data.low_stock_limit) || 5)), updated_at: new Date().toISOString() }], headers: { Prefer: "resolution=merge-duplicates,return=representation" } });
+  const rows = await rest<Array<Record<string, unknown>>>("products", "", { privileged: true, method: "POST", body: [{ sku, name, category: productCategory, stock: Math.max(0, Math.floor(Number(data.stock) || 0)), price: Math.max(0, numericProductValue(data.price)), cost: Math.max(0, numericProductValue(data.cost)), status: vendorStatus === "Approved" ? "Published" : "Draft", image: String(data.image || ""), hover_image: String(data.hover_image || data.image || ""), compare_at: data.compare_at == null ? null : numericProductValue(data.compare_at), tag: data.tag || null, tone: data.tone || null, customer_visible: data.customer_visible !== false, vendor_id: vendorId, vendor_status: vendorStatus, vendor_rejection_reason: data.vendor_rejection_reason || null, public_vendor_visible: vendorStatus === "Approved", low_stock_limit: Math.max(0, Math.floor(Number(data.low_stock_limit) || 5)), updated_at: new Date().toISOString() }], headers: { Prefer: "resolution=merge-duplicates,return=representation" } });
   if (!rows[0]) throw new VendorDataError("Product could not be saved.");
   await saveVendorProductMetadata(sku, data);
   return rows[0];

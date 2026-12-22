@@ -1,8 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import fs from "node:fs";
-import ts from "typescript";
-import { loadBrowserStorage } from "./helpers/browser-storage-fixture.mjs";
 import { savePendingPosOrder, confirmPosOrder } from "../lib/pos-checkout.ts";
 
 const order = {
@@ -63,77 +60,37 @@ test("an already-paid order cannot be overwritten by a pending checkout", async 
   await assert.rejects(savePendingPosOrder(order, async () => ({ data: [{ ...order, paymentStatus: "paid" }], error: null }), async () => { throw new Error("must not write"); }), /already paid/);
 });
 
-// Exercise the actual React event handlers with a fake provider and storage.
-// No live payment, stock mutation or network request is made by this harness.
-function checkoutHarness({ saveError = null, fullStorage = false, windowOverride = null } = {}) {
-  const source = fs.readFileSync("app/admin/page.tsx", "utf8");
-  const start = source.indexOf("  const confirmUpiSale = ");
-  const end = source.indexOf("  const updateQuantity = ", start);
-  assert.ok(start > 0 && end > start);
-  const code = ts.transpile(source.slice(start, end) + "\nreturn startUpiCheckout;", { target: ts.ScriptTarget.ES2022 });
-  const state = { orders: [], options: null, opened: 0, lastSale: null, error: "", events: [] };
-  const current = { status: "ready", orderId: "order_test", keyId: "public_test", amount: 10000 };
-  const refs = { current };
-  const dependencies = {
-    posPaymentProcessingRef: { current: false }, posQrRef: refs, posOrderIdRef: { current: order.id },
-    total: 100, discount: 0, customerName: "Customer", customerPhone: "", checkoutBusy: false,
-    cartLines: [{ product: { sku: "SKU1", name: "Shirt" }, selection: { price: "₹50", image: "/shirt.png", variantName: "Blue", size: "M" }, quantity: 2 }],
-    savePendingPosOrder, confirmPosOrder,
-    fetchStoreOrders: async () => ({ data: structuredClone(state.orders), error: null }),
-    saveStoreOrders: async (orders) => { if (!saveError) state.orders = structuredClone(orders); return saveError; },
-    loadAdminRazorpayCheckout: async () => class {
-      constructor(options) { state.options = options; }
-      open() { assert.deepEqual(state.orders[0].items[0], { productId: "SKU1", productName: "Shirt", name: "Shirt", quantity: 2, price: "₹50", image: "/shirt.png", variantName: "Blue", variantImage: "/shirt.png", size: "M" }); state.opened++; }
-    },
-    fetch: async (_url, init) => {
-      const body = JSON.parse(init.body);
-      if (!body.posSale) state.orders[0] = { ...state.orders[0], paymentStatus: "paid", razorpayPaymentId: "pay_test", inventoryAdjusted: true };
-      return new Response(JSON.stringify({ verified: true }));
-    },
-    adminRazorpayApiUrl: () => "https://payment.test/verify", formatPosCurrency: (n) => `₹${n}`, filterVisibleOrders: (orders) => orders,
-    setCheckoutBusy: () => {}, setError: (error) => { state.error = error; }, setPosQr: () => {},
-    setLastSale: (sale) => { state.lastSale = sale; }, setCart: () => {}, setDiscountValue: () => {},
-    setCustomerName: () => {}, setCustomerPhone: () => {}, setLastProduct: () => {}, onNotify: () => {},
-    window: { localStorage: {
-      getItem: () => null,
-      setItem: () => { if (fullStorage) throw new DOMException("Storage full", "QuotaExceededError"); },
-    }, dispatchEvent: (event) => { state.events.push(event.type); } },
-  };
-  if (windowOverride) dependencies.window = windowOverride;
-  dependencies.browserLocalStorage = loadBrowserStorage(dependencies.window).browserLocalStorage;
-  return { state, start: new Function(...Object.keys(dependencies), code)(...Object.values(dependencies)), refs };
-}
+// Physical UPI now shares the atomic counter-sale handler. The legacy gateway
+// recovery API above remains covered without restoring a removed UI workflow.
+import { posHandlerFixture } from "./helpers/pos-handler-fixture.mjs";
+const upiFixture = options => posHandlerFixture({ method: "UPI", ...options, overrides: {
+  paymentTotal: 100,
+  cartLines: [{ product: { sku: "SKU1", name: "Shirt", status: "Published" }, selection: { price: "\u20b950", image: "/shirt.png", variantName: "Blue", size: "M", stock: 5 }, quantity: 2 }],
+} });
 
-test("actual POS handler saves products before opening and completes the itemized order automatically", async () => {
-  const harness = checkoutHarness();
-  await harness.start();
-  assert.equal(harness.state.opened, 1);
-  harness.state.options.handler(payment);
-  for (let i = 0; i < 20 && !harness.state.lastSale; i++) await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(harness.state.error, "");
-  assert.equal(harness.state.lastSale.id, order.id);
-  assert.equal(harness.state.lastSale.paymentStatus, "paid");
-  assert.equal(harness.state.lastSale.items[0].variantName, "Blue");
-  assert.equal(harness.state.lastSale.items[0].size, "M");
+test("actual physical UPI handler commits selected products before reporting success", async () => {
+  let release;
+  const harness = upiFixture({ gate: new Promise(resolve => { release = resolve; }) });
+  const pending = harness.complete();
+  assert.equal(harness.state.calls.length, 1); assert.equal(harness.state.sale, null);
+  release(); await pending;
+  const sale = harness.state.sale;
+  assert.equal(sale.paymentStatus, "paid"); assert.equal(sale.posPaymentMethod, "UPI");
+  assert.equal(sale.items[0].productId, "SKU1"); assert.equal(sale.items[0].quantity, 2);
+  assert.equal(sale.items[0].variantName, "Blue"); assert.equal(sale.items[0].size, "M");
+  assert.equal(sale.inventoryAdjusted, true); assert.equal(sale.razorpayPaymentId, undefined);
   assert.ok(harness.state.events.includes("fanzzy-orders-updated"));
-  harness.state.options.modal.ondismiss();
-  assert.equal(harness.refs.current.status, "idle");
 });
 
-test("actual POS handler never opens payment when saving selected products fails", async () => {
-  const harness = checkoutHarness({ saveError: new Error("offline") });
-  await harness.start();
-  assert.equal(harness.state.opened, 0);
-  assert.match(harness.state.error, /Could not save the selected products/);
+test("actual physical UPI handler does not report a sale when saving fails", async () => {
+  const harness = upiFixture({ fail: true }); await harness.complete();
+  assert.equal(harness.state.sale, null); assert.equal(harness.state.saved.length, 0);
+  assert.match(harness.state.error, /Sale could not be saved/);
 });
 
-test("POS UPI startup and verified sale completion tolerate full browser storage", async () => {
-  const harness = checkoutHarness({ fullStorage: true });
-  await harness.start();
-  assert.equal(harness.state.opened, 1);
-  harness.state.options.handler(payment);
-  for (let i = 0; i < 20 && !harness.state.lastSale; i++) await new Promise(resolve => setImmediate(resolve));
-  assert.equal(harness.state.error, "");
-  assert.equal(harness.state.lastSale?.paymentStatus, "paid");
-  assert.equal(harness.refs.current.status, "idle");
+test("physical UPI completes the itemized sale with full browser storage", async () => {
+  const harness = upiFixture({ fullStorage: true }); await harness.complete();
+  assert.equal(harness.state.error, ""); assert.equal(harness.state.sale.paymentStatus, "paid");
+  assert.equal(harness.state.sale.items[0].image, "/shirt.png");
+  assert.equal(harness.state.panel, false); assert.equal(harness.state.busy, false);
 });

@@ -1,9 +1,24 @@
 "use client";
+/* eslint-disable @next/next/no-img-element -- This static Vinext admin uses native catalog, barcode and printable images without a Next image-optimization server. */
+import { revenueTrend, orderDistribution } from "./dashboard-presentation";
+import { activeReportSales } from "../../lib/report-sales";
+import { matchesAdminOrderSearch } from "../../lib/admin-order-search";
+import { authoritativeRecords, dataCacheKey } from "../../lib/catalog/data-cache-key";
+import { createDamageSaveTask, validateDamageFields, type DamageField } from "../../lib/product-damage";
+import { legacyMumbaiVendor, selectDefaultPurchaseVendor } from "../../lib/purchase-vendors";
+import { fetchPurchaseVendorProfiles } from "../../lib/purchase-vendors-client";
 /* eslint-disable react-hooks/set-state-in-effect, react-hooks/refs */
 
-import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ErrorInfo } from "react";
-import { Eye, Pencil, Printer, Trash2 } from "lucide-react";
-import QRCode from "react-qr-code";
+import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ErrorInfo, type FocusEvent } from "react";
+import Link from "next/link";
+import {
+  ArrowUpRight, Banknote, Boxes, CalendarDays, ChartNoAxesColumn, CreditCard, Eye,
+  House, LayoutDashboard, Megaphone, Menu, Package, Pencil, Printer, QrCode,
+  ReceiptText, RotateCcw, Search, Settings, ShoppingBag, SlidersHorizontal,
+  Tag, Trash2, Truck, UserRoundPlus, UsersRound, Wallet, X,
+} from "lucide-react";
+import { commitAtomicPosSale } from "../../lib/pos-sale-client";
+import { isValidIndianMobileNumber, isValidPhoneNumber, normalizeIndianMobileNumber, sanitizePhoneInput } from "../../lib/indian-mobile-number";
 import DelhiveryPickupSelect from "./DelhiveryPickupSelect";
 import OffersDashboard from "./OffersManager";
 import { evaluateSalesPromotions, type SalesPromotion } from "../../lib/sales-promotions";
@@ -11,14 +26,20 @@ import { loadSalesPromotions } from "../../lib/sales-promotions-store";
 import { websitePromotionClock } from "../../lib/website-sales-promotions";
 import { isPosOrder, orderNeedsDelivery } from "../../lib/order-fulfillment";
 import { createReportWorkbook } from "../../lib/report-workbook";
-import { createProductCategoryResolver, mergeCatalogCategories } from "../../lib/catalog-categories";
+import { createProductCategoryResolver, isCategoryNameAvailable, mergeCatalogCategories } from "../../lib/catalog-categories";
+import {
+  matchesProductSupplierFilter,
+  productHasVariantsForFilter,
+  supplierAssignmentsFromPurchases,
+  supplierFilterKey,
+  supplierOptionsForProducts,
+} from "../../lib/product-supplier-filter";
 import {
   fetchCatalogCategories,
   fetchCatalogProducts,
   fetchStoreOrders,
   fetchStoreSetting,
   fetchStoreSettings,
-  decrementCatalogStock,
   inferLegacyCategorySections,
   isSupabaseReady,
   removeCatalogCategory,
@@ -30,7 +51,10 @@ import {
   saveStoreSetting,
   subscribeToCatalogProducts,
   subscribeToStoreSetting,
+  updateCatalogProductVisibility,
+  updateCatalogProductBarcode,
   type CatalogAgent,
+  type CatalogProduct,
   type ProductVariantType,
   uploadStoreImage,
 } from "../../lib/supabase/catalog";
@@ -38,6 +62,7 @@ import { defaultBillDesignSettings, printOrderBill, type BillDesignSettings } fr
 import { printProductBarcode, printProductBarcodes } from "../../lib/barcode-printer";
 import { supabase } from "../../lib/supabase/client";
 import { adminApiFetch, usesExternalSiteApi } from "../../lib/site-api-client";
+import { browserLocalStorage, flushBrowserStorage, prepareBrowserStorage } from "../../lib/browser-storage";
 import type { CustomerCancellationRecord } from "../../lib/customer-cancellation";
 import {
   defaultPromotionForm,
@@ -51,12 +76,18 @@ import {
 } from "../../lib/promotional-offers";
 import { parseMoneyValue, refundAmountForLineQuantity, returnReasons, summarizeReturnableOrder, type ReturnOrderSummary, type WalkInReturnRecord } from "../../lib/walk-in-returns";
 import { onlineRefundChoices, selectOnlineRefundItems, type OnlineRefundSelection } from "../../lib/online-refund-selection";
+import type { ProductPriceMode, ProductPricingRule } from "../../lib/product-pricing";
 import "../globals.css";
 import "../brand-polish.css";
 import "./admin.css";
 import "./admin-polish.css";
+import "./admin-workspace.css";
 import AdminVendorsWorkspace from "./vendors-workspace";
 import { AdminInstallButton } from "./admin-install";
+import PurchaseEntryWorkspace from "./PurchaseEntryWorkspace";
+import AccountsWorkspace from "./AccountsWorkspace";
+import PurchaseOrdersWorkspace from "./PurchaseOrdersWorkspace.client";
+import InventoryWorkspace from "./InventoryWorkspace";
 
 const isLocalTestPreview = process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test";
 
@@ -77,6 +108,7 @@ type AdminProduct = {
   price: string;
   cost: string;
   status: "Published" | "Draft" | "Low stock";
+  customerVisible?: boolean;
   image: string;
   hoverImage?: string;
   compareAt?: number;
@@ -84,8 +116,14 @@ type AdminProduct = {
   hsnCode?: string;
   billName?: string;
   supplierName?: string;
+  description?: string;
+  unit?: string;
+  returnEligible?: boolean;
+  weightedAverageCost?: number;
+  weightedAverageQuantity?: number;
   gstRate?: number;
   markup?: number;
+  priceMode?: ProductPriceMode;
   costWithGst?: string;
   sizes?: string[];
   sizeStock?: Record<string, number>;
@@ -94,7 +132,9 @@ type AdminProduct = {
   imageAdjustments?: ImageAdjustments;
   hoverImageAdjustments?: ImageAdjustments;
 };
+type ProductFormErrorField = "new-name" | "new-hsn" | "new-barcode" | "edit-name" | "edit-hsn" | "edit-barcode";
 type ImageAdjustments = { zoom: number; x: number; y: number; rotate: number };
+type ProductDetails = Pick<AdminProduct, "description" | "unit" | "returnEligible">;
 type ProductVariant = { name: string; size?: string; image: string; stock?: number; price?: number; adjustments?: ImageAdjustments };
 type ProductImageAdjustments = {
   image?: ImageAdjustments;
@@ -139,6 +179,9 @@ type AdminPermission =
   | "Overview"
   | "Products"
   | "Purchase Entry"
+  | "Accounts"
+  | "Purchase Orders"
+  | "Inventory"
   | "Product Image Scanner"
   | "POS"
   | "Categories"
@@ -146,9 +189,9 @@ type AdminPermission =
    | "Orders"
    | "Cancelled orders"
    | "Refund requests"
+   | "Exchange requests"
    | "Customers"
   | "Agents"
-  | "Marketing"
   | "Offers"
   | "Homepage"
   | "Delivery charge"
@@ -160,7 +203,33 @@ type AdminPermission =
   | "Vendors"
   | "Suppliers"
   | "Supplier Bills";
-type SupplierRecord = { id: string; name: string; createdAt?: string; isDefault?: boolean };
+type SupplierStatus = "Active" | "Inactive";
+type SupplierRecord = {
+  id: string;
+  name: string;
+  createdAt?: string;
+  isDefault?: boolean;
+  contactPerson?: string;
+  phone?: string;
+  email?: string;
+  gstin?: string;
+  billingAddress?: string;
+  location?: string;
+  state?: string;
+  status?: SupplierStatus;
+};
+type SupplierFormValues = {
+  name: string;
+  contactPerson: string;
+  countryCode: string;
+  phone: string;
+  email: string;
+  gstin: string;
+  billingAddress: string;
+  location: string;
+  status: SupplierStatus;
+};
+type WeightedAverageCost = { cost: number; quantity: number; updatedAt: string };
 type PurchaseEntry = {
   id: string;
   supplierName: string;
@@ -172,6 +241,9 @@ type PurchaseEntry = {
   costPerUnit: number;
   total: number;
   notes: string;
+  status: "Pending confirmation" | "Confirmed";
+  confirmedAt?: string;
+  weightedAverageCost?: number;
 };
 type ProductInitialQuantity = { createdAt: string; quantity: number };
 type AdminRole = {
@@ -184,6 +256,9 @@ const allAdminPermissions: AdminPermission[] = [
   "Overview",
   "Products",
   "Purchase Entry",
+  "Accounts",
+  "Purchase Orders",
+  "Inventory",
   "Product Image Scanner",
   "POS",
   "Categories",
@@ -191,9 +266,9 @@ const allAdminPermissions: AdminPermission[] = [
   "Orders",
   "Cancelled orders",
   "Refund requests",
+  "Exchange requests",
   "Customers",
   "Agents",
-  "Marketing",
   "Offers",
   "Homepage",
   "Delivery charge",
@@ -228,11 +303,47 @@ const defaultHeroSlideDuration = 5.2;
 const defaultDeliveryCharge = { enabled: false, amount: 99, freeAboveEnabled: false, freeAbove: 999 };
 type PaymentSettings = { online: boolean; cod: boolean; provider: string; codCharge: number };
 const defaultPaymentSettings: PaymentSettings = { online: true, cod: true, provider: "Razorpay", codCharge: 0 };
-const adminRazorpayApiBaseUrl = (process.env.NEXT_PUBLIC_RAZORPAY_API_URL ?? "").replace(/\/$/, "");
-const adminRazorpayApiUrl = (path: "pos-qr") => adminRazorpayApiBaseUrl
-  ? `${adminRazorpayApiBaseUrl}/${path}`
-  : `/api/razorpay/${path}`;
-type RefundRequestStatus = "Requested" | "Approved" | "Rejected" | "Refunded";
+type RefundRequestStatus = "Requested" | "Approved" | "Rejected" | "Refunded" | "Delivered";
+type ReturnRequestKind = "Return" | "Exchange";
+type ExchangeDeliveryDetails = {
+  recipientName: string;
+  phone: string;
+  email: string;
+  address: string;
+  notes: string;
+};
+type ExchangeRequestDetails = {
+  reason: string;
+  reasonNote?: string;
+  replacement?: {
+    key: string;
+    productId: string;
+    productName: string;
+    variantName: string;
+    size: string;
+    image: string;
+    stock: number;
+  };
+  evidenceImages?: string[];
+};
+type ExchangeShipment = {
+  status: "pending" | "created" | "failed";
+  awb?: string;
+  trackingUrl?: string;
+  weightGrams?: number;
+  pickupLocation?: string;
+  pickupRequestStatus?: "pending" | "created" | "covered" | "failed";
+  pickupRequestId?: string;
+  pickupRequestDate?: string;
+  pickupRequestTime?: string;
+  pickupRequestError?: string;
+  liveStatus?: string;
+  liveStatusType?: string;
+  liveStatusDate?: string;
+  liveLocation?: string;
+  lastTrackedAt?: string;
+  error?: string;
+};
 type RefundRequest = {
   id: string;
   orderId: string;
@@ -241,6 +352,7 @@ type RefundRequest = {
   phone: string;
   amount: string;
   status: RefundRequestStatus;
+  requestType: ReturnRequestKind;
   reason: string;
   createdAt: string;
   updatedAt?: string;
@@ -248,6 +360,73 @@ type RefundRequest = {
   selections?: OnlineRefundSelection[];
   requestedItemIds?: string[];
   requestedItems?: Array<{ orderItemId: string; quantity: number }>;
+  exchangeDelivery?: ExchangeDeliveryDetails;
+  exchangeDetails?: ExchangeRequestDetails;
+  exchangeShipment?: ExchangeShipment;
+};
+const parseExchangeDeliveryDetails = (value: unknown): ExchangeDeliveryDetails | undefined => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const details = value as Partial<ExchangeDeliveryDetails>;
+  return {
+    recipientName: typeof details.recipientName === "string" ? details.recipientName : "",
+    phone: typeof details.phone === "string" ? details.phone : "",
+    email: typeof details.email === "string" ? details.email : "",
+    address: typeof details.address === "string" ? details.address : "",
+    notes: typeof details.notes === "string" ? details.notes : "",
+  };
+};
+const parseExchangeShipment = (value: unknown): ExchangeShipment | undefined => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const shipment = value as Partial<ExchangeShipment>;
+  const status = shipment.status === "pending" || shipment.status === "created" || shipment.status === "failed"
+    ? shipment.status
+    : undefined;
+  if (!status) return undefined;
+  return {
+    status,
+    awb: typeof shipment.awb === "string" && shipment.awb.trim() ? shipment.awb.trim() : undefined,
+    trackingUrl: typeof shipment.trackingUrl === "string" && shipment.trackingUrl.trim() ? shipment.trackingUrl.trim() : undefined,
+    weightGrams: Number.isFinite(Number(shipment.weightGrams)) ? Math.max(0, Math.round(Number(shipment.weightGrams))) : undefined,
+    pickupLocation: typeof shipment.pickupLocation === "string" && shipment.pickupLocation.trim() ? shipment.pickupLocation.trim() : undefined,
+    pickupRequestStatus: shipment.pickupRequestStatus === "pending" || shipment.pickupRequestStatus === "created" || shipment.pickupRequestStatus === "covered" || shipment.pickupRequestStatus === "failed" ? shipment.pickupRequestStatus : undefined,
+    pickupRequestId: typeof shipment.pickupRequestId === "string" && shipment.pickupRequestId.trim() ? shipment.pickupRequestId.trim() : undefined,
+    pickupRequestDate: typeof shipment.pickupRequestDate === "string" && shipment.pickupRequestDate.trim() ? shipment.pickupRequestDate.trim() : undefined,
+    pickupRequestTime: typeof shipment.pickupRequestTime === "string" && shipment.pickupRequestTime.trim() ? shipment.pickupRequestTime.trim() : undefined,
+    pickupRequestError: typeof shipment.pickupRequestError === "string" && shipment.pickupRequestError.trim() ? shipment.pickupRequestError.trim() : undefined,
+    liveStatus: typeof shipment.liveStatus === "string" && shipment.liveStatus.trim() ? shipment.liveStatus.trim() : undefined,
+    liveStatusType: typeof shipment.liveStatusType === "string" && shipment.liveStatusType.trim() ? shipment.liveStatusType.trim() : undefined,
+    liveStatusDate: typeof shipment.liveStatusDate === "string" && shipment.liveStatusDate.trim() ? shipment.liveStatusDate.trim() : undefined,
+    liveLocation: typeof shipment.liveLocation === "string" && shipment.liveLocation.trim() ? shipment.liveLocation.trim() : undefined,
+    lastTrackedAt: typeof shipment.lastTrackedAt === "string" && shipment.lastTrackedAt.trim() ? shipment.lastTrackedAt.trim() : undefined,
+    error: typeof shipment.error === "string" && shipment.error.trim() ? shipment.error.trim() : undefined,
+  };
+};
+const parseExchangeRequestDetails = (value: unknown): ExchangeRequestDetails | undefined => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const details = value as Partial<ExchangeRequestDetails>;
+  if (typeof details.reason !== "string" || !details.reason.trim()) return undefined;
+  const replacement = details.replacement && typeof details.replacement === "object"
+    && typeof details.replacement.key === "string"
+    && typeof details.replacement.productId === "string"
+    && typeof details.replacement.productName === "string"
+    ? {
+      key: details.replacement.key,
+      productId: details.replacement.productId,
+      productName: details.replacement.productName,
+      variantName: typeof details.replacement.variantName === "string" ? details.replacement.variantName : "",
+      size: typeof details.replacement.size === "string" ? details.replacement.size : "",
+      image: typeof details.replacement.image === "string" ? details.replacement.image : "",
+      stock: Math.max(0, Math.floor(Number(details.replacement.stock) || 0)),
+    }
+    : undefined;
+  return {
+    reason: details.reason,
+    reasonNote: typeof details.reasonNote === "string" ? details.reasonNote : undefined,
+    replacement,
+    evidenceImages: Array.isArray(details.evidenceImages)
+      ? details.evidenceImages.filter((image): image is string => typeof image === "string" && image.trim().length > 0).slice(0, 3)
+      : undefined,
+  };
 };
 const parseRefundRequests = (value: string | null | undefined): RefundRequest[] => {
   if (!value) return [];
@@ -263,7 +442,8 @@ const parseRefundRequests = (value: string | null | undefined): RefundRequest[] 
         customerName: typeof request.customerName === "string" ? request.customerName : "Customer",
         phone: typeof request.phone === "string" ? request.phone : "",
         amount: typeof request.amount === "string" ? request.amount : "₹0",
-        status: (request.status === "Approved" || request.status === "Rejected" || request.status === "Refunded" ? request.status : "Requested") as RefundRequestStatus,
+        status: (request.status === "Approved" || request.status === "Rejected" || request.status === "Refunded" || request.status === "Delivered" ? request.status : "Requested") as RefundRequestStatus,
+        requestType: (request.requestType === "Exchange" ? "Exchange" : "Return") as ReturnRequestKind,
         reason: typeof request.reason === "string" ? request.reason : "Customer requested a refund",
         createdAt: typeof request.createdAt === "string" ? request.createdAt : new Date().toISOString(),
         updatedAt: typeof request.updatedAt === "string" ? request.updatedAt : undefined,
@@ -292,6 +472,9 @@ const parseRefundRequests = (value: string | null | undefined): RefundRequest[] 
                 ),
             )
           : undefined,
+        exchangeDelivery: parseExchangeDeliveryDetails(request.exchangeDelivery),
+        exchangeDetails: parseExchangeRequestDetails(request.exchangeDetails),
+        exchangeShipment: parseExchangeShipment(request.exchangeShipment),
       }))
       .filter((request) => request.orderId && request.userId);
   } catch {
@@ -312,9 +495,42 @@ type PickupHub = { id: string; name: string; place: string };
 const defaultPickupHubs: PickupHub[] = [];
 const localSuppliersKey = "fanzzy-suppliers";
 const localPurchaseEntriesKey = "fanzzy-purchase-entries";
+const localWeightedAverageCostsKey = "fanzzy-weighted-average-costs-v1";
+const weightedAverageCostsSettingKey = "weightedAverageCostsV1";
 const localProductInitialQuantitiesKey = "fanzzy-product-initial-quantities-v5";
 const preferredDefaultSupplierName = "Thrissur bill";
 const thrissurMarginPercentage = 50;
+const vendorCountryCodes = [
+  { code: "+91", label: "India (+91)" },
+  { code: "+1", label: "United States / Canada (+1)" },
+  { code: "+44", label: "United Kingdom (+44)" },
+  { code: "+61", label: "Australia (+61)" },
+  { code: "+65", label: "Singapore (+65)" },
+  { code: "+971", label: "United Arab Emirates (+971)" },
+];
+const isValidVendorPhone = (value: string) => /^\d{10}$/.test(value);
+const splitVendorPhone = (value: string) => {
+  const digits = String(value || "").replace(/\D/g, "");
+  const country = vendorCountryCodes
+    .slice()
+    .sort((a, b) => b.code.length - a.code.length)
+    .find((option) => digits.startsWith(option.code.slice(1)) && digits.length > 10);
+  return {
+    countryCode: country?.code || "+91",
+    phone: country ? digits.slice(country.code.length - 1) : digits.slice(-10),
+  };
+};
+const emptySupplierForm = (): SupplierFormValues => ({
+  name: "",
+  contactPerson: "",
+  countryCode: "+91",
+  phone: "",
+  email: "",
+  gstin: "",
+  billingAddress: "",
+  location: "",
+  status: "Active",
+});
 const parseSupplierRecords = (value: string | null | undefined): SupplierRecord[] => {
   if (!value) return [];
   try {
@@ -327,6 +543,13 @@ const parseSupplierRecords = (value: string | null | undefined): SupplierRecord[
         name: typeof supplier.name === "string" ? supplier.name.trim() : "",
         createdAt: typeof supplier.createdAt === "string" ? supplier.createdAt : undefined,
         isDefault: supplier.isDefault === true,
+        contactPerson: typeof supplier.contactPerson === "string" ? supplier.contactPerson.trim() : "",
+        phone: typeof supplier.phone === "string" ? supplier.phone.trim() : "",
+        email: typeof supplier.email === "string" ? supplier.email.trim() : "",
+        gstin: typeof supplier.gstin === "string" ? supplier.gstin.trim() : "",
+        billingAddress: typeof supplier.billingAddress === "string" ? supplier.billingAddress.trim() : "",
+        location: typeof supplier.location === "string" ? supplier.location.trim() : typeof supplier.state === "string" ? supplier.state.trim() : "",
+        status: supplier.status === "Inactive" ? "Inactive" as const : "Active" as const,
       }))
       .filter((supplier) => supplier.name);
   } catch {
@@ -335,7 +558,7 @@ const parseSupplierRecords = (value: string | null | undefined): SupplierRecord[
 };
 const persistSuppliers = (suppliers: SupplierRecord[]) => {
   if (typeof window === "undefined") return;
-  window.localStorage.setItem(localSuppliersKey, JSON.stringify(suppliers));
+  browserLocalStorage.setItem(localSuppliersKey, JSON.stringify(suppliers));
   window.dispatchEvent(new Event("fanzzy-suppliers-updated"));
 };
 const parsePurchaseEntries = (value: string | null | undefined): PurchaseEntry[] => {
@@ -360,6 +583,9 @@ const parsePurchaseEntries = (value: string | null | undefined): PurchaseEntry[]
         costPerUnit,
         total: Number.isFinite(Number(entry.total)) ? Number(entry.total) : Math.floor(quantity) * costPerUnit,
         notes: String(entry.notes || ""),
+        status: entry.status === "Pending confirmation" ? "Pending confirmation" : "Confirmed",
+        confirmedAt: typeof entry.confirmedAt === "string" ? entry.confirmedAt : undefined,
+        weightedAverageCost: Number.isFinite(Number(entry.weightedAverageCost)) ? Number(entry.weightedAverageCost) : undefined,
       }];
     });
   } catch {
@@ -369,11 +595,35 @@ const parsePurchaseEntries = (value: string | null | undefined): PurchaseEntry[]
 const persistPurchaseEntries = (entries: PurchaseEntry[]) => {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(localPurchaseEntriesKey, JSON.stringify(entries));
+    browserLocalStorage.setItem(localPurchaseEntriesKey, JSON.stringify(entries));
   } catch {
     // Keep shared storage available when the local cache is full.
   }
   window.dispatchEvent(new Event("fanzzy-purchase-entries-updated"));
+};
+const parseWeightedAverageCosts = (value: string | null | undefined): Record<string, WeightedAverageCost> => {
+  if (!value) return {};
+  try {
+    const parsed = JSON.parse(value) as Record<string, Partial<WeightedAverageCost>>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed).flatMap(([sku, record]) => {
+      const cost = Number(record?.cost);
+      const quantity = Math.floor(Number(record?.quantity));
+      if (!sku || !Number.isFinite(cost) || cost < 0 || !Number.isFinite(quantity) || quantity < 1) return [];
+      return [[sku, { cost, quantity, updatedAt: typeof record?.updatedAt === "string" ? record.updatedAt : new Date().toISOString() }]];
+    }));
+  } catch {
+    return {};
+  }
+};
+const persistWeightedAverageCosts = (costs: Record<string, WeightedAverageCost>) => {
+  if (typeof window === "undefined") return;
+  try {
+    browserLocalStorage.setItem(localWeightedAverageCostsKey, JSON.stringify(costs));
+  } catch {
+    // The local test database remains the source of truth when the browser cache is full.
+  }
+  window.dispatchEvent(new Event("fanzzy-weighted-costs-updated"));
 };
 const parseProductInitialQuantities = (value: string | null | undefined): Record<string, ProductInitialQuantity> => {
   if (!value) return {};
@@ -392,14 +642,14 @@ const parseProductInitialQuantities = (value: string | null | undefined): Record
 const persistProductInitialQuantities = (quantities: Record<string, ProductInitialQuantity>) => {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(localProductInitialQuantitiesKey, JSON.stringify(quantities));
+    browserLocalStorage.setItem(localProductInitialQuantitiesKey, JSON.stringify(quantities));
   } catch {
     // Keep the shared setting available when the local cache is full.
   }
 };
 const rememberProductInitialQuantity = async (sku: string, createdAt: string, quantity: number) => {
   const remote = await fetchStoreSetting("productInitialQuantitiesV5");
-  const stored = remote.value || (typeof window !== "undefined" ? window.localStorage.getItem(localProductInitialQuantitiesKey) : null);
+  const stored = remote.value || (typeof window !== "undefined" ? browserLocalStorage.getItem(localProductInitialQuantitiesKey) : null);
   const quantities = parseProductInitialQuantities(stored);
   if (quantities[sku]) return;
   const next = { ...quantities, [sku]: { createdAt, quantity: Math.max(0, Math.floor(quantity)) } };
@@ -420,13 +670,7 @@ const ensurePreferredSupplier = (suppliers: SupplierRecord[]) => {
       changed: true,
     };
   }
-  return {
-    suppliers: [
-      ...suppliers.map((supplier) => ({ ...supplier, isDefault: false })),
-      { id: `supplier-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, name: preferredDefaultSupplierName, createdAt: new Date().toISOString(), isDefault: true },
-    ],
-    changed: true,
-  };
+  return { suppliers, changed: false };
 };
 const parseAdminPickupHubs = (value: string | null | undefined): PickupHub[] => {
   if (!value) return defaultPickupHubs;
@@ -446,6 +690,17 @@ const parseAdminPickupHubs = (value: string | null | undefined): PickupHub[] => 
   }
 };
 const formatAdminCurrency = (value: number) => `₹${Math.max(0, Math.round(value)).toLocaleString("en-IN")}`;
+const formatPosPaymentCurrency = (value: number) => {
+  const amount = Math.max(0, Math.round(value * 100) / 100);
+  return `₹${amount.toLocaleString("en-IN", { minimumFractionDigits: Number.isInteger(amount) ? 0 : 2, maximumFractionDigits: 2 })}`;
+};
+const formatPosOrderDate = (value?: string) => {
+  if (!value) return "Date unavailable";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? value
+    : date.toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" });
+};
 const razorpayPaymentDashboardUrl = (paymentId: string) =>
   `https://dashboard.razorpay.com/app/payments/${encodeURIComponent(paymentId)}?init_page=Payments`;
 const defaultMarketingRecords: MarketingRecord[] = [];
@@ -571,20 +826,26 @@ type OrderStatus =
 type OrderReturnStatus = "Refunded";
 type OrderStatusFilter = "all" | OrderStatus | OrderReturnStatus;
 type PromotionCartLine = { groupId: string; offerId: string; role: "paid" | "free" | "bundle"; label: string; regularPrice: number; linePrice: number };
-type OrderItem = { name: string; productName?: string; quantity: number; price: string; productId?: string; image?: string; variantName?: string; variantImage?: string; size?: string; cancelled?: boolean; promotion?: PromotionCartLine };
+type OrderItem = { name: string; productName?: string; quantity: number; price: string; productId?: string; hsnCode?: string; gstRate?: number; image?: string; variantName?: string; variantImage?: string; size?: string; cancelled?: boolean; promotion?: PromotionCartLine };
 type DelhiveryScan = { status: string; date?: string; location?: string; instructions?: string };
-type PosPaymentMethod = "Cash" | "UPI" | "Card";
-type PosQrState = {
-  status: "idle" | "loading" | "ready" | "paid" | "error";
-  id?: string;
-  orderId?: string;
-  imageUrl?: string;
-  paymentUrl?: string;
-  mode?: "native_qr" | "payment_link";
-  amount?: number;
-  closeBy?: number;
-  paymentId?: string;
-  message?: string;
+type PosPaymentMethod = "Cash" | "UPI" | "Card" | "Split";
+type PosSplitPayment = { cash: number; upi: number };
+type PosExchangeReceiptItem = {
+  name: string;
+  quantity: number;
+  price: string;
+  productId?: string;
+  hsnCode?: string;
+  gstRate?: number;
+  variantName?: string;
+  size?: string;
+};
+type PosExchangeReceipt = {
+  originalOrderId: string;
+  returnedItems: PosExchangeReceiptItem[];
+  returnedValue: number;
+  exchangeCreditApplied: number;
+  reason: string;
 };
 type OrderRecord = {
   id: string;
@@ -611,7 +872,9 @@ type OrderRecord = {
   paymentStatus?: "pending" | "paid" | "cod_pending" | "cod_collected";
   paymentMethod?: "online" | "cod";
   posPaymentMethod?: PosPaymentMethod;
+  posSplitPayment?: PosSplitPayment;
   posSale?: boolean;
+  posExchange?: PosExchangeReceipt;
   codCharge?: number;
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
@@ -661,8 +924,12 @@ const needsCancellationRefund = (order: Pick<OrderRecord, "status" | "paymentMet
       order.paymentMethod !== "cod" &&
       (order.paymentStatus === "paid" || Boolean(order.razorpayPaymentId)) &&
       order.refundStatus !== "Not applicable"));
+const hasRecordedCancellation = (order: Pick<OrderRecord, "status" | "cancelledAt" | "cancellationRecords">) =>
+  order.status === "Cancelled" || Boolean(order.cancelledAt) || Boolean(order.cancellationRecords?.length);
 const hasCompletedCancellationRefund = (order: Pick<OrderRecord, "refundStatus">) =>
   order.refundStatus === "Completed" || order.refundStatus === "Refunded";
+const isRecordedPosSale = (order: Pick<OrderRecord, "posSale" | "posPaymentMethod">) =>
+  order.posSale === true || Boolean(order.posPaymentMethod);
 const orderPaymentLabel = (order: Pick<OrderRecord, "paymentMethod" | "posPaymentMethod">) => order.posPaymentMethod ? `POS · ${order.posPaymentMethod}` : order.paymentMethod === "cod" ? "COD" : "Online payment";
 const orderPaymentMethodDetail = (order: Pick<OrderRecord, "paymentMethod" | "posPaymentMethod">) => order.posPaymentMethod ? `POS · ${order.posPaymentMethod}` : order.paymentMethod === "cod" ? "COD · Cash on delivery" : "Online payment";
 const orderPaymentStatusDetail = (order: Pick<OrderRecord, "paymentMethod" | "paymentStatus">) => order.paymentMethod === "cod"
@@ -702,6 +969,41 @@ const safeOrderString = (value: unknown, fallback = "") => typeof value === "str
 const safeOrderNumber = (value: unknown, fallback = 0) => {
   const number = Number(value);
   return Number.isFinite(number) ? number : fallback;
+};
+const normalizePosExchangeReceipt = (value: unknown): PosExchangeReceipt | undefined => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const source = value as Record<string, unknown>;
+  const originalOrderId = safeOrderString(source.originalOrderId).trim();
+  const returnedItems = Array.isArray(source.returnedItems)
+    ? source.returnedItems.map((item): PosExchangeReceiptItem | null => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+      const line = item as Record<string, unknown>;
+      const name = safeOrderString(line.name).trim();
+      const quantity = Math.floor(safeOrderNumber(line.quantity));
+      const price = safeOrderString(line.price).trim();
+      if (!name || quantity < 1 || !price) return null;
+      return {
+        name,
+        quantity,
+        price,
+        productId: safeOrderString(line.productId).trim() || undefined,
+        hsnCode: safeOrderString(line.hsnCode).trim() || undefined,
+        gstRate: Math.max(0, safeOrderNumber(line.gstRate)) || undefined,
+        variantName: safeOrderString(line.variantName).trim() || undefined,
+        size: safeOrderString(line.size).trim() || undefined,
+      };
+    }).filter((item): item is PosExchangeReceiptItem => Boolean(item))
+    : [];
+  const returnedValue = Math.max(0, safeOrderNumber(source.returnedValue));
+  const exchangeCreditApplied = Math.min(returnedValue, Math.max(0, safeOrderNumber(source.exchangeCreditApplied)));
+  if (!originalOrderId || !returnedItems.length || returnedValue <= 0 || exchangeCreditApplied <= 0) return undefined;
+  return {
+    originalOrderId,
+    returnedItems,
+    returnedValue,
+    exchangeCreditApplied,
+    reason: safeOrderString(source.reason).trim(),
+  };
 };
 const normalizePromotionForDisplay = (value: unknown): PromotionCartLine | undefined => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -825,8 +1127,14 @@ const normalizeOrderRecordForDisplay = (value: unknown): OrderRecord | null => {
     couponDiscount: safeOrderNumber(source.couponDiscount) || undefined,
     paymentStatus,
     paymentMethod,
-    posPaymentMethod: source.posPaymentMethod === "Cash" || source.posPaymentMethod === "UPI" || source.posPaymentMethod === "Card" ? source.posPaymentMethod : undefined,
+    posPaymentMethod: source.posPaymentMethod === "Cash" || source.posPaymentMethod === "UPI" || source.posPaymentMethod === "Card" || source.posPaymentMethod === "Split" ? source.posPaymentMethod : undefined,
+    posSplitPayment: source.posPaymentMethod === "Split" && source.posSplitPayment && typeof source.posSplitPayment === "object"
+      && Number.isFinite(Number((source.posSplitPayment as PosSplitPayment).cash))
+      && Number.isFinite(Number((source.posSplitPayment as PosSplitPayment).upi))
+      ? { cash: Number((source.posSplitPayment as PosSplitPayment).cash), upi: Number((source.posSplitPayment as PosSplitPayment).upi) }
+      : undefined,
     posSale: source.posSale === true,
+    posExchange: normalizePosExchangeReceipt(source.posExchange),
     codCharge: safeOrderNumber(source.codCharge) || undefined,
     razorpayOrderId: safeOrderString(source.razorpayOrderId) || undefined,
     razorpayPaymentId: safeOrderString(source.razorpayPaymentId) || undefined,
@@ -877,6 +1185,17 @@ const createSku = (
   return sku;
 };
 const parseMoney = (value: string) => Number(value.replace(/[^0-9.]/g, "")) || 0;
+const normalizeCouponMatch = (value: unknown) => String(value || "").replace(/[^a-z0-9]/gi, "").toUpperCase();
+const couponDiscountForSubtotal = (discount: unknown, subtotal: number) => {
+  const value = String(discount || "").trim();
+  const percent = value.match(/(\d+(?:\.\d+)?)\s*%/);
+  const amount = value.replace(/,/g, "").match(/(?:₹|rs\.?|inr)\s*(\d+(?:\.\d+)?)|\b(\d+(?:\.\d+)?)\s*(?:₹|rs\.?|inr)\b/i)
+    || value.match(/^\s*(?:flat\s+)?(\d+(?:\.\d+)?)(?:\s*(?:off|discount))?\s*$/i);
+  const calculated = percent
+    ? subtotal * Math.min(100, Number(percent[1])) / 100
+    : Number(amount?.[1] || amount?.[2] || 0);
+  return Math.min(subtotal, Math.max(0, Math.round(calculated * 100) / 100));
+};
 const formatMoney = (value: number) => {
   const rounded = Math.round(value * 100) / 100;
   return `₹${rounded.toLocaleString("en-IN", {
@@ -940,8 +1259,36 @@ const localImageToFile = async (source: string, name: string) => {
   const blob = await response.blob();
   return new File([blob], name, { type: blob.type || "image/webp" });
 };
-const localProductVariantsKey = "fanzzy-product-variants";
+const localProductVariantsKey = dataCacheKey("fanzzy-product-variants");
 const localProductDamagesKey = "fanzzy-product-damages";
+const localProductDetailsKey = "fanzzy-product-details-v1";
+const productDetailsSettingKey = "productDetailsV1";
+const parseProductDetails = (value: string | null | undefined): Record<string, ProductDetails> => {
+  if (!value) return {};
+  try {
+    const parsed = JSON.parse(value) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed).flatMap(([sku, raw]) => {
+      if (!sku || !raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+      const details = raw as Record<string, unknown>;
+      return [[sku, {
+        description: typeof details.description === "string" ? details.description.trim() : "",
+        unit: typeof details.unit === "string" ? details.unit.trim() : "",
+        returnEligible: details.returnEligible !== false,
+      } satisfies ProductDetails]];
+    }));
+  } catch {
+    return {};
+  }
+};
+const persistProductDetails = (details: Record<string, ProductDetails>) => {
+  if (typeof window === "undefined") return;
+  try {
+    browserLocalStorage.setItem(localProductDetailsKey, JSON.stringify(details));
+  } catch {
+    // Product metadata is also kept in the local test database setting.
+  }
+};
 const parseProductSizes = (value: string) => Array.from(new Set(value.split(",").map((size) => size.trim()).filter(Boolean)));
 const normalizeSizeStock = (value: Record<string, number | ""> | undefined): Record<string, number> =>
   Object.fromEntries(Object.entries(value || {}).filter(([, quantity]) => quantity !== "" && Number.isFinite(Number(quantity))).map(([size, quantity]) => [size, Math.max(0, Math.floor(Number(quantity)))]));
@@ -960,6 +1307,7 @@ const persistCatalog = (catalog: AdminProduct[]) => {
     category: product.category,
     stock: product.stock,
     status: product.status,
+    customerVisible: product.customerVisible !== false,
     price: Number(product.price.replace(/[^0-9]/g, "")) || 0,
     cost: Number(product.cost.replace(/[^0-9]/g, "")) || 0,
     compareAt: product.compareAt,
@@ -972,6 +1320,11 @@ const persistCatalog = (catalog: AdminProduct[]) => {
     gstRate: product.gstRate || 0,
     markup: product.markup || 0,
     costWithGst: product.costWithGst || product.cost,
+    description: product.description || "",
+    unit: product.unit || "Pieces",
+    returnEligible: product.returnEligible !== false,
+    weightedAverageCost: product.weightedAverageCost,
+    weightedAverageQuantity: product.weightedAverageQuantity,
     sizes: product.sizes || [],
     sizeStock: product.sizeStock || {},
     variants: product.variants || [],
@@ -990,13 +1343,13 @@ const persistCatalog = (catalog: AdminProduct[]) => {
       ]),
   );
   try {
-    window.localStorage.setItem(localProductVariantsKey, JSON.stringify(localVariants));
+    browserLocalStorage.setItem(localProductVariantsKey, JSON.stringify(localVariants));
   } catch {
     // The main catalog persistence below still has its own compact fallback.
   }
   try {
-    window.localStorage.setItem(
-      "fanzzy-products",
+    browserLocalStorage.setItem(
+      dataCacheKey("fanzzy-products"),
       JSON.stringify(storefrontCatalog),
     );
   } catch {
@@ -1011,13 +1364,13 @@ const persistCatalog = (catalog: AdminProduct[]) => {
       })),
     }));
     try {
-      window.localStorage.setItem(
-        "fanzzy-products",
+      browserLocalStorage.setItem(
+        dataCacheKey("fanzzy-products"),
         JSON.stringify(compactCatalog),
       );
     } catch {
       try {
-        window.localStorage.removeItem("fanzzy-products");
+        browserLocalStorage.removeItem(dataCacheKey("fanzzy-products"));
       } catch {
         /* storage is unavailable */
       }
@@ -1028,7 +1381,7 @@ const persistCatalog = (catalog: AdminProduct[]) => {
 const persistProductDamages = (damages: ProductDamageMap) => {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(localProductDamagesKey, JSON.stringify(damages));
+    browserLocalStorage.setItem(localProductDamagesKey, JSON.stringify(damages));
   } catch {
     // Product images can fill localStorage; damage history remains in React/Supabase.
   }
@@ -1042,8 +1395,10 @@ const toCatalogProduct = (product: AdminProduct) => ({
   price: Number(product.price.replace(/[^0-9.]/g, "")) || 0,
   cost: Number(product.cost.replace(/[^0-9.]/g, "")) || 0,
   status: product.status,
+  customerVisible: product.customerVisible !== false,
   image: product.image,
   hoverImage: product.hoverImage || product.image,
+  barcode: product.barcode || "",
   compareAt: product.compareAt,
   sizes: product.sizes || [],
   variants: product.variants || [],
@@ -1056,7 +1411,14 @@ const saveProductBarcodes = async (catalog: AdminProduct[]) => {
       .filter((product) => product.sku && product.barcode?.trim())
       .map((product) => [product.sku, product.barcode!.trim()]),
   );
-  await saveStoreSetting("productBarcodes", JSON.stringify(barcodes));
+  await Promise.all([
+    saveStoreSetting("productBarcodes", JSON.stringify(barcodes)),
+    // Keep the scanned identifier on the product row as the source of truth.
+    // The setting remains for backwards compatibility with existing clients.
+    ...catalog
+      .filter((product) => product.sku && product.barcode?.trim())
+      .map((product) => updateCatalogProductBarcode(product.sku, product.barcode!.trim())),
+  ]);
 };
 
 const barcodeHash = (value: string) => {
@@ -1128,7 +1490,7 @@ const ProductBarcode = memo(function ProductBarcode({ value }: { value: string }
     </span>
   );
 });
-type ProductLibraryRowAction = "select" | "copies" | "open" | "edit" | "delete" | "print";
+type ProductLibraryRowAction = "select" | "copies" | "open" | "edit" | "visibility" | "delete" | "print";
 type ProductLibraryRowActionHandler = (action: ProductLibraryRowAction, product: AdminProduct, value?: boolean | string) => void;
 type ProductLibraryRowProps = {
   product: AdminProduct;
@@ -1186,16 +1548,23 @@ const ProductLibraryRow = memo(function ProductLibraryRow({
         <span className="product-row-thumb">{product.image ? <img src={product.image} alt="" /> : <i aria-hidden="true">✦</i>}</span>
         <span className="product-row-copy">
           <strong>{product.name}</strong>
-          <small>{product.stock === 0 ? "Draft" : `${product.stock} in stock`} · {product.category} · SKU {product.sku}</small>
+          <small>{product.category} · SKU {product.sku}</small>
         </span>
         {multiBarcodeMode ? <span className="barcode-row-value">{barcode}</span> : <ProductBarcode value={barcode} />}
       </button>
       <div className="product-row-actions">
-        <button onClick={() => onAction("open", product)} aria-label={`View ${product.name}`} title="View product">
-          <Eye size={15} strokeWidth={1.8} aria-hidden="true" />
-        </button>
+        <button className="product-stock-view" onClick={() => onAction("open", product)} aria-label={`View stock for ${product.name}`} title="View stock and product details">View</button>
         <button onClick={() => onAction("edit", product)} aria-label={`Edit ${product.name}`} title="Edit product">
           <Pencil size={15} strokeWidth={1.8} aria-hidden="true" />
+        </button>
+        <button
+          className={`product-visibility-toggle${product.customerVisible !== false ? " is-enabled" : ""}`}
+          onClick={() => onAction("visibility", product)}
+          aria-label={`${product.customerVisible !== false ? "Disable" : "Enable"} customer visibility for ${product.name}`}
+          aria-pressed={product.customerVisible !== false}
+          title={product.customerVisible !== false ? "Visible to customers — click to disable" : "Hidden from customers — click to enable"}
+        >
+          {product.customerVisible !== false ? "Enabled" : "Disabled"}
         </button>
         <button className="delete-action" onClick={() => onAction("delete", product)} aria-label={`Delete ${product.name}`} title="Delete product">
           <Trash2 size={15} strokeWidth={1.8} aria-hidden="true" />
@@ -1241,9 +1610,32 @@ const saveProductPricing = async (catalog: AdminProduct[]) => {
   const pricing = Object.fromEntries(
     catalog
       .filter((product) => product.sku)
-      .map((product) => [product.sku, { gstRate: product.gstRate || 0, markup: product.markup || 0 }]),
+      .map((product) => [product.sku, {
+        gstRate: product.gstRate || 0,
+        markup: product.markup || 0,
+        priceMode: product.priceMode || "manual",
+      } satisfies ProductPricingRule]),
   );
   await saveStoreSetting("productPricing", JSON.stringify(pricing));
+};
+const saveProductDetails = async (catalog: AdminProduct[]) => {
+  const details = Object.fromEntries(
+    catalog
+      .filter((product) => product.sku)
+      .flatMap((product) => {
+        const entry: ProductDetails = {
+          description: product.description?.trim() || "",
+          unit: product.unit?.trim() || "",
+          returnEligible: product.returnEligible !== false,
+        };
+        const hasCustomDetails = Boolean(
+          entry.description || entry.unit || entry.returnEligible === false,
+        );
+        return hasCustomDetails ? [[product.sku, entry]] : [];
+      }),
+  );
+  persistProductDetails(details);
+  await saveStoreSetting(productDetailsSettingKey, JSON.stringify(details));
 };
 const saveProductVariants = async (catalog: AdminProduct[]) => {
   const variants = Object.fromEntries(
@@ -1251,7 +1643,7 @@ const saveProductVariants = async (catalog: AdminProduct[]) => {
       .filter((product) => product.sku && product.variants?.length)
       .map((product) => [product.sku, product.variants]),
   );
-  await saveStoreSetting("productVariants", JSON.stringify(variants));
+  return saveStoreSetting("productVariants", JSON.stringify(variants));
 };
 const saveProductVariantTypes = async (catalog: AdminProduct[]) => {
   const variantTypes = Object.fromEntries(
@@ -1259,7 +1651,7 @@ const saveProductVariantTypes = async (catalog: AdminProduct[]) => {
       .filter((product) => product.sku)
       .map((product) => [product.sku, product.variantType || (product.sizes?.length ? "size" : "normal")]),
   );
-  await saveStoreSetting("productVariantType", JSON.stringify(variantTypes));
+  return saveStoreSetting("productVariantType", JSON.stringify(variantTypes));
 };
 const saveProductSizes = async (catalog: AdminProduct[]) => {
   const sizes = Object.fromEntries(
@@ -1267,13 +1659,13 @@ const saveProductSizes = async (catalog: AdminProduct[]) => {
       .filter((product) => product.sku && product.sizes?.length)
       .map((product) => [product.sku, product.sizes]),
   );
-  await saveStoreSetting("productSizes", JSON.stringify(sizes));
+  return saveStoreSetting("productSizes", JSON.stringify(sizes));
 };
 const saveProductSizeStock = async (catalog: AdminProduct[]) => {
   const stock = Object.fromEntries(
     catalog.filter((product) => product.sku && product.sizes?.length).map((product) => [product.sku, product.sizeStock || {}]),
   );
-  await saveStoreSetting("productSizeStock", JSON.stringify(stock));
+  return saveStoreSetting("productSizeStock", JSON.stringify(stock));
 };
 const saveProductImageAdjustments = async (catalog: AdminProduct[]) => {
   const adjustments = Object.fromEntries(
@@ -1294,7 +1686,7 @@ const persistCategories = (
   if (typeof window === "undefined") return;
   const snapshot = JSON.stringify(mergeCatalogCategories(categories));
   try {
-    window.localStorage.setItem("fanzzy-categories", snapshot);
+    browserLocalStorage.setItem("fanzzy-categories", snapshot);
   } catch {
     // A full device cache must not prevent loading the shared category list.
   }
@@ -1302,29 +1694,33 @@ const persistCategories = (
   window.dispatchEvent(new Event("fanzzy-categories-updated"));
 };
 const menu = [
-  { label: "Overview", icon: "◌" },
-  { label: "Products", icon: "◇", count: "24" },
-  { label: "Purchase Entry", icon: "＋" },
-  { label: "POS", icon: "▣" },
-  { label: "Supplier Bills", icon: "▥" },
-  { label: "Suppliers", icon: "▤" },
-  { label: "Categories", icon: "▦" },
-  { label: "Collections", icon: "✧" },
-  { label: "Orders", icon: "↗" },
-  { label: "Cancelled orders", icon: "⊘" },
-  { label: "Refund requests", icon: "↩" },
-  { label: "Customers", icon: "♧" },
-  { label: "Agents", icon: "✦" },
-  { label: "Marketing", icon: "◈" },
-  { label: "Offers", icon: "✦" },
-  { label: "Homepage", icon: "⌂" },
-  { label: "Delivery charge", icon: "₹" },
-  { label: "Hub", icon: "⌖" },
-  { label: "Reports", icon: "▥" },
-  { label: "Announcement", icon: "▤" },
-  { label: "Damaged Products", icon: "▧" },
-  { label: "Vendors", icon: "♢" },
+  { label: "Overview", icon: LayoutDashboard, section: "Workspace" },
+  { label: "Orders", icon: ShoppingBag, section: "Sales" },
+  { label: "Cancelled orders", icon: X, section: "Sales" },
+  { label: "Refund requests", icon: RotateCcw, section: "Sales" },
+  { label: "Exchange requests", icon: RotateCcw, section: "Sales" },
+  { label: "POS", icon: CreditCard, section: "Sales" },
+  { label: "Customers", icon: UsersRound, section: "Sales" },
+  { label: "Agents", icon: UserRoundPlus, section: "Sales" },
+  { label: "Products", icon: Package, section: "Catalog" },
+  { label: "Categories", icon: Tag, section: "Catalog" },
+  { label: "Collections", icon: Boxes, section: "Catalog" },
+  { label: "Inventory", icon: Boxes, section: "Inventory & purchasing" },
+  { label: "Purchase Entry", icon: ReceiptText, section: "Inventory & purchasing" },
+  { label: "Purchase Orders", icon: ShoppingBag, section: "Inventory & purchasing" },
+  { label: "Supplier Bills", displayLabel: "Vendor Details", icon: ReceiptText, section: "Inventory & purchasing" },
+  { label: "Vendors", displayLabel: "Suppliers", icon: UsersRound, section: "Inventory & purchasing" },
+  { label: "Damaged Products", icon: Package, section: "Inventory & purchasing" },
+  { label: "Accounts", icon: Wallet, section: "Finance & reports" },
+  { label: "Reports", icon: ChartNoAxesColumn, section: "Finance & reports" },
+  { label: "Offers", icon: Tag, section: "Store setup" },
+  { label: "Homepage", icon: House, section: "Store setup" },
+  { label: "Delivery charge", icon: Truck, section: "Store setup" },
+  { label: "Hub", icon: House, section: "Store setup" },
+  { label: "Announcement", icon: Megaphone, section: "Store setup" },
 ];
+
+const workspaceSections = Array.from(new Set(menu.map((item) => item.section)));
 
 type AdminAuthResponse = { authenticated?: boolean; error?: string; message?: string; resetReady?: boolean };
 const staticPagesMode = usesExternalSiteApi;
@@ -1580,23 +1976,33 @@ function AdminLoginGate() {
 function AdminDashboard() {
   const [active, setActive] = useState("Overview");
   const workspaceRef = useRef<HTMLElement>(null);
+  const productPulseRef = useRef<HTMLElement>(null);
+  const menuToggleRef = useRef<HTMLButtonElement>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const closeMobileMenu = () => setMobileMenuOpen(false);
   const scrollWorkspaceToTop = useCallback(() => {
     // Desktop scrolls the workspace panel. On mobile the document scrolls.
     workspaceRef.current?.scrollTo({ top: 0, behavior: "instant" });
     window.scrollTo({ top: 0, behavior: "instant" });
   }, []);
   useLayoutEffect(() => {
-    if (active === "Products") scrollWorkspaceToTop();
+    scrollWorkspaceToTop();
   }, [active, scrollWorkspaceToTop]);
 
   const [liveDate, setLiveDate] = useState(() => new Date());
+  const indiaHour = Number(new Intl.DateTimeFormat("en-IN", { hour: "2-digit", hourCycle: "h23", timeZone: "Asia/Kolkata" }).format(liveDate));
+  const greeting = indiaHour < 12 ? "Good morning" : indiaHour < 17 ? "Good afternoon" : indiaHour < 21 ? "Good evening" : "Good night";
   const [adminRoles, setAdminRoles] = useState<AdminRole[]>(defaultAdminRoles);
   const [activeRoleId, setActiveRoleId] = useState("vestano");
   const [reportsOpen, setReportsOpen] = useState(false);
   const [productScannerRequest, setProductScannerRequest] = useState(0);
+  const [overviewProductDialogOpen, setOverviewProductDialogOpen] = useState(false);
+  const [damageProductSku, setDamageProductSku] = useState("");
   const [posWorkspaceRequest, setPosWorkspaceRequest] = useState(0);
   const [reportView, setReportView] = useState<ReportView>("overview");
-  const [query, setQuery] = useState("");
+  const [workspaceQueries, setWorkspaceQueries] = useState<Record<string, string>>({});
+  const query = workspaceQueries[active] || "";
+  const setQuery = (value: string) => setWorkspaceQueries((current) => ({ ...current, [active]: value }));
   const [toast, setToast] = useState("");
   // The Overview has no visible period selector, so default it to the complete
   // confirmed-order history instead of silently hiding orders from prior months.
@@ -1608,9 +2014,7 @@ function AdminDashboard() {
   const [productFilter, setProductFilter] = useState<ProductFilter>("all");
   const [categoryFilter, setCategoryFilter] = useState("All categories");
   const [pendingRefundRequestCount, setPendingRefundRequestCount] = useState(0);
-  useEffect(() => {
-    if (isLocalTestPreview) window.localStorage.removeItem("fanzzy-orders");
-  }, []);
+  const [pendingExchangeRequestCount, setPendingExchangeRequestCount] = useState(0);
   useEffect(() => {
     const timer = window.setInterval(() => setLiveDate(new Date()), 60 * 1000);
     return () => window.clearInterval(timer);
@@ -1648,8 +2052,30 @@ function AdminDashboard() {
   );
   const activeRole = adminRoles.find((role) => role.id === activeRoleId) ?? defaultAdminRoles[0];
   const canAccess = (section: string) => activeRole.permissions.includes(section as AdminPermission);
+  const searchesCurrentWorkspace = ["Overview", "Orders", "Products"].includes(active);
+  const searchLabel = active === "Orders"
+    ? "Search orders by ID, customer, phone or product"
+    : active === "Overview" ? "Search product overview"
+    : active === "Products" ? "Search products, SKU, barcode or variant"
+    : "Search products (press Enter)";
+  const showProductPulse = useCallback(() => {
+    if (active === "Overview") productPulseRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [active]);
+  const updateTopbarSearch = (value: string) => {
+    setQuery(value);
+    showProductPulse();
+  };
   const visibleMenu = menu.filter((item) => canAccess(item.label));
-  const cancelledOrderCount = dashboardOrders.filter(needsCancellationRefund).length;
+  const cancelledOrderCount = dashboardOrders.filter(hasRecordedCancellation).length;
+  const workspaceLabel = visibleMenu.find((item) => item.label === active)?.displayLabel ?? active;
+  const roleInitials = activeRole.name.slice(0, 2).toUpperCase();
+  const menuCounts: Record<string, number> = {
+    Orders: dashboardOrders.length,
+    "Cancelled orders": cancelledOrderCount,
+    "Refund requests": pendingRefundRequestCount,
+    "Exchange requests": pendingExchangeRequestCount,
+    Products: dashboardProducts.length,
+  };
 
   useEffect(() => {
     let active = true;
@@ -1672,7 +2098,7 @@ function AdminDashboard() {
         return;
       }
       try {
-        const stored = window.localStorage.getItem("fanzzy-products");
+        const stored = browserLocalStorage.getItem(dataCacheKey("fanzzy-products"));
         const parsed = stored ? JSON.parse(stored) as Array<Partial<AdminProduct> & { price?: number | string; cost?: number | string }> : [];
         if (!Array.isArray(parsed)) return;
         setDashboardProducts(parsed.filter((product) => product.name && product.sku && !isDemoProduct(product)).map((product) => ({
@@ -1712,21 +2138,24 @@ function AdminDashboard() {
       const remote = await fetchStoreOrders<OrderRecord>();
       const merged = new Map<string, OrderRecord>();
       remote.data?.forEach((order) => { if (order?.id && !isDemoOrder(order)) merged.set(order.id, order); });
-      if (!isLocalTestPreview) {
+      if (!isLocalTestPreview && (remote.error || remote.data === null)) {
         try {
-          const stored = window.localStorage.getItem("fanzzy-orders");
+          const stored = browserLocalStorage.getItem(dataCacheKey("fanzzy-orders"));
           const parsed = stored ? JSON.parse(stored) as OrderRecord[] : [];
           if (Array.isArray(parsed)) parsed.forEach((order) => {
             if (order?.id && !isDemoOrder(order) && !merged.has(order.id)) merged.set(order.id, order);
           });
         } catch {
-          window.localStorage.removeItem("fanzzy-orders");
+          browserLocalStorage.removeItem(dataCacheKey("fanzzy-orders"));
         }
       }
       setDashboardOrders(Array.from(merged.values()).filter((order) => order?.date && order?.total && !isDemoOrder(order) && hasConfirmedPayment(order)));
     };
     void syncDashboardOrders();
-    const dashboardOrderTimer = window.setInterval(() => { void syncDashboardOrders(); }, 60_000);
+    // Customer cancellations happen in a separate browser session, so the
+    // admin sidebar also needs a short server refresh when no local event is
+    // available to it.
+    const dashboardOrderTimer = window.setInterval(() => { void syncDashboardOrders(); }, 2_000);
     const unsubscribeFromDashboardOrders = subscribeToStoreSetting("orders", syncDashboardOrders);
     window.addEventListener("storage", syncDashboardOrders);
     window.addEventListener("fanzzy-orders-updated", syncDashboardOrders);
@@ -1741,12 +2170,18 @@ function AdminDashboard() {
   useEffect(() => {
     let active = true;
     const setPendingCount = (requests: RefundRequest[]) => {
-      if (active) setPendingRefundRequestCount(requests.filter((request) => request.status === "Requested").length);
+      if (!active) return;
+      setPendingRefundRequestCount(
+        requests.filter((request) => request.requestType === "Return" && request.status === "Requested").length,
+      );
+      setPendingExchangeRequestCount(
+        requests.filter((request) => request.requestType === "Exchange" && request.status === "Requested").length,
+      );
     };
     const syncRefundRequestCount = async () => {
       const remote = await fetchStoreSetting("refundRequests");
       if (!active) return;
-      const localRequests = parseRefundRequests(window.localStorage.getItem("fanzzy-refund-requests"));
+      const localRequests = parseRefundRequests(browserLocalStorage.getItem("fanzzy-refund-requests"));
       setPendingCount(remote.error ? localRequests : parseRefundRequests(remote.value));
     };
     // Do not briefly apply browser-cache data before every server poll. A
@@ -1808,8 +2243,8 @@ function AdminDashboard() {
     const syncRoles = () => {
       setAdminRoles(defaultAdminRoles);
       setActiveRoleId("vestano");
-      window.localStorage.setItem("fanzzy-admin-roles", JSON.stringify(defaultAdminRoles));
-      window.localStorage.setItem("fanzzy-active-admin-role", "vestano");
+      browserLocalStorage.setItem("fanzzy-admin-roles", JSON.stringify(defaultAdminRoles));
+      browserLocalStorage.setItem("fanzzy-active-admin-role", "vestano");
     };
     syncRoles();
     window.addEventListener("fanzzy-store-settings-updated", syncRoles);
@@ -1841,7 +2276,7 @@ function AdminDashboard() {
       || (dateRange === "this-month" && order.date >= monthStart && order.date <= currentDate)
       || (dateRange === "last-month" && order.date >= previousMonthStart && order.date < previousMonthEnd));
   const isDeliveredOrder = (order: OrderRecord) => order.status === "Delivered" || order.paymentStatus === "cod_collected" || /delivered/i.test(`${order.delhiveryLiveStatus || ""} ${order.delhiveryLiveStatusType || ""}`);
-  const revenueOrders = dashboardPeriodOrders.filter((order) => order.paymentMethod !== "cod" || isDeliveredOrder(order));
+  const revenueOrders = activeReportSales(dashboardPeriodOrders).filter((order) => order.paymentMethod !== "cod" || isDeliveredOrder(order));
   const pendingCodOrders = dashboardPeriodOrders.filter((order) => order.paymentMethod === "cod" && order.status !== "Cancelled" && !isDeliveredOrder(order));
   const periodRevenue = revenueOrders.reduce((total, order) => total + (Number(order.total.replace(/[^0-9.]/g, "")) || 0), 0);
   const pendingCodAmount = pendingCodOrders.reduce((total, order) => total + (Number(order.total.replace(/[^0-9.]/g, "")) || 0), 0);
@@ -1855,7 +2290,9 @@ function AdminDashboard() {
     growth: ["—", "—", "—", "—"],
   };
   const displayedMetrics = liveMetrics;
-  const statusCount = (statuses: OrderStatus[]) => String(dashboardPeriodOrders.filter((order) => statuses.includes(order.status)).length);
+  const trend = revenueTrend(revenueOrders);
+  const distribution = orderDistribution(dashboardPeriodOrders);
+  const recentDashboardOrders = [...dashboardPeriodOrders].sort((a, b) => (b.createdAt || b.date).localeCompare(a.createdAt || a.date)).slice(0, 4);
   const metricNote = dateRange === "this-month"
     ? "vs. last month"
     : dateRange === "all-time"
@@ -1872,15 +2309,15 @@ function AdminDashboard() {
     "all-time": "All time",
     custom: dashboardFromDate || dashboardToDate ? `${dashboardFromDate || "Start"} → ${dashboardToDate || "End"}` : "Custom range",
   };
-  const notify = (message: string) => {
+  const notify = (message: string, durationMs = 2_200) => {
     if (message === "Preview opened") {
       window.location.assign(`${siteBasePath}/`);
       return;
     }
-    if (message === "New product form opened" || message.endsWith(" selected"))
+    if (message === "New product form opened")
       setActive("Products");
     setToast(message);
-    window.setTimeout(() => setToast(""), 2200);
+    window.setTimeout(() => setToast(""), durationMs);
   };
   const logOut = async () => {
     try {
@@ -1893,90 +2330,132 @@ function AdminDashboard() {
       window.location.assign(`${siteBasePath}/admin`);
     }
   };
+  const selectDefaultNumericValue = (event: FocusEvent<HTMLElement>) => {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement) || input.type !== "number" || (input.value !== "0" && input.value !== "1")) return;
+    window.requestAnimationFrame(() => {
+      if (document.activeElement === input && (input.value === "0" || input.value === "1")) input.select();
+    });
+  };
   return (
-    <main className="admin-shell">
-      <aside className="admin-sidebar">
+    <main className="admin-shell" onFocusCapture={selectDefaultNumericValue}>
+      <aside className="admin-sidebar" onKeyDown={(event) => {
+        if (event.key === "Escape" && mobileMenuOpen) {
+          closeMobileMenu();
+          menuToggleRef.current?.focus();
+        }
+      }}>
         <div className="admin-brand">
-          <a href={`${siteBasePath}/`} className="wordmark">
-            <img
-              src={siteAsset("fanzzy-mark.png")}
-              alt="Fanzzy"
-              className="brand-logo"
-            />
-            <small>control room</small>
+          <a href={`${siteBasePath}/`} className="admin-brand-link" aria-label="Fanzzy control room, view storefront">
+            <span className="admin-brand-mark" aria-hidden="true"><img src={siteAsset("fanzzy-mark.png")} alt="" /></span>
+            <span><strong>Fanzzy</strong><small>Admin Portal</small></span>
           </a>
-          <span className="live-dot">LIVE</span>
+          <button
+            ref={menuToggleRef}
+            type="button"
+            className="admin-mobile-menu-toggle"
+            aria-controls="admin-workspace-navigation"
+            aria-expanded={mobileMenuOpen}
+            onClick={() => setMobileMenuOpen((open) => !open)}
+          >
+            {mobileMenuOpen ? <X size={18} aria-hidden="true" /> : <Menu size={18} aria-hidden="true" />}
+            {mobileMenuOpen ? "Close" : "Menu"}
+          </button>
         </div>
-        <div className="admin-profile">
-          <div className="avatar">{activeRole.name.slice(0, 2).toUpperCase()}</div>
-          <div>
-            <strong>{activeRole.name}</strong>
-            <small>{activeRole.title}</small>
-          </div>
-          <span className="admin-access-badge">FULL ACCESS</span>
-        </div>
-        <p className="admin-label">Workspace</p>
-        <nav className="admin-nav">
-          {visibleMenu.map((item) => item.label === "Reports" ? (
-            <div className="admin-nav-group" key={item.label}>
-              <button
-                className={active === item.label ? "active" : ""}
-                onClick={() => { setActive("Reports"); setReportsOpen((current) => !current); }}
-                aria-expanded={reportsOpen}
-              >
-                <span className="nav-icon">{item.icon}</span>
-                {item.label}
-                <span className="nav-chevron">{reportsOpen ? "−" : "+"}</span>
-              </button>
-              {reportsOpen && <div className="admin-subnav">
-                {([
-                  ["overview", "All reports"],
-                  ["sales", "Sales report"],
-                  ["category", "Category report"],
-                  ["item", "Item report"],
-                  ["top-selling", "Top-selling item report"],
-                  ["inventory", "Inventory / aged report"],
-                  ["orders", "Order status report"],
-                  ["damaged", "Damaged items report"],
-                ] as Array<[ReportView, string]>).map(([view, label]) => <button key={view} className={active === "Reports" && reportView === view ? "active" : ""} onClick={() => { setActive("Reports"); setReportView(view); setReportsOpen(true); }}>{label}</button>)}
-              </div>}
+        <div className="admin-sidebar-body" id="admin-workspace-navigation" data-open={mobileMenuOpen}>
+          <div className="admin-profile">
+            <div className="avatar" aria-hidden="true">{roleInitials}</div>
+            <div>
+              <strong>{activeRole.name}</strong>
+              <small>{activeRole.title}</small>
             </div>
-          ) : (
-            <button
-              key={item.label}
-              className={active === item.label ? "active" : ""}
-              onClick={() => {
-                if (item.label === "Product Image Scanner") {
-                  setActive(item.label);
-                  setProductScannerRequest((current) => current + 1);
-                  return;
-                }
-                if (item.label === "POS") {
-                  setActive(item.label);
-                  setPosWorkspaceRequest((current) => current + 1);
-                  return;
-                }
-                if (item.label === "Products" && active === "Products") scrollWorkspaceToTop();
-                setActive(item.label);
-              }}
-            >
-              <span className="nav-icon">{item.icon}</span>
-              {item.label}
-              {(item.label === "Orders" ? dashboardOrders.length : item.label === "Cancelled orders" ? cancelledOrderCount : item.label === "Refund requests" ? pendingRefundRequestCount : item.label === "Products" ? dashboardProducts.length : item.count) !== undefined && <b>{item.label === "Orders" ? dashboardOrders.length : item.label === "Cancelled orders" ? cancelledOrderCount : item.label === "Refund requests" ? pendingRefundRequestCount : item.label === "Products" ? dashboardProducts.length : item.count}</b>}
+          </div>
+          <nav className="admin-nav" aria-label="Admin workspaces">
+            {workspaceSections.map((section) => {
+              const entries = visibleMenu.filter((item) => item.section === section);
+              if (!entries.length) return null;
+              return <div className="admin-nav-section" key={section}>
+                <p className="admin-label">{section}</p>
+                {entries.map((item) => item.label === "Reports" ? (
+                  <div className="admin-nav-group" key={item.label}>
+                    <button
+                      className={active === item.label ? "active" : ""}
+                      onClick={() => { setActive("Reports"); setReportsOpen((current) => !current); }}
+                      aria-expanded={reportsOpen}
+                      aria-current={active === item.label ? "page" : undefined}
+                    >
+                      <item.icon className="nav-icon" aria-hidden="true" />
+                      {item.label}
+                      <span className="nav-chevron">{reportsOpen ? "−" : "+"}</span>
+                    </button>
+                    {reportsOpen && <div className="admin-subnav">
+                      {([
+                        ["overview", "All reports"],
+                        ["sales", "Sales report"],
+                        ["category", "Category report"],
+                        ["item", "Item report"],
+                        ["top-selling", "Top-selling item report"],
+                        ["inventory", "Inventory / aged report"],
+                        ["orders", "Order status report"],
+                        ["damaged", "Damaged items report"],
+                      ] as Array<[ReportView, string]>).map(([view, label]) => <button key={view} className={active === "Reports" && reportView === view ? "active" : ""} onClick={() => { setActive("Reports"); setReportView(view); setReportsOpen(true); closeMobileMenu(); }}>{label}</button>)}
+                    </div>}
+                  </div>
+                ) : item.label === "POS" ? (
+                  <Link
+                    key={item.label}
+                    className="admin-pos-launch"
+                    href={`${siteBasePath}/pos`}
+                    prefetch
+                  >
+                    <item.icon className="nav-icon" aria-hidden="true" />
+                    {item.displayLabel || item.label}
+                    <span className="admin-pos-launch-mark" aria-hidden="true">↗</span>
+                  </Link>
+                ) : (
+                  <button
+                    key={item.label}
+                    className={active === item.label ? "active" : ""}
+                    aria-current={active === item.label ? "page" : undefined}
+                    onClick={() => {
+                      closeMobileMenu();
+                      if (item.label === "Product Image Scanner") {
+                        setActive(item.label);
+                        setProductScannerRequest((current) => current + 1);
+                        return;
+                      }
+                      if (item.label === "POS") {
+                        setActive(item.label);
+                        setPosWorkspaceRequest((current) => current + 1);
+                        return;
+                      }
+                      if (item.label === "Products" && active === "Products") scrollWorkspaceToTop();
+                      setActive(item.label);
+                    }}
+                  >
+                    <item.icon className="nav-icon" aria-hidden="true" />
+                    {item.displayLabel || item.label}
+                    {menuCounts[item.label] !== undefined && <b>{menuCounts[item.label]}</b>}
+                  </button>
+                ))}
+              </div>;
+            })}
+          </nav>
+          <div className="admin-install-sidebar"><AdminInstallButton /></div>
+          <div className="sidebar-actions">
+            <button className={active === "Settings" ? "active" : ""} onClick={() => {
+              if (canAccess("Settings")) { setActive("Settings"); closeMobileMenu(); }
+              else notify(`${activeRole.title} cannot access Settings`);
+            }}>
+              <Settings className="nav-icon" aria-hidden="true" />Settings
             </button>
-          ))}
-        </nav>
-        <div className="admin-install-sidebar"><AdminInstallButton /></div>
-        <div className="sidebar-actions">
-          <button className={active === "Settings" ? "active" : ""} onClick={() => canAccess("Settings") ? setActive("Settings") : notify(`${activeRole.title} cannot access Settings`)}>
-            <span className="nav-icon">⚙</span>Settings
-          </button>
-          <button onClick={() => void logOut()}>
-            <span className="nav-icon">↪</span>Log out
-          </button>
-          <a href={`${siteBasePath}/`}>
-            <span className="nav-icon">↩</span>Storefront
-          </a>
+            <button onClick={() => void logOut()}>
+              <span className="nav-icon">↪</span>Log out
+            </button>
+            <a href={`${siteBasePath}/`}>
+              <span className="nav-icon">↩</span>Storefront
+            </a>
+          </div>
         </div>
       </aside>
       <section
@@ -1984,41 +2463,53 @@ function AdminDashboard() {
         className={`admin-content ${active !== "Overview" ? "module-active" : ""}`}
       >
         <header className="admin-topbar">
-          <div className="admin-search">
-            <span>⌕</span>
-            <input
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search orders, products, customers…"
-            />
-          </div>
-          <div className="admin-top-actions">
-            <button onClick={() => notify("No new notifications")}>
-              ♢<i />
+          <div className="admin-topbar-location"><span>Workspace</span><strong>{workspaceLabel}</strong></div>
+          <form className="admin-search" role="search" aria-label={searchLabel} onSubmit={(event) => {
+            event.preventDefault();
+            if (!searchesCurrentWorkspace && query.trim() && canAccess("Products")) {
+              setWorkspaceQueries((current) => ({ ...current, Products: query }));
+              setActive("Products");
+            }
+          }}>
+            <button className="admin-search-submit" type="submit" aria-label="Run search" disabled={!searchesCurrentWorkspace && !canAccess("Products")}>
+              <Search size={17} aria-hidden="true" />
             </button>
-            <button onClick={() => notify("Preview opened")}>
-              Preview store ↗
+            <input
+              type="search"
+              value={query}
+              onChange={(event) => updateTopbarSearch(event.target.value)}
+              onFocus={showProductPulse}
+              placeholder={searchLabel}
+              aria-label={searchLabel}
+              disabled={!searchesCurrentWorkspace && !canAccess("Products")}
+            />
+          </form>
+          <div className="admin-top-actions">
+            <button className="admin-preview-button" type="button" onClick={() => window.open(`${siteBasePath}/`, "_blank", "noopener,noreferrer")}>
+              Preview store <ArrowUpRight size={14} aria-hidden="true" />
             </button>
             <button className="admin-logout-button" onClick={() => void logOut()}>
               Log out
             </button>
-            <div className="mini-avatar">VE</div>
+            <div className="mini-avatar" title={activeRole.name} aria-hidden="true">{roleInitials}</div>
           </div>
         </header>
-        <div className="admin-page-heading">
+        {active === "Overview" ? <div className="admin-page-heading admin-overview-heading">
           <div>
-            <p className="eyebrow">{liveDate.toLocaleDateString("en-IN", { weekday: "long", day: "2-digit", month: "long", year: "numeric" })}</p>
+            <p className="eyebrow">{liveDate.toLocaleDateString("en-IN", { weekday: "long", day: "2-digit", month: "long", year: "numeric", timeZone: "Asia/Kolkata" })}</p>
             <h1>
-              {active === "Offers" ? "Marketing · Offers & Promotions" : <>Good morning, Vestano <span>✦</span></>}
+              {greeting}, <span className="admin-greeting-name">{activeRole.name}</span>
             </h1>
             <p className="subcopy">
-              {active === "Offers" ? "Create and manage promotions for your Fanzzy store." : "Here’s what’s happening across Fanzzy today."}
+              Here&apos;s what&apos;s happening across Fanzzy today.
             </p>
+            <a className="admin-hero-cta" href={`${siteBasePath}/`} target="_blank" rel="noopener noreferrer">View Store <ArrowUpRight size={17} aria-hidden="true" /></a>
           </div>
-          {active === "Overview" && (
+            <img className="admin-overview-art" src={siteAsset("admin-jewelry-hero.webp")} alt="" width={1536} height={512} />
             <div className="dashboard-date-picker">
               <label className="date-control">
-                Date filter
+                <CalendarDays size={16} aria-hidden="true" />
+                <span className="admin-visually-hidden">Date filter</span>
                 <select value={dateRange} onChange={(event) => setDateRange(event.target.value as DateRange)}>
                   <option value="all-time">All time</option>
                   <option value="today">Today</option>
@@ -2040,37 +2531,45 @@ function AdminDashboard() {
                 </div>
               )}
             </div>
-          )}
-        </div>
+        </div> : <h1 className="admin-visually-hidden">{workspaceLabel}</h1>}
         {active !== "Overview" && (
-          <ModuleWorkspace module={active} onNotify={notify} reportView={reportView} productScannerRequest={productScannerRequest} posWorkspaceRequest={posWorkspaceRequest} />
+          <ModuleWorkspace module={active} onNotify={notify} reportView={reportView} productScannerRequest={productScannerRequest} posWorkspaceRequest={posWorkspaceRequest} searchQuery={query} onSearchChange={setQuery} damageProductSku={damageProductSku} onDamageRequestHandled={() => setDamageProductSku("")} onRecordDamage={(sku) => {
+            if (!canAccess("Products")) return notify("Products access is needed to record damaged stock");
+            setDamageProductSku(sku);
+          }} />
         )}
+        {active === "Overview" && overviewProductDialogOpen && <ProductLibraryWorkspace onNotify={notify} productDialogOnly onProductDialogClose={() => setOverviewProductDialogOpen(false)} />}
         <div className="stats-grid">
           <Stat
+            icon={Banknote}
             label="Revenue"
             value={displayedMetrics.revenue}
             change={displayedMetrics.growth[0]}
             note={metricNote}
           />
           <Stat
+            icon={Wallet}
             label="COD Amount Pending"
             value={displayedMetrics.codPending}
             change="—"
             note={`${pendingCodOrders.length} awaiting delivery`}
           />
           <Stat
+            icon={ShoppingBag}
             label="Orders"
             value={displayedMetrics.orders}
             change={displayedMetrics.growth[1]}
             note={metricNote}
           />
           <Stat
+            icon={ReceiptText}
             label="Average order"
             value={displayedMetrics.average}
             change={displayedMetrics.growth[2]}
             note={metricNote}
           />
           <Stat
+            icon={UsersRound}
             label="New customers"
             value={displayedMetrics.customers}
             change={displayedMetrics.growth[3]}
@@ -2080,30 +2579,26 @@ function AdminDashboard() {
         <div className="dashboard-grid">
           <section className="panel sales-panel">
             <div className="panel-heading">
-              <div>
-                <p className="eyebrow">REVENUE OVERVIEW</p>
-                <h2>Sales performance</h2>
+              <div className="overview-panel-title">
+                <ChartNoAxesColumn className="overview-panel-icon" size={19} aria-hidden="true" />
+                <div>
+                  <p className="eyebrow">REVENUE OVERVIEW</p>
+                  <h2>Sales performance</h2>
+                </div>
               </div>
               <div className="chart-legend">
                 <span>
                   <i className="dot wine-dot" />
                   {dateLabels[dateRange]}
                 </span>
-                <span>
-                  <i className="dot gold-dot" />
-                  Previous period
-                </span>
               </div>
             </div>
             <div className="chart-value">
-              {displayedMetrics.revenue} <span>{dateRange === "custom" ? "Selected dates" : `↑ ${displayedMetrics.growth[0].slice(1)}`}</span>
+              {displayedMetrics.revenue} <span>{dateRange === "custom" ? "Selected dates" : displayedMetrics.growth[0] !== "—" ? displayedMetrics.growth[0] : null}</span>
             </div>
             <div className="sales-chart">
               <div className="chart-y">
-                <span>₹0</span>
-                <span>₹0</span>
-                <span>₹0</span>
-                <span>₹0</span>
+                {[1, .75, .5, .25, 0].map((fraction) => <span key={fraction}>{Math.round(trend.ceiling * fraction).toLocaleString("en-IN")}</span>)}
               </div>
               <div className="chart-area">
                 <div className="grid-lines">
@@ -2117,10 +2612,13 @@ function AdminDashboard() {
                   preserveAspectRatio="none"
                   aria-label="Revenue trend chart"
                 >
-                  {dashboardPeriodOrders.length > 0 && <path d="M0,152 L640,152" fill="none" stroke="#4b1c2b" strokeWidth="3" />}
+                  <defs><linearGradient id="admin-revenue-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#8a2334" stopOpacity=".35" /><stop offset="100%" stopColor="#8a2334" stopOpacity=".02" /></linearGradient></defs>
+                  {trend.area && <path d={trend.area} fill="url(#admin-revenue-fill)" />}
+                  {trend.line && <path d={trend.line} fill="none" stroke="currentColor" strokeWidth="2.5" vectorEffect="non-scaling-stroke" />}
+                  {trend.points.map((point) => <circle key={point.date} cx={point.x} cy={point.y} r="4" fill="#fff7f0" stroke="currentColor" strokeWidth="2"><title>{point.label}: {formatAdminCurrency(point.value)}</title></circle>)}
                 </svg>
                 <div className="chart-x">
-                  <span>{dashboardPeriodOrders.length ? dateLabels[dateRange] : "No sales data yet"}</span>
+                  {trend.points.length ? trend.points.filter((_, index) => index % Math.max(1, Math.ceil(trend.points.length / 6)) === 0 || index === trend.points.length - 1).map((point) => <span key={point.date}>{point.label}</span>) : <span>No sales data yet</span>}
                 </div>
               </div>
             </div>
@@ -2138,50 +2636,45 @@ function AdminDashboard() {
                 View all ↗
               </button>
             </div>
-            <div className="order-ring">
+            <div className="order-ring" style={{ background: distribution.background }} role="img" aria-label={distribution.statuses.map((status) => `${status.label}: ${status.count}`).join(", ")}>
               <div>
                 <strong>{displayedMetrics.orders}</strong>
                 <span>Total orders</span>
               </div>
             </div>
             <div className="status-list">
-              <Status
-                color="wine"
-                label="Delivered"
-                value={
-                    statusCount(["Delivered"])
-                }
-              />
-              <Status
-                color="gold"
-                label="Processing"
-                value={
-                    statusCount(["Processing", "Packed"])
-                }
-              />
-              <Status
-                color="peach"
-                label="Shipped"
-                value={
-                    statusCount(["Shipped"])
-                }
-              />
-              <Status
-                color="lavender"
-                label="Pending"
-                value={
-                    statusCount(["Processing"])
-                }
-              />
+              {distribution.statuses.filter((status) => status.count > 0 || status.label !== "Cancelled").map((status) => <div className="status-item" key={status.label}><span><i className="dot" style={{ background: status.color }} />{status.label}</span><strong>{status.count}</strong></div>)}
             </div>
           </section>
         </div>
+        {active === "Overview" && <section className="panel admin-recent-orders">
+          <div className="panel-heading"><h2>Recent Orders</h2><button className="panel-link" onClick={() => setActive("Orders")}>View all orders <ArrowUpRight size={17} aria-hidden="true" /></button></div>
+          <div className="admin-recent-table-scroll"><table>
+            <thead><tr><th>Order ID</th><th>Customer</th><th>Items</th><th>Amount</th><th>Status</th><th>Date</th></tr></thead>
+            <tbody>{recentDashboardOrders.map((order) => {
+              const firstItem = order.items?.[0];
+              const image = firstItem?.variantImage || firstItem?.image;
+              const quantity = order.items?.reduce((sum, item) => sum + item.quantity, 0) || 0;
+              return <tr key={order.id}>
+                <td><strong>{order.id}</strong></td>
+                <td><span className="admin-recent-customer"><span className="admin-customer-initials" aria-hidden="true">{order.customerName.split(/\s+/).map((name) => name[0]).slice(0, 2).join("")}</span>{order.customerName || "Walk-in customer"}</span></td>
+                <td><span className="admin-recent-items">{image ? <img src={image} alt={firstItem?.name || ""} /> : <ShoppingBag size={22} aria-hidden="true" />}{quantity} {quantity === 1 ? "item" : "items"}</span></td>
+                <td className="admin-recent-amount">{order.total}</td>
+                <td><span className={`admin-order-badge status-${(order.returnStatus || order.status).toLowerCase()}`}>{order.returnStatus || order.status}</span></td>
+                <td>{new Date(`${order.date.slice(0, 10)}T12:00:00`).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })}</td>
+              </tr>;
+            })}</tbody>
+          </table>{!recentDashboardOrders.length && <p className="admin-recent-empty">No orders in this period. Choose another date range to see your orders.</p>}</div>
+        </section>}
         <div className="lower-grid">
-          <section className="panel products-panel">
+          <section className="panel products-panel" ref={productPulseRef}>
             <div className="panel-heading">
-              <div>
-                <p className="eyebrow">CATALOG HEALTH</p>
-                <h2>Product pulse</h2>
+              <div className="overview-panel-title">
+                <Package className="overview-panel-icon" size={19} aria-hidden="true" />
+                <div>
+                  <p className="eyebrow">CATALOG HEALTH</p>
+                  <h2>Product pulse</h2>
+                </div>
               </div>
               <button
                 className="panel-link"
@@ -2225,7 +2718,10 @@ function AdminDashboard() {
               </div>
               <button
                 className="add-product"
-                onClick={() => notify("New product form opened")}
+                onClick={() => {
+                  if (!canAccess("Products")) return notify("Products access is needed to add a product");
+                  setOverviewProductDialogOpen(true);
+                }}
               >
                 + Add product
               </button>
@@ -2235,6 +2731,7 @@ function AdminDashboard() {
                 <span>Product</span>
                 <span>Category</span>
                 <span>Inventory</span>
+                <span>Weighted cost</span>
                 <span>Price</span>
                 <span>Status</span>
                 <span />
@@ -2254,6 +2751,7 @@ function AdminDashboard() {
                       ? "Out of stock"
                       : `${product.stock} in stock`}
                   </span>
+                  <span>{product.weightedAverageCost !== undefined ? formatMoney(product.weightedAverageCost) : parseMoney(product.cost) > 0 ? product.cost : "Unavailable"}</span>
                   <span>{product.price}</span>
                   <span>
                     <i
@@ -2262,28 +2760,12 @@ function AdminDashboard() {
                       {product.status}
                     </i>
                   </span>
-                  <button
-                    className="row-more"
-                    onClick={() => notify(`${product.name} selected`)}
-                  >
-                    •••
-                  </button>
                 </div>
               ))}
             </div>
             {shownProducts.length === 0 && (
               <p className="empty-filter">No products match these filters.</p>
             )}
-          </section>
-          <section className="panel todo-panel">
-            <div className="panel-heading">
-              <div>
-                <p className="eyebrow">ATTENTION NEEDED</p>
-                <h2>Your to-do list</h2>
-              </div>
-              <span className="task-count">0</span>
-            </div>
-            <p className="empty-filter">No pending tasks.</p>
           </section>
         </div>
         <div className="admin-footer">
@@ -2303,11 +2785,13 @@ function AdminDashboard() {
 }
 
 function Stat({
+  icon: Icon,
   label,
   value,
   change,
   note,
 }: {
+  icon: typeof Banknote;
   label: string;
   value: string;
   change: string;
@@ -2315,10 +2799,11 @@ function Stat({
 }) {
   return (
     <div className="stat-card">
+      <span className="stat-icon"><Icon size={18} aria-hidden="true" /></span>
       <p className="eyebrow">{label}</p>
       <strong>{value}</strong>
-      <div>
-        <span className="stat-change">↑ {change}</span>
+      <div className="stat-detail">
+        {change !== "—" && <span className="stat-change">{change}</span>}
         <small>{note}</small>
       </div>
     </div>
@@ -2378,10 +2863,10 @@ function AnnouncementPanel({
       const remote = await fetchStoreSetting("announcement");
       if (active && !remote.error && remote.value !== null) {
         setText(remote.value);
-        window.localStorage.setItem("fanzzy-announcement", remote.value);
+        browserLocalStorage.setItem("fanzzy-announcement", remote.value);
         return;
       }
-      const stored = window.localStorage.getItem("fanzzy-announcement");
+      const stored = browserLocalStorage.getItem("fanzzy-announcement");
       if (active && stored !== null) setText(stored);
     };
     void loadAnnouncement();
@@ -2393,7 +2878,7 @@ function AnnouncementPanel({
   const saveAnnouncement = async () => {
     const nextText = text.trim();
     const remoteError = await saveStoreSetting("announcement", nextText);
-    window.localStorage.setItem("fanzzy-announcement", nextText);
+    browserLocalStorage.setItem("fanzzy-announcement", nextText);
     window.dispatchEvent(new Event("fanzzy-announcement-updated"));
     onNotify(
       remoteError
@@ -2437,7 +2922,7 @@ function SuppliersWorkspace({ onNotify }: { onNotify: (message: string) => void 
     let active = true;
     const load = async () => {
       const remote = await fetchStoreSetting("suppliers");
-      const stored = remote.value || window.localStorage.getItem(localSuppliersKey);
+      const stored = remote.value || browserLocalStorage.getItem(localSuppliersKey);
       const parsedSuppliers = parseSupplierRecords(stored);
       const ensured = ensurePreferredSupplier(parsedSuppliers);
       const next = ensured.suppliers;
@@ -2450,7 +2935,7 @@ function SuppliersWorkspace({ onNotify }: { onNotify: (message: string) => void 
       }
     };
     const sync = () => {
-      const next = parseSupplierRecords(window.localStorage.getItem(localSuppliersKey));
+      const next = parseSupplierRecords(browserLocalStorage.getItem(localSuppliersKey));
       setSuppliers(next);
       setDefaultSupplierId(next.find((supplier) => supplier.isDefault)?.id || null);
     };
@@ -2512,38 +2997,39 @@ function SuppliersWorkspace({ onNotify }: { onNotify: (message: string) => void 
       <div className="module-workspace-head">
         <div>
           <p className="eyebrow">PURCHASE SETUP</p>
-          <h2>Supplier bills</h2>
-          <p>Create the supplier bill names that can be selected while entering products.</p>
+          <h2>Vendor setup</h2>
+          <p>Create vendor bill names that can be selected while entering products.</p>
         </div>
-        <div className="module-summary supplier-count-summary"><span><i className="status-light" />Shared supplier list</span><span>{defaultSupplierId ? `Default: ${suppliers.find((supplier) => supplier.id === defaultSupplierId)?.name || "—"}` : "No default selected"}</span></div>
+        <div className="module-summary supplier-count-summary"><span><i className="status-light" />Shared vendor list</span><span>{defaultSupplierId ? `Default: ${suppliers.find((supplier) => supplier.id === defaultSupplierId)?.name || "—"}` : "No default selected"}</span></div>
       </div>
       <div className="supplier-form-card">
-        <div><p className="eyebrow">{editingId ? "EDIT SUPPLIER" : "NEW SUPPLIER"}</p><h3>{editingId ? "Update supplier bill" : "Create supplier bill"}</h3><p>Use the name exactly as it appears on the supplier invoice.</p></div>
+        <div><p className="eyebrow">{editingId ? "EDIT VENDOR" : "NEW VENDOR"}</p><h3>{editingId ? "Update vendor bill" : "Create vendor bill"}</h3><p>Use the name exactly as it appears on the vendor invoice.</p></div>
         <div className="supplier-form-row">
-          <label>Supplier bill name<input value={supplierName} onChange={(event) => setSupplierName(event.target.value)} placeholder="e.g. ABC Jewellery Traders" onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void save(); } }} /></label>
-          <div className="module-actions"><button className="module-primary" type="button" onClick={() => void save()} disabled={saving}>{saving ? "Saving…" : editingId ? "Save changes" : "Create supplier"}</button>{editingId && <button className="module-secondary" type="button" onClick={resetForm}>Cancel</button>}</div>
+          <label>Vendor bill name<input value={supplierName} onChange={(event) => setSupplierName(event.target.value)} placeholder="e.g. ABC Jewellery Traders" onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void save(); } }} /></label>
+          <div className="module-actions"><button className="module-primary" type="button" onClick={() => void save()} disabled={saving}>{saving ? "Saving…" : editingId ? "Save changes" : "Create vendor"}</button>{editingId && <button className="module-secondary" type="button" onClick={resetForm}>Cancel</button>}</div>
         </div>
       </div>
       <div className="supplier-list">
-        {suppliers.map((supplier, index) => <article className="supplier-row" key={supplier.id}><span className="module-row-number">{String(index + 1).padStart(2, "0")}</span><div><strong>{supplier.name}</strong><small>Available in the product entry supplier dropdown</small>{supplier.isDefault && <em>Default for new products</em>}</div><div className="module-actions"><button className={`supplier-default-toggle${supplier.isDefault ? " is-default" : ""}`} type="button" onClick={() => void setDefault(supplier)} disabled={saving}>{supplier.isDefault ? "Default supplier" : "Make default"}</button><button className="module-secondary" type="button" onClick={() => { setEditingId(supplier.id); setSupplierName(supplier.name); }}>Edit</button><button className="module-secondary delete-action" type="button" onClick={() => void remove(supplier)}>Delete</button></div></article>)}
-        {!suppliers.length && <div className="supplier-empty"><strong>No supplier bills yet</strong><span>Create a supplier bill name here, then select it when adding a product.</span></div>}
+        {suppliers.map((supplier, index) => <article className="supplier-row" key={supplier.id}><span className="module-row-number">{String(index + 1).padStart(2, "0")}</span><div><strong>{supplier.name}</strong><small>Available when adding a product</small>{supplier.isDefault && <em>Default for new products</em>}</div><div className="module-actions"><button className={`supplier-default-toggle${supplier.isDefault ? " is-default" : ""}`} type="button" onClick={() => void setDefault(supplier)} disabled={saving}>{supplier.isDefault ? "Default vendor" : "Make default"}</button><button className="module-secondary" type="button" onClick={() => { setEditingId(supplier.id); setSupplierName(supplier.name); }}>Edit</button><button className="module-secondary delete-action" type="button" onClick={() => void remove(supplier)}>Delete</button></div></article>)}
+        {!suppliers.length && <div className="supplier-empty"><strong>No vendor bills yet</strong><span>Create a vendor bill name here, then select it when adding a product.</span></div>}
       </div>
     </section>
   );
 }
 
-function PurchaseEntryWorkspace({ onNotify }: { onNotify: (message: string) => void }) {
+function LegacyPurchaseEntryWorkspace({ onNotify }: { onNotify: (message: string) => void }) {
   const [entries, setEntries] = useState<PurchaseEntry[]>([]);
   const [suppliers, setSuppliers] = useState<SupplierRecord[]>([]);
   const [products, setProducts] = useState<Array<{ name: string; sku: string; category: string; cost?: number; price: number; stock: number; createdAt?: string; firstCreatedAt?: string; initialQuantity?: number; supplierName?: string }>>([]);
   const [filterSupplier, setFilterSupplier] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [weightedCosts, setWeightedCosts] = useState<Record<string, WeightedAverageCost>>({});
   const [form, setForm] = useState({ supplierName: "", productSku: "", entryAt: new Date().toISOString().slice(0, 16), quantity: "1", costPerUnit: "", notes: "" });
 
   const load = async () => {
     setLoading(true);
-    const [entriesRemote, suppliersRemote, supplierNamesRemote, initialQuantitiesRemote, ordersRemote, catalogRemote, variantsRemote, sizeStockRemote, variantTypeRemote] = await Promise.all([
+    const [entriesRemote, suppliersRemote, supplierNamesRemote, initialQuantitiesRemote, ordersRemote, catalogRemote, variantsRemote, sizeStockRemote, variantTypeRemote, weightedCostsRemote] = await Promise.all([
       fetchStoreSetting("purchaseEntries"),
       fetchStoreSetting("suppliers"),
       fetchStoreSetting("productSupplierNames"),
@@ -2553,10 +3039,14 @@ function PurchaseEntryWorkspace({ onNotify }: { onNotify: (message: string) => v
       fetchStoreSetting("productVariants"),
       fetchStoreSetting("productSizeStock"),
       fetchStoreSetting("productVariantType"),
+      fetchStoreSetting(weightedAverageCostsSettingKey),
     ]);
-    const storedEntries = entriesRemote.value || (typeof window !== "undefined" ? window.localStorage.getItem(localPurchaseEntriesKey) : null);
+    const storedEntries = entriesRemote.value || (typeof window !== "undefined" ? browserLocalStorage.getItem(localPurchaseEntriesKey) : null);
     const nextEntries = parsePurchaseEntries(storedEntries);
-    const storedSuppliers = suppliersRemote.value || (typeof window !== "undefined" ? window.localStorage.getItem(localSuppliersKey) : null);
+    const nextWeightedCosts = parseWeightedAverageCosts(
+      weightedCostsRemote.value || (typeof window !== "undefined" ? browserLocalStorage.getItem(localWeightedAverageCostsKey) : null),
+    );
+    const storedSuppliers = suppliersRemote.value || (typeof window !== "undefined" ? browserLocalStorage.getItem(localSuppliersKey) : null);
     const nextSuppliers = ensurePreferredSupplier(parseSupplierRecords(storedSuppliers)).suppliers;
     let supplierNames: Record<string, string> = {};
     try {
@@ -2603,7 +3093,7 @@ function PurchaseEntryWorkspace({ onNotify }: { onNotify: (message: string) => v
     };
     const localCatalogProducts: PurchaseSourceProduct[] = typeof window !== "undefined" ? (() => {
       try {
-        const parsed = JSON.parse(window.localStorage.getItem("fanzzy-products") || "[]") as Array<Partial<PurchaseSourceProduct>>;
+        const parsed = JSON.parse(browserLocalStorage.getItem(dataCacheKey("fanzzy-products")) || "[]") as Array<Partial<PurchaseSourceProduct>>;
         return Array.isArray(parsed)
           ? parsed.filter((product): product is PurchaseSourceProduct => typeof product.sku === "string" && Boolean(product.sku) && typeof product.name === "string" && Boolean(product.name))
           : [];
@@ -2614,10 +3104,10 @@ function PurchaseEntryWorkspace({ onNotify }: { onNotify: (message: string) => v
     const sourceProducts: PurchaseSourceProduct[] = !catalogRemote.error && catalogRemote.data !== null
       ? catalogRemote.data.map((product) => ({ ...product }))
       : localCatalogProducts;
-    const storedInitialQuantities = initialQuantitiesRemote.value || (typeof window !== "undefined" ? window.localStorage.getItem(localProductInitialQuantitiesKey) : null);
+    const storedInitialQuantities = initialQuantitiesRemote.value || (typeof window !== "undefined" ? browserLocalStorage.getItem(localProductInitialQuantitiesKey) : null);
     const initialQuantities = parseProductInitialQuantities(storedInitialQuantities);
-    const localOrders = typeof window !== "undefined" ? (() => { try { return JSON.parse(window.localStorage.getItem("fanzzy-orders") || "[]") as OrderRecord[]; } catch { return []; } })() : [];
-    const storedOrders = Array.from(new Map([...localOrders, ...(ordersRemote.data || [])].map((order) => [order.id, order])).values());
+    const localOrders = typeof window !== "undefined" ? (() => { try { return JSON.parse(browserLocalStorage.getItem(dataCacheKey("fanzzy-orders")) || "[]") as OrderRecord[]; } catch { return []; } })() : [];
+    const storedOrders = authoritativeRecords(ordersRemote, localOrders);
     const soldOrderItems: Array<{ keys: string[]; quantity: number }> = [];
     const orderItemKeys = (item: OrderItem) => Array.from(new Set([item.productId, item.productName, item.name, item.name?.split(" · ")[0]].filter((key): key is string => Boolean(key)).map(reportNameKey)));
     storedOrders.filter((order) => order.status !== "Cancelled" && (hasConfirmedPayment(order) || !order.paymentStatus)).forEach((order) => {
@@ -2658,12 +3148,12 @@ function PurchaseEntryWorkspace({ onNotify }: { onNotify: (message: string) => v
       void saveStoreSetting("productInitialQuantitiesV5", JSON.stringify(nextInitialQuantities));
     }
     setEntries(nextEntries);
+    setWeightedCosts(nextWeightedCosts);
     setSuppliers(nextSuppliers);
     setProducts(nextProducts);
     setForm((current) => ({
       ...current,
       supplierName: current.supplierName || nextSuppliers.find((supplier) => supplier.isDefault)?.name || nextSuppliers[0]?.name || "",
-      costPerUnit: current.costPerUnit || (nextProducts[0]?.cost !== undefined ? String(nextProducts[0].cost) : ""),
     }));
     setLoading(false);
   };
@@ -2675,12 +3165,14 @@ function PurchaseEntryWorkspace({ onNotify }: { onNotify: (message: string) => v
     window.addEventListener("fanzzy-purchase-entries-updated", refresh);
     window.addEventListener("fanzzy-suppliers-updated", refresh);
     window.addEventListener("fanzzy-products-updated", refresh);
+    window.addEventListener("fanzzy-weighted-costs-updated", refresh);
     window.addEventListener("storage", refresh);
     return () => {
       active = false;
       window.removeEventListener("fanzzy-purchase-entries-updated", refresh);
       window.removeEventListener("fanzzy-suppliers-updated", refresh);
       window.removeEventListener("fanzzy-products-updated", refresh);
+      window.removeEventListener("fanzzy-weighted-costs-updated", refresh);
       window.removeEventListener("storage", refresh);
     };
   }, []);
@@ -2689,7 +3181,7 @@ function PurchaseEntryWorkspace({ onNotify }: { onNotify: (message: string) => v
   const billOptions = Array.from(new Set([...suppliers.map((supplier) => supplier.name), ...entries.map((entry) => entry.supplierName), ...products.map((product) => product.supplierName || "")].filter(Boolean)));
   const sameSupplierBill = (left: string, right: string) => reportNameKey(left) === reportNameKey(right);
   const visibleEntries = entries
-    .filter((entry) => filterSupplier && sameSupplierBill(entry.supplierName, filterSupplier))
+    .filter((entry) => !filterSupplier || sameSupplierBill(entry.supplierName, filterSupplier))
     .sort((left, right) => new Date(right.entryAt).getTime() - new Date(left.entryAt).getTime());
   const selectedBillProducts = products.filter((product) => filterSupplier && sameSupplierBill(product.supplierName || "", filterSupplier));
   const savedEntrySkus = new Set(visibleEntries.map((entry) => entry.productSku));
@@ -2717,7 +3209,7 @@ function PurchaseEntryWorkspace({ onNotify }: { onNotify: (message: string) => v
     if (!form.supplierName.trim()) return onNotify("Select a supplier bill");
     if (!selectedProduct) return onNotify("Select a product");
     if (!Number.isFinite(quantity) || quantity < 1) return onNotify("Enter a correct quantity");
-    if (!Number.isFinite(costPerUnit) || costPerUnit < 0) return onNotify("Enter a correct cost price");
+    if (!Number.isFinite(costPerUnit) || costPerUnit <= 0) return onNotify("Enter a supplier unit price greater than zero");
     const entry: PurchaseEntry = {
       id: `purchase-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       supplierName: form.supplierName.trim(),
@@ -2729,6 +3221,7 @@ function PurchaseEntryWorkspace({ onNotify }: { onNotify: (message: string) => v
       costPerUnit,
       total: quantity * costPerUnit,
       notes: form.notes.trim(),
+      status: "Pending confirmation",
     };
     const next = [entry, ...entries];
     setSaving(true);
@@ -2740,19 +3233,93 @@ function PurchaseEntryWorkspace({ onNotify }: { onNotify: (message: string) => v
     onNotify(remoteError ? "Purchase entry saved locally; shared settings need attention" : "Purchase entry saved");
   };
 
+  const confirmStock = async (entry: PurchaseEntry) => {
+    if (entry.status === "Confirmed" || saving) return;
+    setSaving(true);
+    const [catalogRemote, pricingRemote] = await Promise.all([
+      fetchCatalogProducts(),
+      fetchStoreSetting("productPricing"),
+    ]);
+    const catalogProduct = catalogRemote.data?.find((product) => product.sku === entry.productSku);
+    if (!catalogProduct) {
+      setSaving(false);
+      return onNotify("This product is no longer available to receive stock");
+    }
+    const previous = weightedCosts[entry.productSku];
+    const previousValue = previous ? previous.cost * previous.quantity : 0;
+    const nextQuantity = (previous?.quantity || 0) + entry.quantity;
+    const nextCost = (previousValue + entry.total) / nextQuantity;
+    let pricingMap: Record<string, { gstRate?: number; markup?: number }> = {};
+    try {
+      const parsed = JSON.parse(pricingRemote.value || "{}") as Record<string, { gstRate?: number; markup?: number }>;
+      if (parsed && typeof parsed === "object") pricingMap = parsed;
+    } catch {
+      // Keep the current selling price if stored pricing settings are malformed.
+    }
+    const pricingSettings = pricingMap[entry.productSku];
+    const gstRate = Math.max(0, Number(pricingSettings?.gstRate) || 0);
+    const markup = Math.max(0, Number(pricingSettings?.markup) || 0);
+    const calculatedPricing = calculatePricing(formatMoney(nextCost), String(gstRate), String(markup));
+    const confirmedAt = new Date().toISOString();
+    const nextWeightedCosts = {
+      ...weightedCosts,
+      [entry.productSku]: { cost: nextCost, quantity: nextQuantity, updatedAt: confirmedAt },
+    };
+    const updatedProduct: CatalogProduct = {
+      ...catalogProduct,
+      stock: Math.max(0, Number(catalogProduct.stock) || 0) + entry.quantity,
+      cost: nextCost,
+      price: parseMoney(calculatedPricing.price),
+      status: "Published",
+    };
+    const remoteProductError = await saveCatalogProduct(updatedProduct);
+    const nextEntries = entries.map((current) => current.id === entry.id
+      ? { ...current, status: "Confirmed" as const, confirmedAt, weightedAverageCost: nextCost }
+      : current);
+    const [entriesError, costsError] = await Promise.all([
+      saveStoreSetting("purchaseEntries", JSON.stringify(nextEntries)),
+      saveStoreSetting(weightedAverageCostsSettingKey, JSON.stringify(nextWeightedCosts)),
+    ]);
+    persistPurchaseEntries(nextEntries);
+    persistWeightedAverageCosts(nextWeightedCosts);
+    setEntries(nextEntries);
+    setWeightedCosts(nextWeightedCosts);
+    setProducts((current) => current.map((product) => product.sku === entry.productSku
+      ? { ...product, stock: product.stock + entry.quantity, cost: nextCost, price: parseMoney(calculatedPricing.price) }
+      : product));
+    setSaving(false);
+    onNotify(
+      remoteProductError || entriesError || costsError
+        ? "Stock was confirmed locally; shared test storage needs attention"
+        : `${entry.productName} stock confirmed · cost ${formatAdminCurrency(nextCost)} · selling price ${calculatedPricing.price}`,
+    );
+  };
+
   return (
     <section className="panel module-workspace purchase-entry-workspace">
       <div className="module-workspace-head">
         <div>
           <p className="eyebrow">PURCHASE CONTROL</p>
           <h2>Purchase entry</h2>
-          <p>Select a supplier bill to review every product, entry time, quantity, cost, and note saved under it.</p>
+          <p>Record the supplier’s quantity and unit price first. Confirm the stock only after it is physically received; confirmation calculates the weighted average cost.</p>
         </div>
-        <div className="module-summary supplier-bills-total"><span><i className="status-light" />{filterSupplier ? `${billDetails.length} products · ${billDetails.reduce((sum, entry) => sum + (entry.quantity || 0), 0)} entered units` : "Select a supplier bill"}</span><strong>{filterSupplier ? formatAdminCurrency(billDetails.reduce((sum, entry) => sum + entry.total, 0)) : "—"}</strong></div>
+        <div className="module-summary supplier-bills-total"><span><i className="status-light" />{entries.filter((entry) => entry.status === "Pending confirmation").length} awaiting stock confirmation</span><strong>{formatAdminCurrency(entries.filter((entry) => entry.status === "Confirmed").reduce((sum, entry) => sum + entry.total, 0))}</strong></div>
+      </div>
+      <div className="supplier-form-card purchase-entry-form-card">
+        <div><p className="eyebrow">NEW PURCHASE RECORD</p><h3>Supplier price and quantity</h3><p>This records the supplier’s quote. Inventory stays unchanged until the stock is confirmed below.</p></div>
+        <div className="product-form-grid">
+          <label>Supplier<select value={form.supplierName} onChange={(event) => setForm((current) => ({ ...current, supplierName: event.target.value }))}><option value="">Select supplier</option>{suppliers.map((supplier) => <option key={supplier.id} value={supplier.name}>{supplier.name}</option>)}</select></label>
+          <label>Product<select value={form.productSku} onChange={(event) => setForm((current) => ({ ...current, productSku: event.target.value }))}><option value="">Select product</option>{products.map((product) => <option key={product.sku} value={product.sku}>{product.name} · {product.sku}</option>)}</select>{selectedProduct && <small className="field-help">Weighted average cost: {weightedCosts[selectedProduct.sku] ? formatAdminCurrency(weightedCosts[selectedProduct.sku].cost) : "Not available yet"}</small>}</label>
+          <label>Received at<input type="datetime-local" value={form.entryAt} onChange={(event) => setForm((current) => ({ ...current, entryAt: event.target.value }))} /></label>
+          <label>Quantity<input type="number" min="1" step="1" value={form.quantity} onChange={(event) => setForm((current) => ({ ...current, quantity: event.target.value }))} onWheel={(event) => event.currentTarget.blur()} /></label>
+          <label>Supplier unit price<input value={form.costPerUnit} onChange={(event) => setForm((current) => ({ ...current, costPerUnit: event.target.value }))} placeholder="₹0" inputMode="decimal" /></label>
+          <label className="form-wide">Notes<input value={form.notes} onChange={(event) => setForm((current) => ({ ...current, notes: event.target.value }))} placeholder="Invoice reference or receiving note" /></label>
+        </div>
+        <div className="module-actions"><button className="module-primary" type="button" onClick={() => void saveEntry()} disabled={saving || loading}>{saving ? "Saving…" : "Record purchase"}</button></div>
       </div>
       <div className="supplier-bill-summary-list purchase-entry-list">
-        <div className="module-workspace-head"><div><p className="eyebrow">SUPPLIER BILL PRODUCTS</p><h3>{filterSupplier ? filterSupplier : "Select a supplier bill"}</h3><p>Choose one supplier bill to see every product and its purchase details.</p></div><label>Supplier bill<select value={filterSupplier} onChange={(event) => setFilterSupplier(event.target.value)}><option value="">Select supplier bill</option>{billOptions.map((name) => <option key={name} value={name}>{name}</option>)}</select></label></div>
-        {loading ? <div className="supplier-bill-empty">Loading supplier bill products…</div> : !filterSupplier ? <div className="supplier-bill-empty">Select a supplier bill above to view its products.</div> : billDetails.length === 0 ? <div className="supplier-bill-empty">No products are assigned to this supplier bill yet. Assign this supplier bill to the product in Products.</div> : <div className="report-table-wrap"><table className="report-detail-table"><thead><tr><th>First created</th><th>Product</th><th>SKU / category</th><th>Entered quantity</th><th>Current stock</th><th>Cost / unit</th><th>Total cost</th><th>Current price</th><th>Details</th></tr></thead><tbody>{billDetails.map((entry) => { const product = products.find((item) => item.sku === entry.productSku); return <tr key={entry.id}><td>{entry.entryAt ? new Date(entry.entryAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" }) : "—"}</td><td><strong>{entry.productName}</strong></td><td><small>{entry.productSku}</small><small>{entry.category}</small></td><td>{entry.quantity ?? "Not entered"}</td><td>{product ? product.stock : "—"}</td><td>{formatAdminCurrency(entry.costPerUnit)}</td><td>{entry.total ? formatAdminCurrency(entry.total) : "—"}</td><td>{product ? formatAdminCurrency(product.price) : "—"}</td><td>{entry.notes || "—"}</td></tr>; })}</tbody></table></div>}
+        <div className="module-workspace-head"><div><p className="eyebrow">PURCHASE HISTORY</p><h3>{filterSupplier || "All suppliers"}</h3><p>Confirming a pending record receives its stock and recalculates the product’s weighted average cost.</p></div><label>Supplier<select value={filterSupplier} onChange={(event) => setFilterSupplier(event.target.value)}><option value="">All suppliers</option>{billOptions.map((name) => <option key={name} value={name}>{name}</option>)}</select></label></div>
+        {loading ? <div className="supplier-bill-empty">Loading purchase records…</div> : !visibleEntries.length ? <div className="supplier-bill-empty">No purchase records yet.</div> : <div className="report-table-wrap"><table className="report-detail-table"><thead><tr><th>Received at</th><th>Supplier</th><th>Product</th><th>Quantity</th><th>Unit price</th><th>Total</th><th>Stock status</th><th>Weighted average cost</th><th>Action</th></tr></thead><tbody>{visibleEntries.map((entry) => <tr key={entry.id}><td>{new Date(entry.entryAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}</td><td>{entry.supplierName}</td><td><strong>{entry.productName}</strong><small>{entry.productSku}</small></td><td>{entry.quantity}</td><td>{formatAdminCurrency(entry.costPerUnit)}</td><td>{formatAdminCurrency(entry.total)}</td><td>{entry.status}</td><td>{entry.status === "Confirmed" && entry.weightedAverageCost !== undefined ? formatAdminCurrency(entry.weightedAverageCost) : "Unavailable until confirmed"}</td><td>{entry.status === "Pending confirmation" ? <button className="module-primary" type="button" onClick={() => void confirmStock(entry)} disabled={saving}>Confirm stock</button> : "Confirmed"}</td></tr>)}</tbody></table></div>}
       </div>
     </section>
   );
@@ -2783,9 +3350,16 @@ const getSupplierBillUnits = (product: {
 
   return Math.max(0, Math.floor(Number(product.stock) || 0));
 };
-function SupplierBillsWorkspace() {
+function SupplierBillsWorkspace({ onNotify }: { onNotify: (message: string) => void }) {
   const [summaries, setSummaries] = useState<SupplierBillSummary[]>([]);
+  const [suppliers, setSuppliers] = useState<SupplierRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [supplierFormOpen, setSupplierFormOpen] = useState(false);
+  const [supplierForm, setSupplierForm] = useState<SupplierFormValues>(emptySupplierForm);
+  const [editingSupplierId, setEditingSupplierId] = useState<string | null>(null);
+  const [savingSupplier, setSavingSupplier] = useState(false);
+  const [supplierFieldError, setSupplierFieldError] = useState<"name" | "phone" | null>(null);
+  const supplierFormRef = useRef<HTMLFormElement>(null);
 
   useEffect(() => {
     let active = true;
@@ -2794,7 +3368,7 @@ function SupplierBillsWorkspace() {
       const [catalogRemote, supplierNamesRemote, suppliersRemote, variantsRemote, variantTypeRemote, sizesRemote, sizeStockRemote] = await Promise.all([
         fetchCatalogProducts(),
         fetchStoreSetting("productSupplierNames"),
-        fetchStoreSetting("suppliers"),
+        fetchPurchaseVendorProfiles(),
         fetchStoreSetting("productVariants"),
         fetchStoreSetting("productVariantType"),
         fetchStoreSetting("productSizes"),
@@ -2881,7 +3455,7 @@ function SupplierBillsWorkspace() {
         });
       } else if (typeof window !== "undefined") {
         try {
-          const parsed = JSON.parse(window.localStorage.getItem("fanzzy-products") || "[]") as Array<Partial<AdminProduct> & { id?: string; cost?: string | number }>;
+          const parsed = JSON.parse(browserLocalStorage.getItem(dataCacheKey("fanzzy-products")) || "[]") as Array<Partial<AdminProduct> & { id?: string; cost?: string | number }>;
           products = parsed.filter((product) => product.sku || product.id).map((product, index) => ({
             name: String(product.name || "Unnamed product"),
             sku: product.sku || product.id || `local-${index}`,
@@ -2903,27 +3477,29 @@ function SupplierBillsWorkspace() {
         ...product,
         supplierName: (product.supplierName || supplierNames[product.sku] || "").trim(),
       }));
-      const storedSuppliers = suppliersRemote.value || (typeof window !== "undefined" ? window.localStorage.getItem(localSuppliersKey) : null);
-      const suppliers = ensurePreferredSupplier(parseSupplierRecords(storedSuppliers)).suppliers;
+      const storedSuppliers = suppliersRemote.value || (typeof window !== "undefined" ? browserLocalStorage.getItem(localSuppliersKey) : null);
+      if (suppliersRemote.error && active) onNotify(suppliersRemote.error.message);
+      const supplierRecords = parseSupplierRecords(storedSuppliers);
       const summaryMap = new Map<string, SupplierBillSummary>();
-      suppliers.forEach((supplier) => summaryMap.set(supplier.name.toLowerCase(), { name: supplier.name, entries: 0, units: 0, total: 0, products: [] }));
-      const mumbaiKey = "mumbai";
-      const mumbaiSummary = summaryMap.get(mumbaiKey) || { name: "Mumbai", entries: 0, units: 0, total: 0, products: [] };
-      if (!summaryMap.has(mumbaiKey)) summaryMap.set(mumbaiKey, mumbaiSummary);
+      supplierRecords.forEach((supplier) => summaryMap.set(supplier.name.toLowerCase(), { name: supplier.name, entries: 0, units: 0, total: 0, products: [] }));
+      const mumbaiVendor = supplierRecords.find((supplier) => supplier.id === legacyMumbaiVendor.id || /^(mumbai|mumbai bill)$/i.test(supplier.name.trim()));
+      const mumbaiSummary = mumbaiVendor ? summaryMap.get(mumbaiVendor.name.toLowerCase()) : undefined;
+      const unassigned: SupplierBillSummary = { name: "Unassigned products", entries: 0, units: 0, total: 0, products: [], isUnassigned: true };
       products.forEach((product) => {
         const supplierName = (product.supplierName || supplierNames[product.sku] || "").trim();
         const key = supplierName.toLowerCase();
         const summary = key ? summaryMap.get(key) : undefined;
-        const target = summary || mumbaiSummary;
+        const target = summary || mumbaiSummary || unassigned;
         const units = getSupplierBillUnits(product);
         target.entries += 1;
         target.units += units;
         target.total += parseMoney(String(product.cost)) * units;
         target.products.push({ name: product.name, sku: product.sku, createdAt: product.createdAt });
       });
-      const next = [...summaryMap.values()];
+      const next = [...summaryMap.values(), ...(unassigned.entries ? [unassigned] : [])];
       if (active) {
         setSummaries(next);
+        setSuppliers(supplierRecords);
         setLoading(false);
       }
     };
@@ -2940,6 +3516,130 @@ function SupplierBillsWorkspace() {
     };
   }, []);
 
+  const updateSupplierForm = <Key extends keyof SupplierFormValues>(field: Key, value: SupplierFormValues[Key]) => {
+    setSupplierForm((current) => ({ ...current, [field]: value }));
+    if (field === "name" || field === "phone") setSupplierFieldError(null);
+  };
+  const focusSupplierField = (field: "name" | "phone") => {
+    window.requestAnimationFrame(() => {
+      const control = supplierFormRef.current?.querySelector<HTMLElement>(`[data-supplier-field="${field}"]`);
+      if (!control) return;
+      control.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+      control.focus({ preventScroll: true });
+    });
+  };
+  const revealSupplierForm = (focusField = false) => {
+    window.setTimeout(() => {
+      supplierFormRef.current?.scrollIntoView({ behavior: "smooth", block: "start", inline: "nearest" });
+      if (focusField) focusSupplierField("name");
+    }, 0);
+  };
+  const closeSupplierForm = () => {
+    if (savingSupplier) return;
+    setSupplierFormOpen(false);
+    setSupplierForm(emptySupplierForm());
+    setEditingSupplierId(null);
+    setSupplierFieldError(null);
+  };
+  const editSupplier = (supplier: SupplierRecord) => {
+    const supplierPhone = splitVendorPhone(supplier.phone || "");
+    setEditingSupplierId(supplier.id);
+    setSupplierForm({
+      name: supplier.name,
+      contactPerson: supplier.contactPerson || "",
+      countryCode: supplierPhone.countryCode,
+      phone: supplierPhone.phone,
+      email: supplier.email || "",
+      gstin: supplier.gstin || "",
+      billingAddress: supplier.billingAddress || "",
+      location: supplier.location || "",
+      status: supplier.status || "Active",
+    });
+    setSupplierFieldError(null);
+    setSupplierFormOpen(true);
+    revealSupplierForm();
+  };
+  const deleteSupplier = async (supplier: SupplierRecord) => {
+    if (!window.confirm(`Delete vendor “${supplier.name}”? Existing purchase records will keep the saved vendor name.`)) return;
+    setSavingSupplier(true);
+    const nextSuppliers = suppliers.filter((item) => item.id !== supplier.id);
+    const remoteError = await saveStoreSetting("suppliers", JSON.stringify(nextSuppliers));
+    persistSuppliers(nextSuppliers);
+    setSuppliers(nextSuppliers);
+    setSavingSupplier(false);
+    onNotify(remoteError ? "Vendor removed locally; shared settings need attention" : "Vendor removed");
+  };
+  const makeDefaultSupplier = async (supplier: SupplierRecord) => {
+    if (savingSupplier || supplier.isDefault || supplier.status === "Inactive") return;
+    setSavingSupplier(true);
+    try {
+      const nextSuppliers = selectDefaultPurchaseVendor(suppliers, supplier.id);
+      const error = await saveStoreSetting("suppliers", JSON.stringify(nextSuppliers));
+      if (error) throw error;
+      persistSuppliers(nextSuppliers);
+      setSuppliers(nextSuppliers);
+      onNotify(`Default vendor set to ${supplier.name}`);
+    } catch {
+      onNotify("Could not save the default vendor. Please try again.");
+    } finally {
+      setSavingSupplier(false);
+    }
+  };
+  const saveSupplier = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const name = supplierForm.name.trim();
+    const phoneDigits = supplierForm.phone.replace(/\D/g, "");
+    const phone = `${supplierForm.countryCode} ${phoneDigits}`;
+    if (!name) {
+      onNotify("Enter the supplier or company name");
+      setSupplierFieldError("name");
+      focusSupplierField("name");
+      return;
+    }
+    if (!phoneDigits) {
+      onNotify("Enter the supplier phone number");
+      setSupplierFieldError("phone");
+      focusSupplierField("phone");
+      return;
+    }
+    if (!isValidVendorPhone(phoneDigits)) {
+      onNotify("Enter exactly 10 digits for the vendor phone number");
+      setSupplierFieldError("phone");
+      focusSupplierField("phone");
+      return;
+    }
+    if (suppliers.some((supplier) => supplier.id !== editingSupplierId && supplier.name.toLowerCase() === name.toLowerCase())) {
+      return onNotify("That supplier already exists");
+    }
+    const existingSupplier = suppliers.find((supplier) => supplier.id === editingSupplierId);
+    const nextSupplier: SupplierRecord = {
+      id: existingSupplier?.id || `supplier-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      contactPerson: supplierForm.contactPerson.trim(),
+      phone,
+      email: supplierForm.email.trim(),
+      gstin: supplierForm.gstin.trim(),
+      billingAddress: supplierForm.billingAddress.trim(),
+      location: supplierForm.location.trim(),
+      status: supplierForm.status,
+      createdAt: existingSupplier?.createdAt || new Date().toISOString(),
+      isDefault: existingSupplier?.isDefault || false,
+    };
+    const nextSuppliers = existingSupplier
+      ? suppliers.map((supplier) => supplier.id === existingSupplier.id ? nextSupplier : supplier)
+      : [...suppliers, nextSupplier];
+    setSavingSupplier(true);
+    const remoteError = await saveStoreSetting("suppliers", JSON.stringify(nextSuppliers));
+    persistSuppliers(nextSuppliers);
+    setSuppliers(nextSuppliers);
+    setSavingSupplier(false);
+    setSupplierFormOpen(false);
+    setSupplierForm(emptySupplierForm());
+    setEditingSupplierId(null);
+    setSupplierFieldError(null);
+    onNotify(remoteError ? "Vendor saved locally; shared settings need attention" : existingSupplier ? "Vendor updated" : "Vendor added");
+  };
+
   const totalEntries = summaries.reduce((sum, summary) => sum + summary.entries, 0);
   const totalUnits = summaries.reduce((sum, summary) => sum + summary.units, 0);
   const totalValue = summaries.reduce((sum, summary) => sum + summary.total, 0);
@@ -2949,16 +3649,39 @@ function SupplierBillsWorkspace() {
       <div className="module-workspace-head">
         <div>
           <p className="eyebrow">PURCHASE CONTROL</p>
-          <h2>Supplier bill summary</h2>
-          <p>See how many product entries belong to each supplier bill and the total purchase value of current stock.</p>
+          <h2>Vendor details</h2>
+          <p>Manage vendor profiles and see the catalog allocation and purchase value associated with each vendor.</p>
         </div>
-        <div className="module-summary supplier-bills-total"><span><i className="status-light" />{totalEntries} entries · {totalUnits} units</span><strong>{formatAdminCurrency(totalValue)}</strong></div>
+        <div className="supplier-bill-header-actions">
+          <div className="module-summary supplier-bills-total"><span><i className="status-light" />{totalEntries} entries · {totalUnits} units</span><strong>{formatAdminCurrency(totalValue)}</strong></div>
+          <button className="module-primary" type="button" onClick={() => { setEditingSupplierId(null); setSupplierForm(emptySupplierForm()); setSupplierFieldError(null); setSupplierFormOpen(true); revealSupplierForm(true); }}>+ Add vendor</button>
+        </div>
       </div>
+      {supplierFormOpen && <form ref={supplierFormRef} className="supplier-profile-form" noValidate onSubmit={(event) => void saveSupplier(event)}>
+        <div className="supplier-profile-form-head">
+          <div><p className="eyebrow">{editingSupplierId ? "EDIT VENDOR" : "NEW VENDOR"}</p><h3>{editingSupplierId ? "Edit vendor" : "Add vendor"}</h3><p>Save vendor details before assigning products or purchase entries.</p></div>
+          <button className="module-secondary" type="button" onClick={closeSupplierForm} disabled={savingSupplier}>Cancel</button>
+        </div>
+        <div className="supplier-profile-grid">
+          <label className={`form-wide${supplierFieldError === "name" ? " has-field-error" : ""}`}>Vendor / company name <b>*</b><input data-supplier-field="name" aria-required="true" aria-invalid={supplierFieldError === "name"} aria-describedby={supplierFieldError === "name" ? "supplier-name-error" : undefined} value={supplierForm.name} onChange={(event) => updateSupplierForm("name", event.target.value)} placeholder="e.g. ABC Collections" autoFocus />{supplierFieldError === "name" && <small id="supplier-name-error" className="supplier-field-error" role="alert">Vendor / company name is required.</small>}</label>
+          <label>Contact person<input value={supplierForm.contactPerson} onChange={(event) => updateSupplierForm("contactPerson", event.target.value)} placeholder="Name" /></label>
+          <label className={supplierFieldError === "phone" ? "has-field-error" : ""}>Phone number <b>*</b><span className="supplier-phone-input"><select aria-label="Vendor country code" value={supplierForm.countryCode} onChange={(event) => updateSupplierForm("countryCode", event.target.value)}>{vendorCountryCodes.map((option) => <option key={option.code} value={option.code}>{option.label}</option>)}</select><input data-supplier-field="phone" aria-required="true" type="tel" inputMode="numeric" autoComplete="tel-national" maxLength={10} pattern="[0-9]{10}" aria-label="Vendor phone number" aria-invalid={supplierFieldError === "phone" || (supplierForm.phone.length > 0 && !isValidVendorPhone(supplierForm.phone))} aria-describedby={supplierFieldError === "phone" ? "supplier-phone-error" : undefined} value={supplierForm.phone} onChange={(event) => updateSupplierForm("phone", event.target.value.replace(/\D/g, "").slice(0, 10))} placeholder="10-digit number" /></span><small className="field-help">Choose a country code and enter exactly 10 digits.</small>{supplierFieldError === "phone" && <small id="supplier-phone-error" className="supplier-field-error" role="alert">Enter exactly 10 digits for the vendor phone number.</small>}</label>
+          <label className="form-wide">Email address<input type="email" value={supplierForm.email} onChange={(event) => updateSupplierForm("email", event.target.value)} placeholder="Email" /></label>
+          <label>GSTIN<input value={supplierForm.gstin} onChange={(event) => updateSupplierForm("gstin", event.target.value)} placeholder="GST number" /></label>
+          <label>Location<input value={supplierForm.location} onChange={(event) => updateSupplierForm("location", event.target.value)} placeholder="City, region or country" /></label>
+          <label className="form-wide">Billing address<textarea value={supplierForm.billingAddress} onChange={(event) => updateSupplierForm("billingAddress", event.target.value)} placeholder="Supplier address" rows={3} /></label>
+          <label>Supplier status<select value={supplierForm.status} onChange={(event) => updateSupplierForm("status", event.target.value as SupplierStatus)}><option value="Active">Active</option><option value="Inactive">Inactive</option></select></label>
+        </div>
+        <div className="module-actions"><button className="module-primary" type="submit" disabled={savingSupplier}>{savingSupplier ? "Saving…" : editingSupplierId ? "Save changes" : "Save vendor"}</button><button className="module-secondary" type="button" onClick={closeSupplierForm} disabled={savingSupplier}>Cancel</button></div>
+      </form>}
       <div className="supplier-bill-summary-list">
-        <div className="supplier-bill-summary-heading"><span>SUPPLIER BILL</span><span>ENTRIES</span><span>UNITS</span><span>TOTAL PURCHASE VALUE</span></div>
-        {loading ? <div className="supplier-bill-empty">Loading supplier bill totals…</div> : summaries.map((summary) => <article className={`supplier-bill-summary-row${summary.isUnassigned ? " is-unassigned" : ""}`} key={summary.name}><div><strong>{summary.name}</strong><small>{summary.isUnassigned ? "Assign this product to a supplier bill from Products" : "Current catalog allocation"}</small></div><b>{summary.entries}</b><b>{summary.units}</b><strong>{formatAdminCurrency(summary.total)}</strong></article>)}
-        {!loading && !summaries.length && <div className="supplier-bill-empty">No supplier bills or products found yet.</div>}
-        {!loading && summaries.filter((summary) => summary.isUnassigned).map((summary) => <div className="supplier-bill-unassigned-details" key={`${summary.name}-details`}><p className="eyebrow">UNASSIGNED PRODUCTS · SELECT A SUPPLIER BILL FROM PRODUCTS</p><div>{summary.products.map((product) => <span key={product.sku}><strong>{product.name}</strong><small>{product.sku} · Created {product.createdAt ? new Date(product.createdAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }) : "Date unavailable"}</small></span>)}</div></div>)}
+        <div className="supplier-bill-summary-heading"><span>VENDOR</span><span>ENTRIES</span><span>UNITS</span><span>TOTAL PURCHASE VALUE</span><span>ACTION</span></div>
+        {loading ? <div className="supplier-bill-empty">Loading vendor totals…</div> : summaries.map((summary) => {
+          const supplier = suppliers.find((item) => item.name.toLowerCase() === summary.name.toLowerCase());
+          return <article className={`supplier-bill-summary-row${summary.isUnassigned ? " is-unassigned" : ""}`} key={summary.name}><div><strong>{summary.name}</strong><small>{summary.isUnassigned ? "Assign this product to a vendor bill from Products" : [supplier?.phone ? `Phone: ${supplier.phone}` : "Phone number not added", supplier?.location ? `Location: ${supplier.location}` : ""].filter(Boolean).join(" · ")}</small></div><b>{summary.entries}</b><b>{summary.units}</b><strong>{formatAdminCurrency(summary.total)}</strong><div className="supplier-bill-row-actions">{supplier ? <><button className="module-secondary supplier-default-action" type="button" aria-pressed={supplier.isDefault === true} disabled={savingSupplier || supplier.isDefault === true || supplier.status === "Inactive"} title={supplier.status === "Inactive" ? "Activate this vendor before making it the default" : supplier.isDefault ? "Selected for new purchases and products" : `Use ${supplier.name} for new purchases and products`} onClick={() => void makeDefaultSupplier(supplier)}>{supplier.isDefault ? "Default vendor" : "Make default"}</button><button className="module-secondary" type="button" onClick={() => editSupplier(supplier)} disabled={savingSupplier}>Edit</button><button className="module-secondary delete-action" type="button" onClick={() => void deleteSupplier(supplier)} disabled={savingSupplier}>Delete</button></> : <span>—</span>}</div></article>;
+        })}
+        {!loading && !summaries.length && <div className="supplier-bill-empty">No vendor bills or products found yet.</div>}
+        {!loading && summaries.filter((summary) => summary.isUnassigned).map((summary) => <div className="supplier-bill-unassigned-details" key={`${summary.name}-details`}><p className="eyebrow">UNASSIGNED PRODUCTS · SELECT A VENDOR BILL FROM PRODUCTS</p><div>{summary.products.map((product) => <span key={product.sku}><strong>{product.name}</strong><small>{product.sku} · Created {product.createdAt ? new Date(product.createdAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }) : "Date unavailable"}</small></span>)}</div></div>)}
       </div>
     </section>
   );
@@ -3026,15 +3749,6 @@ const moduleContent: Record<
     secondary: "View performance",
     rows: [],
   },
-  Marketing: {
-    eyebrow: "GROWTH",
-    title: "Marketing studio",
-    description:
-      "Manage campaigns, coupons, and the messages that bring customers back.",
-    primary: "Create campaign",
-    secondary: "New coupon",
-    rows: [],
-  },
   "Offers": {
     eyebrow: "PROMOTIONS",
     title: "Offers",
@@ -3079,33 +3793,46 @@ function ModuleWorkspace({
   reportView = "overview",
   productScannerRequest = 0,
   posWorkspaceRequest = 0,
+  searchQuery = "",
+  onSearchChange,
+  damageProductSku = "",
+  onDamageRequestHandled,
+  onRecordDamage,
 }: {
   module: string;
   onNotify: (message: string) => void;
   reportView?: ReportView;
   productScannerRequest?: number;
   posWorkspaceRequest?: number;
+  searchQuery?: string;
+  onSearchChange?: (value: string) => void;
+  damageProductSku?: string;
+  onDamageRequestHandled?: () => void;
+  onRecordDamage?: (sku: string) => void;
 }) {
   if (module === "Product Image Scanner")
     return <ProductLibraryWorkspace onNotify={onNotify} productScannerRequest={productScannerRequest} scannerOnly />;
   if (module === "POS")
     return <PosWorkspace onNotify={onNotify} request={posWorkspaceRequest} />;
   if (module === "Products")
-    return <ProductLibraryWorkspace onNotify={onNotify} />;
+    return <ProductLibraryWorkspace onNotify={onNotify} searchQuery={searchQuery} onSearchChange={onSearchChange} damageProductSku={damageProductSku} onDamageRequestHandled={onDamageRequestHandled} />;
+  if (module === "Purchase Orders") return <PurchaseOrdersWorkspace onNotify={onNotify} />;
   if (module === "Purchase Entry")
-    return <PurchaseEntryWorkspace onNotify={onNotify} />;
+    return <PurchaseEntryProductWorkspace onNotify={onNotify} />;
+  if (module === "Accounts") return <AccountsWorkspace onNotify={onNotify} />;
+  if (module === "Inventory") return <InventoryWorkspace onNotify={onNotify} />;
   if (module === "Reports") return <ReportsWorkspace onNotify={onNotify} view={reportView} />;
   if (module === "Announcement") return <AnnouncementPanel onNotify={onNotify} module />;
-  if (module === "Damaged Products") return <DamagedProductsWorkspace onNotify={onNotify} />;
+  if (module === "Damaged Products") return <DamagedProductsWorkspace onNotify={onNotify} onRecordDamage={onRecordDamage} damageProductSku={damageProductSku} onDamageRequestHandled={onDamageRequestHandled} />;
   if (module === "Categories") return <CategoryWorkspace onNotify={onNotify} />;
-  if (module === "Orders") return <OrdersWorkspaceBoundary onNotify={onNotify} />;
+  if (module === "Orders") return <OrdersWorkspaceBoundary onNotify={onNotify} searchQuery={searchQuery} />;
   if (module === "Cancelled orders") return <CancelledOrdersWorkspace onNotify={onNotify} />;
   if (module === "Refund requests") return <RefundRequestsWorkspace onNotify={onNotify} />;
+  if (module === "Exchange requests") return <RefundRequestsWorkspace onNotify={onNotify} requestType="Exchange" />;
   if (module === "Homepage") return <HomepageWorkspace onNotify={onNotify} />;
   if (module === "Delivery charge")
     return <DeliveryChargeWorkspace onNotify={onNotify} />;
   if (module === "Hub") return <HubWorkspace onNotify={onNotify} />;
-  if (module === "Marketing") return <MarketingWorkspace onNotify={onNotify} />;
   if (module === "Offers") return <PromotionOffersWorkspace onNotify={onNotify} />;
   if (module === "Collections")
     return <CollectionsWorkspace onNotify={onNotify} />;
@@ -3114,7 +3841,7 @@ function ModuleWorkspace({
   if (module === "Settings") return <SettingsWorkspace onNotify={onNotify} />;
   if (module === "Vendors") return <AdminVendorsWorkspace onNotify={onNotify} />;
   if (module === "Suppliers") return <SuppliersWorkspace onNotify={onNotify} />;
-  if (module === "Supplier Bills") return <SupplierBillsWorkspace />;
+  if (module === "Supplier Bills") return <SupplierBillsWorkspace onNotify={onNotify} />;
   const content = moduleContent[module] ?? {
     eyebrow: "WORKSPACE",
     title: module,
@@ -3575,14 +4302,14 @@ function ReportsWorkspace({
       remote.data?.forEach((order) => {
         if (order?.id && !isDemoOrder(order)) merged.set(order.id, order);
       });
-      try {
-        const stored = window.localStorage.getItem("fanzzy-orders");
+      if (remote.error || remote.data === null) try {
+        const stored = browserLocalStorage.getItem(dataCacheKey("fanzzy-orders"));
         const parsed = stored ? JSON.parse(stored) as OrderRecord[] : [];
         if (Array.isArray(parsed)) parsed.forEach((order) => {
           if (order?.id && !isDemoOrder(order) && !merged.has(order.id)) merged.set(order.id, order);
         });
       } catch {
-        window.localStorage.removeItem("fanzzy-orders");
+        browserLocalStorage.removeItem(dataCacheKey("fanzzy-orders"));
       }
       if (active) setOrders(Array.from(merged.values()).filter((order) => order?.date && order?.total && hasConfirmedPayment(order)));
     };
@@ -3707,7 +4434,7 @@ function ReportsWorkspace({
   useEffect(() => {
     let active = true;
     const readLocalDamages = () => {
-      const stored = window.localStorage.getItem(localProductDamagesKey);
+      const stored = browserLocalStorage.getItem(localProductDamagesKey);
       if (!stored) return;
       try {
         const parsed = JSON.parse(stored) as ProductDamageMap;
@@ -3718,7 +4445,7 @@ function ReportsWorkspace({
     };
     const loadDamages = async () => {
       const remote = await fetchStoreSetting("productDamages");
-      const stored = remote.value || window.localStorage.getItem(localProductDamagesKey);
+      const stored = remote.value || browserLocalStorage.getItem(localProductDamagesKey);
       if (!stored) return;
       try {
         const parsed = JSON.parse(stored) as ProductDamageMap;
@@ -3756,6 +4483,7 @@ function ReportsWorkspace({
   }, [fromDate, latestDate, period, productDamages, toDate]);
 
   const report = useMemo(() => {
+    const salesOrders = activeReportSales(filteredOrders);
     const productsByKey = new Map<string, AdminProduct>();
     products.forEach((product) => {
       productsByKey.set(reportNameKey(product.name), product);
@@ -3764,7 +4492,7 @@ function ReportsWorkspace({
     const salesProductRows: SalesProductReportRow[] = [];
     const sales = new Map<string, ProductReportRow>();
     products.forEach((product) => sales.set(product.sku, { product, units: 0, revenue: 0, stockDetails: getReportStockSummary(product).details }));
-    filteredOrders.forEach((order) => {
+    salesOrders.forEach((order) => {
       order.items?.forEach((item) => {
         const match = (item.productId && productsByKey.get(reportNameKey(item.productId))) || productsByKey.get(reportNameKey(item.name));
         const units = Math.max(0, Number(item.quantity) || 0);
@@ -3836,7 +4564,7 @@ function ReportsWorkspace({
       return {
         ...record,
         productName: product?.name || record.productName || record.sku,
-        category: product?.category || "Archived product",
+        category: product?.category || "Deleted product",
         quantity,
         unitPrice,
         unitCost,
@@ -3844,7 +4572,7 @@ function ReportsWorkspace({
         costValue: unitCost * quantity,
       };
     });
-    const totalRevenue = filteredOrders.reduce((sum, order) => sum + parseReportMoney(order.total), 0);
+    const totalRevenue = salesOrders.reduce((sum, order) => sum + parseReportMoney(order.total), 0);
     const unitsSold = productRows.reduce((sum, row) => sum + row.units, 0);
     const stockValue = products.reduce((sum, product) => sum + parseReportMoney(product.price) * Math.max(0, product.stock), 0);
     const totalCost = productRows.reduce((sum, row) => sum + row.cost, 0);
@@ -3854,7 +4582,7 @@ function ReportsWorkspace({
       count: filteredOrders.filter((order) => order.status === status).length,
     }));
     const daily = new Map<string, { revenue: number; orders: number; units: number }>();
-    filteredOrders.forEach((order) => {
+    salesOrders.forEach((order) => {
       const current = daily.get(order.date) ?? { revenue: 0, orders: 0, units: 0 };
       current.revenue += parseReportMoney(order.total);
       current.orders += 1;
@@ -3862,9 +4590,9 @@ function ReportsWorkspace({
       daily.set(order.date, current);
     });
     const dailyRows = Array.from(daily.entries()).map(([date, values]) => ({ date, ...values })).sort((a, b) => b.date.localeCompare(a.date));
-    const onlineOrders = filteredOrders.filter((order) => !order.posSale && order.paymentMethod !== "cod" && Boolean(order.razorpayPaymentId));
-    const codOrders = filteredOrders.filter((order) => !order.posSale && order.paymentMethod === "cod");
-    const posOrders = filteredOrders.filter((order) => order.posSale);
+    const onlineOrders = salesOrders.filter((order) => !order.posSale && order.paymentMethod !== "cod" && Boolean(order.razorpayPaymentId));
+    const codOrders = salesOrders.filter((order) => !order.posSale && order.paymentMethod === "cod");
+    const posOrders = salesOrders.filter((order) => order.posSale);
     const payments = [
       { name: "Online", count: onlineOrders.length, revenue: onlineOrders.reduce((sum, order) => sum + parseReportMoney(order.total), 0) },
       { name: "COD", count: codOrders.length, revenue: codOrders.reduce((sum, order) => sum + parseReportMoney(order.total), 0) },
@@ -3895,7 +4623,7 @@ function ReportsWorkspace({
       costValue: productRows.reduce((sum, row) => sum + row.costValue, 0),
       totalCost,
       grossProfit: totalRevenue - totalCost,
-      averageOrder: filteredOrders.length ? totalRevenue / filteredOrders.length : 0,
+      averageOrder: salesOrders.length ? totalRevenue / salesOrders.length : 0,
       stockUnits: products.reduce((sum, product) => sum + Math.max(0, product.stock), 0),
       statuses,
       hasItemSales: unitsSold > 0,
@@ -4064,11 +4792,20 @@ function ReportsWorkspace({
   );
 }
 
-function DamagedProductsWorkspace({ onNotify }: { onNotify: (message: string) => void }) {
+const damageVariantLabel = (stockScope: string) => !stockScope || stockScope.trim().toLowerCase() === "product stock" ? "No variant" : stockScope;
+
+function DamagedProductsWorkspace({ onNotify, onRecordDamage, damageProductSku, onDamageRequestHandled }: { onNotify: (message: string) => void; onRecordDamage?: (sku: string) => void; damageProductSku?: string; onDamageRequestHandled?: () => void }) {
   const [products, setProducts] = useState<AdminProduct[]>(adminProducts);
   const [productDamages, setProductDamages] = useState<ProductDamageMap>({});
   const [query, setQuery] = useState("");
+  const [productFilter, setProductFilter] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("");
+  const [scopeFilter, setScopeFilter] = useState("");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
   const [restoringId, setRestoringId] = useState("");
+  const [damagePickerOpen, setDamagePickerOpen] = useState(false);
+  const [damagePickerQuery, setDamagePickerQuery] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -4159,7 +4896,7 @@ function DamagedProductsWorkspace({ onNotify }: { onNotify: (message: string) =>
         }));
         return;
       }
-      const stored = window.localStorage.getItem("fanzzy-products");
+      const stored = browserLocalStorage.getItem(dataCacheKey("fanzzy-products"));
       if (!stored) return;
       try {
         const parsed = JSON.parse(stored) as Array<Partial<AdminProduct> & { id?: string; price?: string | number; cost?: string | number }>;
@@ -4193,7 +4930,7 @@ function DamagedProductsWorkspace({ onNotify }: { onNotify: (message: string) =>
   useEffect(() => {
     let active = true;
     const readLocalDamages = () => {
-      const stored = window.localStorage.getItem(localProductDamagesKey);
+      const stored = browserLocalStorage.getItem(localProductDamagesKey);
       if (!stored) return;
       try {
         const parsed = JSON.parse(stored) as ProductDamageMap;
@@ -4204,7 +4941,7 @@ function DamagedProductsWorkspace({ onNotify }: { onNotify: (message: string) =>
     };
     const loadDamages = async () => {
       const remote = await fetchStoreSetting("productDamages");
-      const stored = remote.value || window.localStorage.getItem(localProductDamagesKey);
+      const stored = remote.value || browserLocalStorage.getItem(localProductDamagesKey);
       if (!stored) return;
       try {
         const parsed = JSON.parse(stored) as ProductDamageMap;
@@ -4239,7 +4976,7 @@ function DamagedProductsWorkspace({ onNotify }: { onNotify: (message: string) =>
         return {
           ...record,
           productName: product?.name || record.productName || record.sku,
-          category: product?.category || "Archived product",
+          category: product?.category || "Deleted product",
           currentStock: product ? getReportStockSummary(product).stock : null,
           quantity,
           retailValue: unitPrice * quantity,
@@ -4249,14 +4986,34 @@ function DamagedProductsWorkspace({ onNotify }: { onNotify: (message: string) =>
       .sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)));
   }, [productDamages, products]);
 
+  const productOptions = useMemo(() => Array.from(new Map(damagedRows.map((row) => [row.sku, row.productName])).entries()).sort((left, right) => left[1].localeCompare(right[1])), [damagedRows]);
+  const categoryOptions = useMemo(() => Array.from(new Set(damagedRows.map((row) => row.category))).sort((left, right) => left.localeCompare(right)), [damagedRows]);
+  const scopeOptions = useMemo(() => Array.from(new Set(damagedRows.map((row) => row.stockScope))).sort((left, right) => left.localeCompare(right)), [damagedRows]);
+  useEffect(() => {
+    if (productFilter && !productOptions.some(([sku]) => sku === productFilter)) setProductFilter("");
+    if (categoryFilter && !categoryOptions.includes(categoryFilter)) setCategoryFilter("");
+    if (scopeFilter && !scopeOptions.includes(scopeFilter)) setScopeFilter("");
+  }, [categoryFilter, categoryOptions, productFilter, productOptions, scopeFilter, scopeOptions]);
   const visibleRows = useMemo(() => {
     const search = query.trim().toLowerCase();
-    if (!search) return damagedRows;
-    return damagedRows.filter((row) => [row.productName, row.sku, row.category, row.stockScope, row.reason].some((value) => String(value || "").toLowerCase().includes(search)));
-  }, [damagedRows, query]);
+    return damagedRows.filter((row) => {
+      const date = String(row.createdAt || "").slice(0, 10);
+      return (!search || [row.productName, row.sku, row.category, damageVariantLabel(row.stockScope), row.reason].some((value) => String(value || "").toLowerCase().includes(search)))
+        && (!productFilter || row.sku === productFilter)
+        && (!categoryFilter || row.category === categoryFilter)
+        && (!scopeFilter || row.stockScope === scopeFilter)
+        && (!fromDate || date >= fromDate)
+        && (!toDate || date <= toDate);
+    });
+  }, [categoryFilter, damagedRows, fromDate, productFilter, query, scopeFilter, toDate]);
+  const filtersActive = Boolean(query || productFilter || categoryFilter || scopeFilter || fromDate || toDate);
+  const visibleUnits = visibleRows.reduce((sum, row) => sum + row.quantity, 0);
   const totalUnits = damagedRows.reduce((sum, row) => sum + row.quantity, 0);
   const totalCost = damagedRows.reduce((sum, row) => sum + row.costValue, 0);
   const totalRetail = damagedRows.reduce((sum, row) => sum + row.retailValue, 0);
+  const pickerProducts = products
+    .filter((product) => `${product.name} ${product.sku}`.toLowerCase().includes(damagePickerQuery.trim().toLowerCase()))
+    .sort((left, right) => left.name.localeCompare(right.name));
   const restoreDamage = async (record: ProductDamageRecord) => {
     if (restoringId) return;
     const product = products.find((item) => item.sku === record.sku);
@@ -4345,10 +5102,10 @@ function DamagedProductsWorkspace({ onNotify }: { onNotify: (message: string) =>
         <div>
           <p className="eyebrow">INVENTORY</p>
           <h2>Damaged products</h2>
-          <p>Review every stock item marked as damaged from the product detail panel.</p>
+          <p>Review damage history and record new stock damage here.</p>
         </div>
         <div className="module-actions">
-          <button className="module-secondary" onClick={() => onNotify("Open Products and choose Add damaged stock from a product")}>Record damage ↗</button>
+          <button className="module-secondary" type="button" onClick={() => { setDamagePickerQuery(""); setDamagePickerOpen(true); }}>Record damage ↗</button>
         </div>
       </div>
       <div className="report-kpi-grid">
@@ -4359,16 +5116,42 @@ function DamagedProductsWorkspace({ onNotify }: { onNotify: (message: string) =>
       </div>
       <section className="report-detail-panel">
         <div className="report-detail-head">
-          <div><p className="eyebrow">DAMAGE LOG</p><h3>Recorded damaged stock</h3><span>{visibleRows.length} visible records · {totalUnits} total units</span></div>
-          <label className="report-table-filter">Search damaged products<input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Product, SKU, reason" /></label>
+          <div><p className="eyebrow">DAMAGE HISTORY</p><h3>Recorded damaged stock</h3><span>{visibleRows.length} visible record{visibleRows.length === 1 ? "" : "s"} · {visibleUnits} visible unit{visibleUnits === 1 ? "" : "s"}</span></div>
+        </div>
+        <div className="damage-history-filters" role="group" aria-label="Filter damage history">
+          <label>Search<input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Product, SKU, reason" /></label>
+          <label>Product<select value={productFilter} onChange={(event) => setProductFilter(event.target.value)}><option value="">All products</option>{productOptions.map(([sku, name]) => <option key={sku} value={sku}>{name} · {sku}</option>)}</select></label>
+          <label>Category<select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)}><option value="">All categories</option>{categoryOptions.map((category) => <option key={category} value={category}>{category}</option>)}</select></label>
+          <label>Variant<select value={scopeFilter} onChange={(event) => setScopeFilter(event.target.value)}><option value="">All variants</option>{scopeOptions.map((scope) => <option key={scope} value={scope}>{damageVariantLabel(scope)}</option>)}</select></label>
+          <label>From date<input type="date" value={fromDate} max={toDate || undefined} onChange={(event) => setFromDate(event.target.value)} /></label>
+          <label>To date<input type="date" value={toDate} min={fromDate || undefined} onChange={(event) => setToDate(event.target.value)} /></label>
+          {filtersActive && <button type="button" className="module-secondary damage-history-clear" onClick={() => { setQuery(""); setProductFilter(""); setCategoryFilter(""); setScopeFilter(""); setFromDate(""); setToDate(""); }}>Clear filters</button>}
         </div>
         <div className="report-table-wrap">
           <table className="report-detail-table damaged-products-table">
-            <thead><tr><th>Date</th><th>Product</th><th>SKU</th><th>Category</th><th>Quantity</th><th>Scope</th><th>Reason</th><th>Current stock</th><th>Cost value</th><th>Retail value</th><th>Action</th></tr></thead>
-            <tbody>{visibleRows.length ? visibleRows.map((row) => <tr key={row.id}><td>{row.createdAt.slice(0, 10)}</td><td>{row.productName}</td><td>{row.sku}</td><td>{row.category}</td><td>{row.quantity}</td><td>{row.stockScope}</td><td>{row.reason}</td><td>{row.currentStock ?? "Archived"}</td><td>{formatAdminCurrency(row.costValue)}</td><td>{formatAdminCurrency(row.retailValue)}</td><td><button className="module-secondary damage-restore-button" disabled={restoringId === row.id || row.currentStock === null} onClick={() => void restoreDamage(row)}>{restoringId === row.id ? "Restoring…" : "Remove from damage"}</button></td></tr>) : <tr><td colSpan={11}>{damagedRows.length ? "No damaged products match this search." : "No damaged stock has been recorded yet."}</td></tr>}</tbody>
+            <thead><tr><th>Date</th><th>Product</th><th>SKU</th><th>Category</th><th>Quantity</th><th>Variant</th><th>Reason</th><th>Current stock</th><th>Cost value</th><th>Retail value</th><th>Action</th></tr></thead>
+            <tbody>{visibleRows.length ? visibleRows.map((row) => <tr key={row.id}><td>{row.createdAt.slice(0, 10)}</td><td>{row.productName}</td><td>{row.sku}</td><td>{row.category}</td><td>{row.quantity}</td><td>{damageVariantLabel(row.stockScope)}</td><td>{row.reason}</td><td>{row.currentStock ?? "Product deleted"}</td><td>{formatAdminCurrency(row.costValue)}</td><td>{formatAdminCurrency(row.retailValue)}</td><td><button className="module-secondary damage-restore-button" disabled={restoringId === row.id || row.currentStock === null} onClick={() => void restoreDamage(row)}>{restoringId === row.id ? "Restoring…" : "Remove from damage"}</button></td></tr>) : <tr><td colSpan={11}>{damagedRows.length ? "No damage records match these filters." : "No damaged stock has been recorded yet."}</td></tr>}</tbody>
           </table>
         </div>
       </section>
+      {damagePickerOpen && (
+        <div className="product-modal-backdrop" onClick={() => setDamagePickerOpen(false)}>
+          <div className="product-modal-card damage-picker-modal" role="dialog" aria-modal="true" aria-labelledby="damage-picker-title" onClick={(event) => event.stopPropagation()}>
+            <button className="product-modal-close" type="button" aria-label="Close product picker" onClick={() => setDamagePickerOpen(false)}><X size={18} aria-hidden="true" /></button>
+            <p className="eyebrow">RECORD DAMAGE</p>
+            <h3 id="damage-picker-title">Choose a product</h3>
+            <p className="field-help">Select the product with damaged stock. You can enter the quantity and reason next.</p>
+            <label className="damage-picker-search">Search products<input autoFocus value={damagePickerQuery} onChange={(event) => setDamagePickerQuery(event.target.value)} placeholder="Product name or SKU" /></label>
+            <div className="damage-picker-products">
+              {pickerProducts.length ? pickerProducts.map((product) => {
+                const stock = getReportStockSummary(product).stock;
+                return <button type="button" key={product.sku} disabled={stock < 1} onClick={() => { setDamagePickerOpen(false); onRecordDamage?.(product.sku); }}><span><strong>{product.name}</strong><small>{product.sku}</small></span><em>{stock} in stock</em></button>;
+              }) : <p>No products match this search.</p>}
+            </div>
+          </div>
+        </div>
+      )}
+      <ProductLibraryWorkspace onNotify={onNotify} damageOnly damageProductSku={damageProductSku} onDamageRequestHandled={onDamageRequestHandled} />
     </section>
   );
 }
@@ -4397,58 +5180,89 @@ function SettingsWorkspace({
   const [roles, setRoles] = useState<AdminRole[]>(defaultAdminRoles);
 
   useEffect(() => {
-    const read = <T,>(key: string, fallback: T): T => {
-      const stored = window.localStorage.getItem(key);
-      if (!stored) return fallback;
-      try {
-        return JSON.parse(stored) as T;
-      } catch {
-        return fallback;
+    let active = true;
+    const loadSettings = async () => {
+      await prepareBrowserStorage();
+      if (!active) return;
+      const read = <T,>(key: string, fallback: T): T => {
+        try { return JSON.parse(browserLocalStorage.getItem(key) || "null") as T || fallback; }
+        catch { return fallback; }
+      };
+      setProfile(read("fanzzy-store-profile", profile));
+      setShipping(read("fanzzy-shipping-rules", shipping));
+      setPayments(parsePaymentSettings(read("fanzzy-payment-methods", defaultPaymentSettings)));
+      setBillDesign(read("fanzzy-bill-design", defaultBillDesignSettings));
+      setRoles(defaultAdminRoles);
+      browserLocalStorage.setItem("fanzzy-admin-roles", JSON.stringify(defaultAdminRoles));
+      const [design, methods] = await Promise.all([fetchStoreSetting("billDesign"), fetchStoreSetting("paymentMethods")]);
+      if (!active) return;
+      if (!design.error && design.value) {
+        try {
+          const normalized = { ...defaultBillDesignSettings, ...JSON.parse(design.value) };
+          setBillDesign(normalized);
+          browserLocalStorage.setItem("fanzzy-bill-design", JSON.stringify(normalized));
+        } catch { /* Preserve the local design when the remote value is malformed. */ }
+      }
+      if (!methods.error && methods.value) {
+        try {
+          const normalized = parsePaymentSettings(JSON.parse(methods.value));
+          setPayments(normalized);
+          browserLocalStorage.setItem("fanzzy-payment-methods", JSON.stringify(normalized));
+        } catch { /* Preserve the local payment settings when malformed. */ }
       }
     };
-    setProfile(read("fanzzy-store-profile", profile));
-    setShipping(read("fanzzy-shipping-rules", shipping));
-    setPayments(parsePaymentSettings(read("fanzzy-payment-methods", defaultPaymentSettings)));
-    setBillDesign(read("fanzzy-bill-design", defaultBillDesignSettings));
-    void fetchStoreSetting("billDesign").then((remote) => {
-      if (!remote.error && remote.value) {
-        try {
-          const normalizedDesign = { ...defaultBillDesignSettings, ...(JSON.parse(remote.value) as Partial<BillDesignSettings>) };
-          setBillDesign(normalizedDesign);
-          window.localStorage.setItem("fanzzy-bill-design", JSON.stringify(normalizedDesign));
-        } catch {
-          // Keep the local/default design when a remote value is malformed.
-        }
-      }
-    });
-    void fetchStoreSetting("paymentMethods").then((remote) => {
-      if (!remote.error && remote.value) {
-        try {
-          const normalizedPayments = parsePaymentSettings(JSON.parse(remote.value) as unknown);
-          setPayments(normalizedPayments);
-          window.localStorage.setItem("fanzzy-payment-methods", JSON.stringify(normalizedPayments));
-        } catch {
-          // Keep the local/default payment settings when the remote value is malformed.
-        }
-      }
-    });
-    setRoles(defaultAdminRoles);
-    window.localStorage.setItem("fanzzy-admin-roles", JSON.stringify(defaultAdminRoles));
-    // These values are only read on mount; the defaults above provide the first render.
+    void loadSettings().catch(() => undefined);
+    return () => { active = false; };
+    // The initial values supply fallbacks while durable storage hydrates.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const saveSettings = () => {
-    window.localStorage.setItem("fanzzy-store-profile", JSON.stringify(profile));
-    window.localStorage.setItem("fanzzy-shipping-rules", JSON.stringify(shipping));
-    window.localStorage.setItem("fanzzy-payment-methods", JSON.stringify(payments));
-    void saveStoreSetting("paymentMethods", JSON.stringify(payments));
+  const saveSettings = async () => {
+    const nextProfile = {
+      storeName: profile.storeName.trim(),
+      email: profile.email.trim(),
+      whatsapp: sanitizePhoneInput(profile.whatsapp),
+      address: profile.address.trim(),
+    };
+    if (!nextProfile.storeName) {
+      onNotify("Store name is required");
+      return false;
+    }
+    if (!/^\S+@\S+\.\S+$/.test(nextProfile.email)) {
+      onNotify("Enter a valid support email address");
+      return false;
+    }
+    if (!isValidPhoneNumber(nextProfile.whatsapp)) {
+      onNotify("Enter a valid WhatsApp number with 7 to 15 digits");
+      return false;
+    }
+    if (!nextProfile.address) {
+      onNotify("Business address is required");
+      return false;
+    }
+    // Confirm server-backed settings before reporting success or caching them.
+    try {
+      const results = await Promise.all([
+        saveStoreSetting("paymentMethods", JSON.stringify(payments)),
+        saveStoreSetting("billDesign", JSON.stringify(billDesign)),
+      ]);
+      if (results.some(Boolean)) throw new Error("Store settings could not be saved. Please try again.");
+    } catch {
+      onNotify("Store settings could not be saved. Please try again.");
+      return false;
+    }
+    await prepareBrowserStorage();
+    setProfile(nextProfile);
+    browserLocalStorage.setItem("fanzzy-store-profile", JSON.stringify(nextProfile));
+    browserLocalStorage.setItem("fanzzy-shipping-rules", JSON.stringify(shipping));
+    browserLocalStorage.setItem("fanzzy-payment-methods", JSON.stringify(payments));
+    browserLocalStorage.setItem("fanzzy-bill-design", JSON.stringify(billDesign));
+    browserLocalStorage.setItem("fanzzy-admin-roles", JSON.stringify(roles));
+    const durable = await flushBrowserStorage();
     window.dispatchEvent(new Event("fanzzy-payment-methods-updated"));
-    window.localStorage.setItem("fanzzy-bill-design", JSON.stringify(billDesign));
-    void saveStoreSetting("billDesign", JSON.stringify(billDesign));
-    window.localStorage.setItem("fanzzy-admin-roles", JSON.stringify(roles));
     window.dispatchEvent(new Event("fanzzy-store-settings-updated"));
-    onNotify("Store settings saved");
+    onNotify(durable ? "Store settings saved" : "Server settings saved. Store profile and shipping rules are available only for this visit on this device.");
+    return true;
   };
 
   const statusFor = (section: SettingsSection) => {
@@ -4495,7 +5309,7 @@ function SettingsWorkspace({
           {selectedSection === "Store profile" && <div className="settings-form-grid">
             <label>Store name<input value={profile.storeName} onChange={(event) => setProfile((current) => ({ ...current, storeName: event.target.value }))} /></label>
             <label>Support email<input type="email" value={profile.email} onChange={(event) => setProfile((current) => ({ ...current, email: event.target.value }))} /></label>
-            <label>WhatsApp number<input type="tel" value={profile.whatsapp} onChange={(event) => setProfile((current) => ({ ...current, whatsapp: event.target.value }))} /></label>
+            <label>WhatsApp number<input type="tel" inputMode="tel" autoComplete="tel" aria-invalid={profile.whatsapp.length > 0 && !isValidPhoneNumber(profile.whatsapp)} value={profile.whatsapp} onChange={(event) => setProfile((current) => ({ ...current, whatsapp: sanitizePhoneInput(event.target.value) }))} /><small className="field-help">Use 7 to 15 digits; country code and separators are allowed.</small></label>
             <label className="settings-wide">Business address<textarea value={profile.address} onChange={(event) => setProfile((current) => ({ ...current, address: event.target.value }))} rows={3} /></label>
           </div>}
 
@@ -4542,7 +5356,7 @@ function SettingsWorkspace({
 
           {selectedSection === "Admin roles" && <div className="settings-roles-form"><div className="settings-role-list"><div className="settings-role-card"><div className="settings-role-fixed"><div><strong>Vestano</strong><small>Super admin</small></div><span>Full access</span></div><p className="settings-role-access-copy">This is the only admin role. It can access every workspace section and all store settings.</p></div></div></div>}
 
-          <div className="settings-modal-actions"><button className="module-primary" onClick={() => { saveSettings(); setSelectedSection(null); }}>Save changes</button><button className="module-secondary" onClick={() => setSelectedSection(null)}>Cancel</button></div>
+          <div className="settings-modal-actions"><button className="module-primary" onClick={async () => { if (await saveSettings()) setSelectedSection(null); }}>Save changes</button><button className="module-secondary" onClick={() => setSelectedSection(null)}>Cancel</button></div>
         </div>
       </div>}
     </section>
@@ -4555,10 +5369,62 @@ type CollectionRecord = {
   name: string;
   detail: string;
   status: CollectionStatus;
+  /** ISO publish timestamp used when status is Scheduled. */
+  scheduledAt?: string;
+  /** Optional artwork used for this collection's storefront card. */
+  coverImage?: string;
   products: number;
+  /** SKU references keep a collection tied to the actual storefront catalogue. */
+  productSkus?: string[];
   featured: boolean;
 };
+type CollectionPickerProduct = CatalogProduct & { sellableStock: number };
 const defaultCollections: CollectionRecord[] = [];
+
+const collectionProductSkus = (record: Pick<CollectionRecord, "productSkus">) =>
+  Array.from(new Set(
+    (Array.isArray(record.productSkus) ? record.productSkus : [])
+      .map((sku) => String(sku || "").trim())
+      .filter(Boolean),
+  ));
+
+const localCollectionScheduleValue = (value?: string) => {
+  const timestamp = Date.parse(value || "");
+  if (!Number.isFinite(timestamp)) return "";
+  const date = new Date(timestamp);
+  date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
+  return date.toISOString().slice(0, 16);
+};
+
+const collectionScheduleLabel = (value?: string) => {
+  const timestamp = Date.parse(value || "");
+  if (!Number.isFinite(timestamp)) return "Schedule date missing";
+  return new Intl.DateTimeFormat("en-IN", {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(new Date(timestamp));
+};
+
+const localCollectionProductOptions = (): CatalogProduct[] => {
+  try {
+    const stored = JSON.parse(browserLocalStorage.getItem(dataCacheKey("fanzzy-products")) || "[]") as Array<Partial<CatalogProduct>>;
+    if (!Array.isArray(stored)) return [];
+    return stored
+      .map((product) => ({
+        name: String(product.name || "").trim(),
+        sku: String(product.sku || "").trim(),
+        category: String(product.category || "Uncategorised").trim() || "Uncategorised",
+        stock: Math.max(0, Number(product.stock) || 0),
+        price: Math.max(0, Number(product.price) || 0),
+        status: (product.status === "Draft" ? "Draft" : product.status === "Low stock" ? "Low stock" : "Published") as CatalogProduct["status"],
+        image: String(product.image || ""),
+        customerVisible: product.customerVisible !== false,
+      }))
+      .filter((product) => product.name && product.sku && !isDemoProduct(product));
+  } catch {
+    return [];
+  }
+};
 
 function CollectionsWorkspace({
   onNotify,
@@ -4575,22 +5441,29 @@ function CollectionsWorkspace({
     name: "",
     detail: "",
     status: "Draft" as CollectionStatus,
-    products: "0",
+    scheduledAt: "",
+    coverImage: "",
   });
+  const [collectionCoverImageFile, setCollectionCoverImageFile] = useState<File | null>(null);
+  const [catalogProducts, setCatalogProducts] = useState<CollectionPickerProduct[]>([]);
+  const [productPickerLoading, setProductPickerLoading] = useState(true);
+  const [productSearch, setProductSearch] = useState("");
+  const [selectedProductSkus, setSelectedProductSkus] = useState<string[]>([]);
+  const [productSelectionTouched, setProductSelectionTouched] = useState(false);
 
   useEffect(() => {
     let active = true;
     const loadCollections = async () => {
       const remote = await fetchStoreSetting("collections");
       const stored =
-        remote.value || window.localStorage.getItem("fanzzy-collections");
+        remote.value || browserLocalStorage.getItem("fanzzy-collections");
       if (!stored) return;
       try {
         const parsed = JSON.parse(stored) as CollectionRecord[];
         if (active && Array.isArray(parsed) && parsed.length)
           setRecords(parsed);
       } catch {
-        window.localStorage.removeItem("fanzzy-collections");
+        browserLocalStorage.removeItem("fanzzy-collections");
       }
     };
     void loadCollections();
@@ -4599,9 +5472,100 @@ function CollectionsWorkspace({
     };
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    const loadProducts = async () => {
+      setProductPickerLoading(true);
+      const [remote, variantsRemote, variantTypeRemote, sizesRemote, sizeStockRemote] = await Promise.all([
+        fetchCatalogProducts(),
+        fetchStoreSetting("productVariants"),
+        fetchStoreSetting("productVariantType"),
+        fetchStoreSetting("productSizes"),
+        fetchStoreSetting("productSizeStock"),
+      ]);
+      if (!active) return;
+      let variantsMap: Record<string, ProductVariant[]> = {};
+      let variantTypeMap: Record<string, ProductVariantType> = {};
+      let sizesMap: Record<string, string[]> = {};
+      let sizeStockMap: Record<string, Record<string, number>> = {};
+      try {
+        const parsed = JSON.parse(variantsRemote.value || "{}") as Record<string, ProductVariant[]>;
+        if (parsed && typeof parsed === "object") variantsMap = parsed;
+      } catch {
+        variantsMap = {};
+      }
+      try {
+        const parsed = JSON.parse(variantTypeRemote.value || "{}") as Record<string, unknown>;
+        if (parsed && typeof parsed === "object") {
+          variantTypeMap = Object.fromEntries(
+            Object.entries(parsed).filter((entry): entry is [string, ProductVariantType] => entry[1] === "normal" || entry[1] === "size"),
+          );
+        }
+      } catch {
+        variantTypeMap = {};
+      }
+      try {
+        const parsed = JSON.parse(sizesRemote.value || "{}") as Record<string, unknown>;
+        if (parsed && typeof parsed === "object") {
+          sizesMap = Object.fromEntries(
+            Object.entries(parsed).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].every((size) => typeof size === "string")),
+          );
+        }
+      } catch {
+        sizesMap = {};
+      }
+      try {
+        const parsed = JSON.parse(sizeStockRemote.value || "{}") as Record<string, Record<string, number>>;
+        if (parsed && typeof parsed === "object") sizeStockMap = parsed;
+      } catch {
+        sizeStockMap = {};
+      }
+      const sellableStockFor = (product: CatalogProduct) => {
+        const variants = variantsMap[product.sku]?.length ? variantsMap[product.sku] : product.variants || [];
+        const configuredSizeStock = sizeStockMap[product.sku] || {};
+        const sizes = sizesMap[product.sku]?.length
+          ? sizesMap[product.sku]
+          : product.sizes?.length
+            ? product.sizes
+            : Object.keys(configuredSizeStock).length
+              ? Object.keys(configuredSizeStock)
+              : Array.from(new Set(variants.map((variant) => variant.size).filter((size): size is string => Boolean(size))));
+        const sizeStock = Object.keys(configuredSizeStock).length
+          ? configuredSizeStock
+          : Object.fromEntries(variants.filter((variant) => variant.size && variant.stock !== undefined).map((variant) => [variant.size!, variant.stock!])) as Record<string, number>;
+        const variantType = variantTypeMap[product.sku] || product.variantType || (sizes.length ? "size" : "normal");
+        if (variantType === "normal" && variants.length)
+          return variants.reduce((total, variant) => total + Math.max(0, Math.floor(Number(variant.stock) || 0)), 0);
+        if (variantType === "size" && sizes.length)
+          return sizes.reduce((total, size) => total + Math.max(0, Math.floor(Number(sizeStock[size]) || 0)), 0);
+        return Math.max(0, Math.floor(Number(product.stock) || 0));
+      };
+      // A collection is assembled in Admin and may be prepared before each
+      // piece is published. Keep every sellable catalog product available;
+      // customer visibility remains controlled by the product's own settings.
+      const catalog = !remote.error && remote.data !== null
+        ? remote.data.filter((product) => !isDemoProduct(product))
+        : localCollectionProductOptions();
+      const products = catalog.flatMap((product) => {
+        const sellableStock = !remote.error && remote.data !== null
+          ? sellableStockFor(product)
+          : Math.max(0, Math.floor(Number(product.stock) || 0));
+        return sellableStock > 0 ? [{ ...product, sellableStock }] : [];
+      });
+      setCatalogProducts(Array.from(new Map(products.map((product) => [product.sku, product])).values()).sort((left, right) => left.name.localeCompare(right.name)));
+      setProductPickerLoading(false);
+    };
+    void loadProducts();
+    window.addEventListener("fanzzy-products-updated", loadProducts);
+    return () => {
+      active = false;
+      window.removeEventListener("fanzzy-products-updated", loadProducts);
+    };
+  }, []);
+
   const persist = async (next: CollectionRecord[], message: string) => {
     setRecords(next);
-    window.localStorage.setItem("fanzzy-collections", JSON.stringify(next));
+    browserLocalStorage.setItem("fanzzy-collections", JSON.stringify(next));
     window.dispatchEvent(new Event("fanzzy-collections-updated"));
     const remoteError = await saveStoreSetting(
       "collections",
@@ -4616,7 +5580,11 @@ function CollectionsWorkspace({
   const openNew = () => {
     setSelected(null);
     setEditingId(null);
-    setForm({ name: "", detail: "", status: "Draft", products: "0" });
+    setForm({ name: "", detail: "", status: "Draft", scheduledAt: "", coverImage: "" });
+    setCollectionCoverImageFile(null);
+    setProductSearch("");
+    setSelectedProductSkus([]);
+    setProductSelectionTouched(false);
     setFormOpen(true);
   };
   const openEdit = (record: CollectionRecord) => {
@@ -4626,31 +5594,76 @@ function CollectionsWorkspace({
       name: record.name,
       detail: record.detail,
       status: record.status,
-      products: String(record.products),
+      scheduledAt: localCollectionScheduleValue(record.scheduledAt),
+      coverImage: record.coverImage || "",
     });
+    setCollectionCoverImageFile(null);
+    setProductSearch("");
+    setSelectedProductSkus(collectionProductSkus(record));
+    setProductSelectionTouched(false);
     setFormOpen(true);
+  };
+  const toggleProductSelection = (sku: string) => {
+    setProductSelectionTouched(true);
+    setSelectedProductSkus((current) => current.includes(sku)
+      ? current.filter((selectedSku) => selectedSku !== sku)
+      : [...current, sku]);
+  };
+  const chooseCollectionCoverImage = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setCollectionCoverImageFile(file);
+    void makeLocalImage(file)
+      .then((coverImage) => setForm((current) => ({ ...current, coverImage })))
+      .catch(() => onNotify("Could not read that cover image. Choose a PNG, JPG or WEBP image."));
   };
   const saveRecord = async () => {
     const name = form.name.trim();
     if (!name) return onNotify("Add a collection name before saving");
+    const scheduledAt = form.status === "Scheduled" ? new Date(form.scheduledAt) : null;
+    if (form.status === "Scheduled" && (!form.scheduledAt || !Number.isFinite(scheduledAt?.getTime())))
+      return onNotify("Choose a valid publish date and time for this scheduled collection");
+    if (scheduledAt && scheduledAt.getTime() <= Date.now())
+      return onNotify("Choose a future publish date and time for this scheduled collection");
+    let coverImage = form.coverImage.trim();
+    let coverImageSavedLocally = false;
+    if (collectionCoverImageFile) {
+      try {
+        coverImage = await makeLocalImage(collectionCoverImageFile);
+      } catch {
+        return onNotify("Could not prepare the collection cover image");
+      }
+      if (isSupabaseReady) {
+        const upload = await uploadStoreImage(collectionCoverImageFile, "collections");
+        if (upload.url && !upload.error) coverImage = upload.url;
+        else coverImageSavedLocally = true;
+      }
+    }
+    const previousRecord = editingId ? records.find((item) => item.id === editingId) : undefined;
+    const preserveLegacyCount = Boolean(previousRecord && !Array.isArray(previousRecord.productSkus) && !productSelectionTouched);
+    const linkedProductSkus = collectionProductSkus({ productSkus: selectedProductSkus });
     const record: CollectionRecord = {
       id: editingId ?? `collection-${Date.now()}`,
       name,
       detail: form.detail.trim() || "A considered Fanzzy edit.",
       status: form.status,
-      products: Math.max(0, Number(form.products) || 0),
-      featured: editingId
-        ? records.find((item) => item.id === editingId)?.featured === true
-        : false,
+      ...(scheduledAt ? { scheduledAt: scheduledAt.toISOString() } : {}),
+      ...(coverImage ? { coverImage } : {}),
+      products: preserveLegacyCount ? previousRecord!.products : linkedProductSkus.length,
+      ...(preserveLegacyCount ? {} : { productSkus: linkedProductSkus }),
+      featured: previousRecord?.featured === true,
     };
     const next = editingId
       ? records.map((item) => (item.id === editingId ? record : item))
       : [record, ...records];
     await persist(
       next,
-      editingId ? "Collection updated" : "Collection created",
+      coverImageSavedLocally
+        ? editingId ? "Collection updated; cover image saved locally" : "Collection created; cover image saved locally"
+        : editingId ? "Collection updated" : "Collection created",
     );
     setFormOpen(false);
+    setCollectionCoverImageFile(null);
   };
   const removeRecord = async (record: CollectionRecord) => {
     if (!window.confirm(`Delete ${record.name}?`)) return;
@@ -4667,6 +5680,18 @@ function CollectionsWorkspace({
     );
     setFeaturedOpen(false);
   };
+  const productBySku = useMemo(
+    () => new Map(catalogProducts.map((product) => [product.sku, product])),
+    [catalogProducts],
+  );
+  const filteredCatalogProducts = useMemo(() => {
+    const query = productSearch.trim().toLowerCase();
+    if (!query) return catalogProducts;
+    return catalogProducts.filter((product) =>
+      `${product.name} ${product.sku} ${product.category}`.toLowerCase().includes(query),
+    );
+  }, [catalogProducts, productSearch]);
+  const selectedCollectionProductSkus = selected ? collectionProductSkus(selected) : [];
 
   return (
     <section className="panel module-workspace collections-workspace">
@@ -4707,7 +5732,8 @@ function CollectionsWorkspace({
               </span>
               <strong>{record.name}</strong>
               <small>
-                {record.featured ? "Featured" : `${record.products} products`}
+                {record.featured ? `Featured · ${record.products} products` : `${record.products} products`}
+                {record.status === "Scheduled" && ` · ${collectionScheduleLabel(record.scheduledAt)}`}
               </small>
               <b>↗</b>
             </button>
@@ -4766,6 +5792,10 @@ function CollectionsWorkspace({
                   <small>Status</small>
                   <strong>{selected.status}</strong>
                 </span>
+                {selected.status === "Scheduled" && <span>
+                  <small>Publishes</small>
+                  <strong>{collectionScheduleLabel(selected.scheduledAt)}</strong>
+                </span>}
                 <span>
                   <small>Products</small>
                   <strong>{selected.products}</strong>
@@ -4775,6 +5805,24 @@ function CollectionsWorkspace({
                   <strong>{selected.featured ? "Yes" : "No"}</strong>
                 </span>
               </div>
+              {Array.isArray(selected.productSkus) && (
+                <div className="collection-included-products">
+                  <p className="eyebrow">INCLUDED PRODUCTS</p>
+                  {selectedCollectionProductSkus.length ? (
+                    <div>
+                      {selectedCollectionProductSkus.map((sku) => {
+                        const product = productBySku.get(sku);
+                        return (
+                          <span key={sku}>
+                            <strong>{product?.name || "Product unavailable"}</strong>
+                            <small>{product ? `${product.category} · SKU ${sku}` : `SKU ${sku}`}</small>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  ) : <p className="collection-products-empty">No products have been selected for this collection.</p>}
+                </div>
+              )}
               <div className="product-detail-actions">
                 <button
                   className="module-primary"
@@ -4903,20 +5951,16 @@ function CollectionsWorkspace({
                   <option>Draft</option>
                 </select>
               </label>
-              <label>
-                Products
+              {form.status === "Scheduled" && <label className="collection-schedule-field">
+                Publish date and time
                 <input
-                  type="number"
-                  min="0"
-                  value={form.products}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      products: event.target.value,
-                    }))
-                  }
+                  type="datetime-local"
+                  min={localCollectionScheduleValue(new Date().toISOString())}
+                  value={form.scheduledAt}
+                  onChange={(event) => setForm((current) => ({ ...current, scheduledAt: event.target.value }))}
                 />
-              </label>
+                <small>Customers will see this collection at the selected local date and time.</small>
+              </label>}
               <label className="marketing-form-wide">
                 Description
                 <input
@@ -4930,6 +5974,67 @@ function CollectionsWorkspace({
                   placeholder="What makes this edit special?"
                 />
               </label>
+              <div className="product-image-upload collection-cover-upload marketing-form-wide">
+                {form.coverImage ? (
+                  <img src={form.coverImage} alt="Collection cover preview" />
+                ) : (
+                  <span className="collection-cover-placeholder" aria-hidden="true">Cover</span>
+                )}
+                <label>
+                  <strong>Collection cover image</strong>
+                  <small>Used on the storefront collection card. JPG, PNG or WEBP.</small>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={chooseCollectionCoverImage}
+                  />
+                </label>
+                {form.coverImage && <button
+                  type="button"
+                  className="collection-cover-remove"
+                  onClick={() => {
+                    setForm((current) => ({ ...current, coverImage: "" }));
+                    setCollectionCoverImageFile(null);
+                  }}
+                >
+                  Remove cover
+                </button>}
+              </div>
+              <div className="collection-product-picker marketing-form-wide">
+                <div className="collection-product-picker-head">
+                  <div>
+                    <strong>Products</strong>
+                    <small>{selectedProductSkus.length} selected · Only products with sellable stock are listed. Draft or hidden products will appear to customers only after they are published and visible.</small>
+                  </div>
+                  <span>{selectedProductSkus.length}</span>
+                </div>
+                <input
+                  type="search"
+                  value={productSearch}
+                  onChange={(event) => setProductSearch(event.target.value)}
+                  placeholder="Search by product name, SKU, or category"
+                  aria-label="Search collection products"
+                />
+                <div className="collection-product-options" aria-label="Collection product picker">
+                  {productPickerLoading ? <p>Loading products…</p> : filteredCatalogProducts.length ? filteredCatalogProducts.map((product) => {
+                    const checked = selectedProductSkus.includes(product.sku);
+                    return (
+                      <label className={checked ? "selected" : ""} key={product.sku}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleProductSelection(product.sku)}
+                        />
+                        <span>
+                          <strong>{product.name}</strong>
+                          <small>{product.category} · SKU {product.sku} · {formatAdminCurrency(product.price)} · Stock: {product.sellableStock}</small>
+                          {(product.status === "Draft" || product.customerVisible === false) && <small>{product.status === "Draft" ? "Draft — not yet visible to customers" : "Hidden from customers"}</small>}
+                        </span>
+                      </label>
+                    );
+                  }) : <p>{catalogProducts.length ? "No products match that search." : "No catalog products are available to add."}</p>}
+                </div>
+              </div>
             </div>
             <div className="product-detail-actions">
               <button className="module-primary" onClick={saveRecord}>
@@ -5098,7 +6203,7 @@ function CustomersWorkspace({
         fetchStoreSetting("customers"),
         fetchStoreOrders<OrderRecord>(),
       ]);
-      const stored = remote.value || window.localStorage.getItem("fanzzy-customers");
+      const stored = remote.value || browserLocalStorage.getItem(dataCacheKey("fanzzy-customers"));
       let savedCustomers: CustomerRecord[] = [];
       if (stored) {
         try {
@@ -5109,20 +6214,19 @@ function CustomersWorkspace({
               .filter((customer): customer is CustomerRecord => Boolean(customer));
           }
         } catch {
-          window.localStorage.removeItem("fanzzy-customers");
+          browserLocalStorage.removeItem(dataCacheKey("fanzzy-customers"));
         }
       }
       const localOrders: OrderRecord[] = (() => {
         try {
-          const parsed = JSON.parse(window.localStorage.getItem("fanzzy-orders") || "[]") as OrderRecord[];
+          const parsed = JSON.parse(browserLocalStorage.getItem(dataCacheKey("fanzzy-orders")) || "[]") as OrderRecord[];
           return Array.isArray(parsed) ? parsed : [];
         } catch {
           return [];
         }
       })();
-      const remoteOrders = ordersRemote.data || [];
       const orders = new Map<string, OrderRecord>();
-      [...remoteOrders, ...localOrders].forEach((order) => {
+      authoritativeRecords(ordersRemote, localOrders).forEach((order) => {
         const normalized = normalizeOrderRecordForDisplay(order);
         if (normalized?.id && !orders.has(normalized.id)) orders.set(normalized.id, normalized);
       });
@@ -5152,12 +6256,17 @@ function CustomersWorkspace({
 
   const persist = async (next: CustomerRecord[], message: string) => {
     setCustomers(next);
-    window.localStorage.setItem("fanzzy-customers", JSON.stringify(next));
-    window.dispatchEvent(new Event("fanzzy-customers-updated"));
+    browserLocalStorage.setItem(dataCacheKey("fanzzy-customers"), JSON.stringify(next));
     const remoteError = await saveStoreSetting(
       "customers",
       JSON.stringify(next),
     );
+    // Other listeners must refresh only after the shared value includes the
+    // record. Dispatching before the await made a new customer disappear
+    // until another customer was created.
+    if (!remoteError) {
+      window.dispatchEvent(new Event("fanzzy-customers-updated"));
+    }
     onNotify(
       remoteError
         ? `${message} locally; Supabase needs setup`
@@ -5171,6 +6280,7 @@ function CustomersWorkspace({
   const saveCustomer = async () => {
     if (!form.name.trim()) return onNotify("Customer name is required");
     if (!form.phone.trim()) return onNotify("WhatsApp number is required");
+    if (!isValidPhoneNumber(form.phone)) return onNotify("Enter a valid WhatsApp number with 7 to 15 digits");
     const customer: CustomerRecord = {
       id: `customer-${Date.now()}`,
       name: form.name.trim(),
@@ -5402,11 +6512,14 @@ function CustomersWorkspace({
                 WhatsApp number
                 <input
                   type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
+                  aria-invalid={form.phone.length > 0 && !isValidPhoneNumber(form.phone)}
                   value={form.phone}
                   onChange={(event) =>
                     setForm((current) => ({
                       ...current,
-                      phone: event.target.value,
+                      phone: sanitizePhoneInput(event.target.value),
                     }))
                   }
                   placeholder="+91 98765 43210"
@@ -5510,7 +6623,7 @@ function AgentsWorkspace({
       fetchStoreSetting("agents"),
       fetchStoreOrders<OrderRecord>(),
     ]);
-    const storedAgents = agentsRemote.value || window.localStorage.getItem("fanzzy-agents");
+    const storedAgents = agentsRemote.value || browserLocalStorage.getItem("fanzzy-agents");
     const nextAgents = parseAgents(storedAgents);
     setAgents(nextAgents);
     if (storedAgents && !agentsRemote.value && nextAgents.length) await saveStoreSetting("agents", JSON.stringify(nextAgents));
@@ -5518,8 +6631,8 @@ function AgentsWorkspace({
     const orderMap = new Map<string, OrderRecord>();
     ordersRemote.data?.forEach((order) => { if (order?.id) orderMap.set(order.id, order); });
     try {
-      const storedOrders = JSON.parse(window.localStorage.getItem("fanzzy-orders") || "[]") as OrderRecord[];
-      if (Array.isArray(storedOrders)) storedOrders.forEach((order) => { if (order?.id && !orderMap.has(order.id)) orderMap.set(order.id, order); });
+      const storedOrders = JSON.parse(browserLocalStorage.getItem(dataCacheKey("fanzzy-orders")) || "[]") as OrderRecord[];
+      if ((ordersRemote.error || ordersRemote.data === null) && Array.isArray(storedOrders)) storedOrders.forEach((order) => { if (order?.id && !orderMap.has(order.id)) orderMap.set(order.id, order); });
     } catch {
       // Ignore malformed local order cache.
     }
@@ -5540,7 +6653,7 @@ function AgentsWorkspace({
 
   const persist = async (next: CatalogAgent[], message: string) => {
     setAgents(next);
-    window.localStorage.setItem("fanzzy-agents", JSON.stringify(next));
+    browserLocalStorage.setItem("fanzzy-agents", JSON.stringify(next));
     const remoteError = await saveStoreSetting("agents", JSON.stringify(next));
     window.dispatchEvent(new Event("fanzzy-agents-updated"));
     onNotify(remoteError ? `${message} locally; Supabase needs setup` : message);
@@ -5562,19 +6675,24 @@ function AgentsWorkspace({
 
   const saveAgent = async () => {
     const name = form.name.trim();
-    const phone = form.phone.trim();
-    const couponCode = normalizeCode(form.couponCode);
+    const phone = normalizeIndianMobileNumber(form.phone);
+    const couponCodeInput = form.couponCode;
+    const couponCode = couponCodeInput.trim().toUpperCase();
     const discountPercent = Number(form.discountPercent);
-    if (!name || !phone || !couponCode) return onNotify("Add the agent name, phone number, and coupon code");
+    if (!name) return onNotify("Enter the agent name");
+    if (!phone) return onNotify("Enter the phone number");
+    if (!isValidIndianMobileNumber(phone)) return onNotify("Enter a valid 10-digit Indian mobile number starting with 6–9");
+    if (!couponCode) return onNotify("Enter the coupon code");
+    if (/\s/.test(couponCodeInput)) return onNotify("Coupon code cannot contain spaces");
     if (!/^[A-Z0-9_-]{3,32}$/.test(couponCode)) return onNotify("Coupon code must be 3–32 letters or numbers");
     if (!Number.isFinite(discountPercent) || discountPercent < 1 || discountPercent > 100) return onNotify("Discount must be between 1% and 100%");
     if (agents.some((agent) => agent.id !== editingId && agent.couponCode === couponCode)) return onNotify("That coupon code is already assigned to another agent");
 
     const marketingRemote = await fetchStoreSetting("marketingRecords");
     const marketingRecords = (() => {
-      try { return JSON.parse(marketingRemote.value || window.localStorage.getItem("fanzzy-marketing-records") || "[]") as MarketingRecord[]; } catch { return []; }
+      try { return JSON.parse(marketingRemote.value || browserLocalStorage.getItem("fanzzy-marketing-records") || "[]") as MarketingRecord[]; } catch { return []; }
     })();
-    if (marketingRecords.some((record) => record.kind === "Coupon" && normalizeCode(record.code || "") === couponCode)) return onNotify("That coupon code is already used by Marketing");
+    if (marketingRecords.some((record) => record.kind === "Coupon" && normalizeCode(record.code || "") === couponCode)) return onNotify("That coupon code is already used by an existing coupon");
 
     const agent: CatalogAgent = {
       id: editingId || `agent-${Date.now()}`,
@@ -5636,20 +6754,22 @@ function AgentsWorkspace({
             <b>{stats.customers}</b>
             <b>{stats.orders}</b>
             <b>{stats.pieces}</b>
-            <div className="product-row-actions"><button onClick={() => void toggleAgent(agent)}>{agent.status === "Active" ? "Pause" : "Activate"}</button><button onClick={() => openEdit(agent)} aria-label={`Edit ${agent.name}`} title="Edit agent"><Pencil size={15} strokeWidth={1.8} aria-hidden="true" /></button><button className="delete-action" onClick={() => void removeAgent(agent)} aria-label={`Delete ${agent.name}`} title="Delete agent"><Trash2 size={15} strokeWidth={1.8} aria-hidden="true" /></button></div>
+            <div className="product-row-actions"><button className={`agent-status-action ${agent.status === "Active" ? "is-active" : "is-paused"}`} onClick={() => void toggleAgent(agent)} aria-label={`${agent.status === "Active" ? "Pause" : "Activate"} ${agent.name}'s coupon`} title={`${agent.status === "Active" ? "Pause" : "Activate"} agent coupon`}>{agent.status === "Active" ? "Pause" : "Activate"}</button><button onClick={() => openEdit(agent)} aria-label={`Edit ${agent.name}`} title="Edit agent"><Pencil size={15} strokeWidth={1.8} aria-hidden="true" /></button><button className="delete-action" onClick={() => void removeAgent(agent)} aria-label={`Delete ${agent.name}`} title="Delete agent"><Trash2 size={15} strokeWidth={1.8} aria-hidden="true" /></button></div>
           </div>;
         })}
         {!agents.length && <div className="agent-empty"><strong>No agents yet.</strong><span>Add an agent to create a trackable coupon code.</span><button className="module-primary" onClick={openNew}>Create first agent ↗</button></div>}
       </div>
-      {formOpen && <div className="product-modal-backdrop" onClick={() => setFormOpen(false)}><div className="product-form-card product-modal-card agents-form-modal" role="dialog" aria-modal="true" aria-labelledby="agent-form-title" onClick={(event) => event.stopPropagation()}><button className="product-modal-close" aria-label="Close agent form" onClick={() => setFormOpen(false)}>×</button><p className="eyebrow">{editingId ? "EDIT AGENT" : "NEW AGENT"}</p><h3 id="agent-form-title">{editingId ? "Edit agent coupon" : "Create an agent coupon"}</h3><div className="product-form-grid"><label>Agent name<input value={form.name} onChange={(event) => { const name = event.target.value; setForm((current) => ({ ...current, name, ...(!editingId && !couponCodeTouched ? { couponCode: generateAgentCouponCode() } : {}) })); }} placeholder="e.g. Ananya" /></label><label>Phone number<input value={form.phone} onChange={(event) => setForm((current) => ({ ...current, phone: event.target.value }))} placeholder="e.g. +91 98765 43210" inputMode="tel" /></label><label>Coupon code<input value={form.couponCode} onChange={(event) => { setCouponCodeTouched(true); setForm((current) => ({ ...current, couponCode: event.target.value.toUpperCase() })); }} placeholder="FANZZY-7KQ4M2" /><button type="button" className="agent-generate-code" onClick={() => { setCouponCodeTouched(false); setForm((current) => ({ ...current, couponCode: generateAgentCouponCode() })); }}>Generate FANZZY code ↗</button></label><label>Discount percentage<input type="number" min="1" max="100" step="0.01" value={form.discountPercent} onChange={(event) => setForm((current) => ({ ...current, discountPercent: event.target.value }))} /><small className="field-help">Applied to the customer’s cart subtotal.</small></label></div><div className="product-detail-actions"><button className="module-primary" onClick={() => void saveAgent()}>Save agent</button><button className="module-secondary" onClick={() => setFormOpen(false)}>Cancel</button></div></div></div>}
+      {formOpen && <div className="product-modal-backdrop" onClick={() => setFormOpen(false)}><div className="product-form-card product-modal-card agents-form-modal" role="dialog" aria-modal="true" aria-labelledby="agent-form-title" onClick={(event) => event.stopPropagation()}><button className="product-modal-close" aria-label="Close agent form" onClick={() => setFormOpen(false)}>×</button><p className="eyebrow">{editingId ? "EDIT AGENT" : "NEW AGENT"}</p><h3 id="agent-form-title">{editingId ? "Edit agent coupon" : "Create an agent coupon"}</h3><div className="product-form-grid"><label>Agent name<input value={form.name} onChange={(event) => { const name = event.target.value; setForm((current) => ({ ...current, name, ...(!editingId && !couponCodeTouched ? { couponCode: generateAgentCouponCode() } : {}) })); }} placeholder="e.g. Ananya" /></label><label>Phone number<input value={form.phone} onKeyDown={(event) => { if (event.key.length === 1 && !/^\d$/.test(event.key)) event.preventDefault(); }} onInput={(event) => { const phone = normalizeIndianMobileNumber(event.currentTarget.value); event.currentTarget.value = phone; setForm((current) => ({ ...current, phone })); }} placeholder="e.g. 9876543210" inputMode="numeric" autoComplete="tel-national" maxLength={10} /></label><label>Coupon code<input value={form.couponCode} onChange={(event) => { setCouponCodeTouched(true); setForm((current) => ({ ...current, couponCode: event.target.value.toUpperCase() })); }} placeholder="FANZZY-7KQ4M2" /><button type="button" className="agent-generate-code" onClick={() => { setCouponCodeTouched(false); setForm((current) => ({ ...current, couponCode: generateAgentCouponCode() })); }}>Generate FANZZY code ↗</button></label><label>Discount percentage<input type="number" min="1" max="100" step="0.01" value={form.discountPercent} onChange={(event) => setForm((current) => ({ ...current, discountPercent: event.target.value }))} /><small className="field-help">Applied to the customer’s cart subtotal.</small></label></div><div className="product-detail-actions"><button className="module-primary" onClick={() => void saveAgent()}>Save agent</button><button className="module-secondary" onClick={() => setFormOpen(false)}>Cancel</button></div></div></div>}
     </section>
   );
 }
 
 function MarketingWorkspace({
   onNotify,
+  onRecordsChange,
 }: {
   onNotify: (message: string) => void;
+  onRecordsChange: (records: MarketingRecord[]) => void;
 }) {
   type MarketingProductOption = { id: string; name: string; category: string };
   const [records, setRecords] = useState<MarketingRecord[]>(
@@ -5677,7 +6797,7 @@ function MarketingWorkspace({
     const loadRecords = async () => {
       const remote = await fetchStoreSetting("marketingRecords");
       const stored =
-        remote.value || window.localStorage.getItem("fanzzy-marketing-records");
+        remote.value || browserLocalStorage.getItem("fanzzy-marketing-records");
       if (!stored) return;
       try {
         const parsed = JSON.parse(stored) as MarketingRecord[];
@@ -5686,6 +6806,7 @@ function MarketingWorkspace({
           : [];
         if (!active || !valid.length) return;
         setRecords(valid);
+        onRecordsChange(valid);
         if (!remote.error && !remote.value)
           await saveStoreSetting("marketingRecords", JSON.stringify(valid));
       } catch {
@@ -5712,7 +6833,7 @@ function MarketingWorkspace({
             }))
         : [];
       const localOptions: MarketingProductOption[] = [];
-      const stored = window.localStorage.getItem("fanzzy-products");
+      const stored = browserLocalStorage.getItem(dataCacheKey("fanzzy-products"));
       if (stored) {
         try {
           const parsed = JSON.parse(stored) as Array<{ id?: string; sku?: string; name?: string; category?: string }>;
@@ -5739,7 +6860,8 @@ function MarketingWorkspace({
 
   const persist = async (next: MarketingRecord[], message: string) => {
     setRecords(next);
-    window.localStorage.setItem(
+    onRecordsChange(next);
+    browserLocalStorage.setItem(
       "fanzzy-marketing-records",
       JSON.stringify(next),
     );
@@ -5824,7 +6946,7 @@ function MarketingWorkspace({
       : [record, ...records];
     await persist(
       next,
-      editingId ? "Marketing record updated" : `${form.kind} created`,
+      editingId ? "Promotion record updated" : `${form.kind} created`,
     );
     setFormOpen(false);
   };
@@ -5857,7 +6979,7 @@ function MarketingWorkspace({
       <div className="module-workspace-head">
         <div>
           <p className="eyebrow">GROWTH</p>
-          <h2>Marketing studio</h2>
+          <h2>Campaigns, coupons and newsletters</h2>
           <p>
             Manage campaigns, coupons, and the messages that bring customers
             back.
@@ -5883,7 +7005,7 @@ function MarketingWorkspace({
           <i className="status-light" />
           Live workspace
         </span>
-        <span>{records.length} active records</span>
+        <span>{records.length} records</span>
       </div>
       <div className="marketing-list">
         {records.map((record, index) => (
@@ -6188,6 +7310,9 @@ type PromotionCatalogOption = {
 
 function PromotionOffersWorkspace({ onNotify }: { onNotify: (message: string) => void }) {
   const [offers, setOffers] = useState<PromotionOffer[]>([]);
+  const [marketingRecords, setMarketingRecords] = useState<MarketingRecord[]>(defaultMarketingRecords);
+  const [marketingOpen, setMarketingOpen] = useState(false);
+  const marketingDetailsRef = useRef<HTMLDetailsElement>(null);
   const [catalog, setCatalog] = useState<PromotionCatalogOption[]>([]);
   const [search, setSearch] = useState("");
   const [formOpen, setFormOpen] = useState(false);
@@ -6199,7 +7324,7 @@ function PromotionOffersWorkspace({ onNotify }: { onNotify: (message: string) =>
     let alive = true;
     const load = async () => {
       const saved = await fetchStoreSetting("promotionalOffers");
-      const raw = saved.value || window.localStorage.getItem(promotionStorageKey);
+      const raw = saved.value || browserLocalStorage.getItem(promotionStorageKey);
       if (raw) {
         try {
           const parsed = JSON.parse(raw) as unknown[];
@@ -6213,7 +7338,7 @@ function PromotionOffersWorkspace({ onNotify }: { onNotify: (message: string) =>
       }
       const [remoteCatalog, localCatalog, barcodeRemote] = await Promise.all([
         fetchCatalogProducts(),
-        Promise.resolve(window.localStorage.getItem("fanzzy-products")),
+        Promise.resolve(browserLocalStorage.getItem(dataCacheKey("fanzzy-products"))),
         fetchStoreSetting("productBarcodes"),
       ]);
       const barcodeMap = (() => {
@@ -6253,7 +7378,7 @@ function PromotionOffersWorkspace({ onNotify }: { onNotify: (message: string) =>
 
   const persist = async (next: PromotionOffer[], message: string) => {
     setOffers(next);
-    window.localStorage.setItem(promotionStorageKey, JSON.stringify(next));
+    browserLocalStorage.setItem(promotionStorageKey, JSON.stringify(next));
     const remoteError = await saveStoreSetting("promotionalOffers", JSON.stringify(next));
     window.dispatchEvent(new Event("fanzzy-promotions-updated"));
     onNotify(remoteError ? `${message} · saved locally` : message);
@@ -6356,10 +7481,20 @@ function PromotionOffersWorkspace({ onNotify }: { onNotify: (message: string) =>
   };
   const visibleCatalog = catalog.filter((product) => `${product.name} ${product.sku} ${product.barcode} ${product.category}`.toLowerCase().includes(search.toLowerCase()));
   const selectedCount = form.eligiblePaid.length ? 1 + form.eligibleFree.length : 0;
+  const marketingPromotions = marketingRecords.filter((record): record is MarketingRecord & { kind: "Campaign" | "Coupon" } => record.kind !== "Newsletter");
+  const manageMarketing = () => {
+    setMarketingOpen(true);
+    window.requestAnimationFrame(() => marketingDetailsRef.current?.scrollIntoView({ block: "start", behavior: "smooth" }));
+  };
 
   return (
     <section className="panel module-workspace promotion-workspace">
-      <OffersDashboard offers={offers} products={catalog} onNewBogo={openNew} onEdit={openEdit} onToggle={(offer) => void toggleOffer(offer)} onArchive={(offer) => void deleteOffer(offer)} onNotify={onNotify} />
+      <OffersDashboard offers={offers} marketingRecords={marketingPromotions} products={catalog} onNewBogo={openNew} onEdit={openEdit} onToggle={(offer) => void toggleOffer(offer)} onArchive={(offer) => void deleteOffer(offer)} onManageMarketing={manageMarketing} onNotify={onNotify} />
+
+      <details className="offers-campaigns-section" ref={marketingDetailsRef} open={marketingOpen} onToggle={(event) => setMarketingOpen(event.currentTarget.open)}>
+        <summary>Campaigns, coupons and newsletters</summary>
+        <MarketingWorkspace onNotify={onNotify} onRecordsChange={setMarketingRecords} />
+      </details>
 
       {selected && <div className="product-modal-backdrop" onClick={() => setSelected(null)}><div className="product-detail-card promotion-detail-modal" onClick={(event) => event.stopPropagation()}><p className="eyebrow">{offerTypeLabel(selected)}</p><h3>{selected.name}</h3><p className="product-detail-meta">{selected.description || "No description added."}</p><div className="promotion-detail-grid"><span><small>Status</small><strong>{selected.status}</strong></span><span><small>Usage</small><strong>{selected.usageCount}{selected.maxTotalUsage ? ` / ${selected.maxTotalUsage}` : ""}</strong></span><span><small>Paid scope</small><strong>{selected.eligiblePaid.length || "All"}</strong></span><span><small>Free scope</small><strong>{selected.eligibleFree.length || "Same product"}</strong></span></div><p className="promotion-rules">{selected.allowMultipleQualifyingSets ? "Multiple qualifying sets enabled" : "Applies once per cart"} · {selected.allowSameVariantMultipleTimes ? "Repeat variants allowed" : "Unique variants only"} · {selected.automatic ? "Automatic" : `Coupon ${selected.couponCode || "required"}`}</p><div className="product-detail-actions"><button className="module-primary" onClick={() => openEdit(selected)}>Edit offer</button><button className="module-secondary" onClick={() => void toggleOffer(selected)}>{selected.status === "Active" ? "Deactivate" : "Activate"}</button><button className="module-secondary" onClick={() => setSelected(null)}>Close</button></div></div></div>}
 
@@ -6375,6 +7510,9 @@ function PromotionOffersWorkspace({ onNotify }: { onNotify: (message: string) =>
 }
 
 function PosRefundsWorkspace({ onNotify, embedded = false }: { onNotify: (message: string) => void; embedded?: boolean }) {
+  type RefundHistoryDetail =
+    | { kind: "return"; record: WalkInReturnRecord }
+    | { kind: "terminal"; record: PosRefundRecord };
   const [orderId, setOrderId] = useState("");
   const [summary, setSummary] = useState<ReturnOrderSummary | null>(null);
   const [summarySource, setSummarySource] = useState<"remote" | "local" | "">("");
@@ -6392,7 +7530,9 @@ function PosRefundsWorkspace({ onNotify, embedded = false }: { onNotify: (messag
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [allReturnHistory, setAllReturnHistory] = useState<WalkInReturnRecord[]>([]);
+  const [terminalRefundHistory, setTerminalRefundHistory] = useState<PosRefundRecord[]>([]);
   const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyDetail, setHistoryDetail] = useState<RefundHistoryDetail | null>(null);
   const selectedLines = useMemo(
     () => (summary?.lines || []).filter((line) => Object.prototype.hasOwnProperty.call(selectedReturnQuantities, line.id) && line.remainingEligible > 0),
     [selectedReturnQuantities, summary],
@@ -6404,15 +7544,19 @@ function PosRefundsWorkspace({ onNotify, embedded = false }: { onNotify: (messag
     0,
   );
   const orderReturns = summary?.returns || [];
+  const returnedInPosLineIds = useMemo(
+    () => new Set(orderReturns.filter((record) => record.id.startsWith("POS-RFD-")).map((record) => record.orderItemId)),
+    [orderReturns],
+  );
 
   const loadLocalReturnSummary = (lookupOrderId: string): ReturnOrderSummary | null => {
     try {
-      const rawOrders = JSON.parse(window.localStorage.getItem("fanzzy-orders") || "[]") as unknown[];
+      const rawOrders = JSON.parse(browserLocalStorage.getItem(dataCacheKey("fanzzy-orders")) || "[]") as unknown[];
       const localOrder = Array.isArray(rawOrders)
         ? rawOrders.map(normalizeOrderRecordForDisplay).find((order): order is OrderRecord => Boolean(order && order.id.toLowerCase() === lookupOrderId.toLowerCase()))
         : null;
       if (!localOrder) return null;
-      const rawReturns = JSON.parse(window.localStorage.getItem("fanzzy-walk-in-returns") || "[]") as WalkInReturnRecord[];
+      const rawReturns = JSON.parse(browserLocalStorage.getItem("fanzzy-walk-in-returns") || "[]") as WalkInReturnRecord[];
       const localReturns = Array.isArray(rawReturns) ? rawReturns : [];
       return summarizeReturnableOrder(localOrder, localReturns);
     } catch {
@@ -6443,8 +7587,11 @@ function PosRefundsWorkspace({ onNotify, embedded = false }: { onNotify: (messag
   useEffect(() => {
     let active = true;
     const loadHistory = async () => {
-      const remote = await fetchStoreSetting("walkInReturns");
-      const stored = remote.value || window.localStorage.getItem("fanzzy-walk-in-returns") || "[]";
+      const [remote, terminalResponse] = await Promise.all([
+        fetchStoreSetting("walkInReturns"),
+        adminApiFetch("/admin/pos-refunds").catch(() => null),
+      ]);
+      const stored = remote.value || browserLocalStorage.getItem("fanzzy-walk-in-returns") || "[]";
       let records: WalkInReturnRecord[] = [];
       try {
         const parsed = JSON.parse(stored) as unknown;
@@ -6452,20 +7599,29 @@ function PosRefundsWorkspace({ onNotify, embedded = false }: { onNotify: (messag
       } catch {
         records = [];
       }
+      const terminalResult = terminalResponse ? await terminalResponse.json().catch(() => null) as { refunds?: unknown } | null : null;
+      const terminalRecords = Array.isArray(terminalResult?.refunds)
+        ? readPosRefundRecords(JSON.stringify(terminalResult.refunds))
+        : readPosRefundRecords(browserLocalStorage.getItem(posRefundsStorageKey));
       if (!active) return;
       setAllReturnHistory([...records].sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt)));
+      setTerminalRefundHistory([...terminalRecords].sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt)));
       setHistoryLoading(false);
     };
     const refresh = () => { void loadHistory().catch(() => { if (active) setHistoryLoading(false); }); };
     refresh();
-    const unsubscribe = subscribeToStoreSetting("walkInReturns", refresh);
+    const unsubscribeWalkInReturns = subscribeToStoreSetting("walkInReturns", refresh);
+    const unsubscribePosRefunds = subscribeToStoreSetting("posRefunds", refresh);
     window.addEventListener("storage", refresh);
     window.addEventListener("fanzzy-walk-in-returns-updated", refresh);
+    window.addEventListener("fanzzy-pos-refunds-updated", refresh);
     return () => {
       active = false;
-      unsubscribe();
+      unsubscribeWalkInReturns();
+      unsubscribePosRefunds();
       window.removeEventListener("storage", refresh);
       window.removeEventListener("fanzzy-walk-in-returns-updated", refresh);
+      window.removeEventListener("fanzzy-pos-refunds-updated", refresh);
     };
   }, []);
 
@@ -6628,6 +7784,10 @@ function PosRefundsWorkspace({ onNotify, embedded = false }: { onNotify: (messag
           </dl>
         </section>
 
+        {summary.terminalRefundAmount ? <p className="return-alert return-alert-error" role="status">{summary.terminalRefundIsFullOrder
+          ? `This sale was already fully refunded in POS (${formatAdminCurrency(summary.terminalRefundAmount)}). The returned products are marked below and cannot be refunded again.`
+          : `A partial POS refund of ${formatAdminCurrency(summary.terminalRefundAmount)} is already recorded for this sale. Product details were not captured on that POS refund, so complete or correct it in POS before returning products from Admin.`}</p> : null}
+
         <section className="return-products-panel">
           <div className="report-detail-head">
             <div><p className="eyebrow">ORDER PRODUCTS</p><h3>{allProductsRefunded ? "This order is already refunded" : "Select returned products"}</h3><span>{allProductsRefunded ? "No product is eligible for another return." : "Tick every product being returned. Returns cannot exceed the remaining eligible quantity."}</span></div>
@@ -6637,11 +7797,12 @@ function PosRefundsWorkspace({ onNotify, embedded = false }: { onNotify: (messag
             {summary.lines.length ? summary.lines.map((line) => {
               const selected = Object.prototype.hasOwnProperty.call(selectedReturnQuantities, line.id);
               const eligible = line.remainingEligible > 0;
+              const returnedInPos = returnedInPosLineIds.has(line.id);
               return <div className={`return-line-card${selected ? " active" : ""}${eligible ? "" : " is-disabled"}`} key={line.id} aria-disabled={!eligible}>
                 {line.image ? <img src={line.image} alt="" /> : <span className="admin-order-item-placeholder" aria-hidden="true">✦</span>}
                 <span><strong>{line.productName}</strong><small>{line.sku}{line.variantName ? ` · ${line.variantName}` : ""}{line.size ? ` · Size ${line.size}` : ""}</small>{line.promotionLabel && <small>{line.promotionLabel}</small>}<label><input type="checkbox" checked={selected} disabled={!eligible} onChange={(event) => setSelectedReturnQuantities((current) => { const next = { ...current }; if (event.target.checked) next[line.id] = "1"; else delete next[line.id]; return next; })} /> Select for return</label></span>
                 <b>{line.quantity} bought</b>
-                <em>{line.previouslyReturned > 0 ? (line.remainingEligible > 0 ? `${line.previouslyReturned} refunded · ${line.remainingEligible} still eligible` : "Already refunded") : `${line.remainingEligible} eligible`}</em>
+                <em>{line.previouslyReturned > 0 ? (line.remainingEligible > 0 ? `${line.previouslyReturned} refunded · ${line.remainingEligible} still eligible` : returnedInPos ? "Already returned in POS" : "Already refunded") : `${line.remainingEligible} eligible`}</em>
                 <strong>{formatAdminCurrency(line.lineTotal)}</strong>
               </div>;
             }) : <p className="refund-request-empty">This order has no saved product lines.</p>}
@@ -6671,7 +7832,7 @@ function PosRefundsWorkspace({ onNotify, embedded = false }: { onNotify: (messag
           </div>
           {error && <p className="return-alert return-alert-error" role="alert">{error}</p>}
           <div className="product-detail-actions">
-            <button className="module-primary" type="button" disabled={saving || !selectedLines.length} onClick={() => void submitReturn()}>{saving ? "Processing…" : "Confirm selected returns & refund"}</button>
+            <button className="module-primary" type="button" disabled={saving || !selectedLines.length} onClick={() => void submitReturn()}>{saving ? "Approving…" : "Approve POS refund"}</button>
           </div>
         </section>}
 
@@ -6679,19 +7840,20 @@ function PosRefundsWorkspace({ onNotify, embedded = false }: { onNotify: (messag
         {error && !selectedLines.length && <p className="return-alert return-alert-error" role="alert">{error}</p>}
         <section className="return-history-panel">
           <div className="report-detail-head"><div><p className="eyebrow">RETURN HISTORY</p><h3>Previous returns for this order</h3><span>{orderReturns.length} record{orderReturns.length === 1 ? "" : "s"}</span></div></div>
-          {orderReturns.length ? <div className="return-history-list">{orderReturns.map((record) => <article key={record.id}><span><strong>{record.id}</strong><small>{record.productName}{record.variantName ? ` · ${record.variantName}` : ""}{record.size ? ` · Size ${record.size}` : ""}</small></span><span>{record.quantity} unit{record.quantity === 1 ? "" : "s"}</span><span>{record.reason}</span><span>{record.damaged ? "Damaged" : "Restocked"}</span><strong>{formatAdminCurrency(record.refundAmount)}</strong><i className={`status-pill ${record.refundStatus.toLowerCase().replace(/\s+/g, "-")}`}>{record.refundStatus}</i></article>)}</div> : <p className="refund-request-empty">No returns have been recorded for this order yet.</p>}
+          {orderReturns.length ? <div className="return-history-list">{orderReturns.map((record) => <article key={record.id}><span><strong>{record.id.startsWith("POS-RFD-") ? "Returned in POS" : record.id}</strong><small>{record.productName}{record.variantName ? ` · ${record.variantName}` : ""}{record.size ? ` · Size ${record.size}` : ""}</small></span><span>{record.quantity} unit{record.quantity === 1 ? "" : "s"}</span><span>{record.reason}</span><span>{record.id.startsWith("POS-RFD-") ? "POS terminal" : record.damaged ? "Damaged" : "Restocked"}</span><strong>{formatAdminCurrency(record.refundAmount)}</strong><i className={`status-pill ${record.refundStatus.toLowerCase().replace(/\s+/g, "-")}`}>{record.refundStatus}</i></article>)}</div> : <p className="refund-request-empty">No returns have been recorded for this order yet.</p>}
         </section>
       </>}
       <section className="return-history-panel all-return-history-panel">
-        <div className="report-detail-head"><div><p className="eyebrow">ALL POS REFUNDS</p><h3>Walk-in refund history</h3><span>{allReturnHistory.length} record{allReturnHistory.length === 1 ? "" : "s"}</span></div></div>
-        {historyLoading ? <p className="refund-request-empty">Loading refund history…</p> : allReturnHistory.length ? <div className="return-history-list">{allReturnHistory.map((record) => <article key={record.id}><span><strong>{record.productName}</strong><small>{record.orderId} · {new Date(record.createdAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}</small><small>{record.staffMember}</small></span><span>{record.quantity} unit{record.quantity === 1 ? "" : "s"}</span><span>{record.refundMethod}{record.refundReference ? ` · ${record.refundReference}` : ""}</span><span>{record.damaged ? "Damaged" : "Restocked"}</span><strong>{formatAdminCurrency(record.refundAmount)}</strong><i className={`status-pill ${record.refundStatus.toLowerCase().replace(/\s+/g, "-")}`}>{record.refundStatus}</i></article>)}</div> : <p className="refund-request-empty">No walk-in refunds have been recorded yet.</p>}
+        <div className="report-detail-head"><div><p className="eyebrow">ALL POS REFUNDS</p><h3>POS refund history</h3><span>{allReturnHistory.length + terminalRefundHistory.length} record{allReturnHistory.length + terminalRefundHistory.length === 1 ? "" : "s"}</span></div></div>
+        {historyLoading ? <p className="refund-request-empty">Loading refund history…</p> : allReturnHistory.length || terminalRefundHistory.length ? <div className="return-history-list all-return-history-list">{allReturnHistory.map((record) => <article className="return-history-summary" key={record.id}><div><strong>{record.productName}</strong><small>{record.orderId} · {new Date(record.createdAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}</small></div><button type="button" className="module-secondary return-history-view" onClick={() => setHistoryDetail({ kind: "return", record })}><Eye size={14} aria-hidden="true" /> View</button></article>)}{terminalRefundHistory.map((record) => <article className="return-history-summary" key={record.id}><div><strong>POS terminal refund</strong><small>{record.orderId} · {new Date(record.createdAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}</small></div><button type="button" className="module-secondary return-history-view" onClick={() => setHistoryDetail({ kind: "terminal", record })}><Eye size={14} aria-hidden="true" /> View</button></article>)}</div> : <p className="refund-request-empty">No POS refunds have been recorded yet.</p>}
       </section>
+      {historyDetail && <div className="product-modal-backdrop return-history-detail-backdrop" onClick={() => setHistoryDetail(null)}><section className="product-detail-card return-history-detail-modal" role="dialog" aria-modal="true" aria-labelledby="return-history-detail-title" onClick={(event) => event.stopPropagation()}><button className="product-modal-close" type="button" onClick={() => setHistoryDetail(null)} aria-label="Close refund details">×</button><p className="eyebrow">{historyDetail.kind === "return" ? "POS RETURN & REFUND" : "POS TERMINAL REFUND"}</p><h3 id="return-history-detail-title">{historyDetail.kind === "return" ? historyDetail.record.productName : "POS terminal refund"}</h3><p className="return-history-detail-order">{historyDetail.record.orderId} · {new Date(historyDetail.record.createdAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}</p>{historyDetail.kind === "return" ? <dl className="return-history-detail-grid"><div><dt>Staff member</dt><dd>{historyDetail.record.staffMember || "Not recorded"}</dd></div><div><dt>Returned quantity</dt><dd>{historyDetail.record.quantity} unit{historyDetail.record.quantity === 1 ? "" : "s"}</dd></div><div><dt>Refund method</dt><dd>{historyDetail.record.refundMethod}{historyDetail.record.refundReference ? ` · ${historyDetail.record.refundReference}` : ""}</dd></div><div><dt>Inventory</dt><dd>{historyDetail.record.damaged ? "Damaged — not restocked" : "Restocked"}</dd></div><div><dt>Refund amount</dt><dd>{formatAdminCurrency(historyDetail.record.refundAmount)}</dd></div><div><dt>Refund status</dt><dd>{historyDetail.record.refundStatus}</dd></div><div><dt>Return reason</dt><dd>{historyDetail.record.reason}</dd></div>{historyDetail.record.description && <div className="return-history-detail-wide"><dt>Description</dt><dd>{historyDetail.record.description}</dd></div>}</dl> : <dl className="return-history-detail-grid"><div><dt>Customer</dt><dd>{historyDetail.record.customerName || "Walk-in customer"}</dd></div><div><dt>Refund method</dt><dd>{historyDetail.record.paymentMethod}</dd></div><div><dt>Refund amount</dt><dd>{formatAdminCurrency(historyDetail.record.amount)}</dd></div><div><dt>Refund status</dt><dd>Refund completed</dd></div><div className="return-history-detail-wide"><dt>Reason</dt><dd>{historyDetail.record.reason}</dd></div></dl>}<div className="product-detail-actions"><button type="button" className="module-secondary" onClick={() => setHistoryDetail(null)}>Close</button></div></section></div>}
     </section>
   );
 }
 
 function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) => void }) {
-  type CancellationRefundQueueItem = {
+  type CancellationQueueItem = {
     order: OrderRecord;
     record?: CustomerCancellationRecord;
   };
@@ -6714,13 +7876,16 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
       setOrders(
         remote.data
           .map(normalizeOrderRecordForDisplay)
-          .filter((order): order is OrderRecord => Boolean(order && needsCancellationRefund(order))),
+          .filter((order): order is OrderRecord => Boolean(order && hasRecordedCancellation(order))),
       );
       setLoading(false);
     };
     const refresh = () => { void loadCancelledOrders(); };
     void loadCancelledOrders();
-    const timer = window.setInterval(refresh, 30_000);
+    // A cancellation is stored by the customer-facing app, not this page.
+    // Keep this in step with the Orders workspace so it shows automatically
+    // even when the two pages cannot share a browser event.
+    const timer = window.setInterval(refresh, 2_000);
     const unsubscribe = subscribeToStoreSetting("orders", refresh);
     window.addEventListener("storage", refresh);
     window.addEventListener("fanzzy-orders-updated", refresh);
@@ -6733,15 +7898,32 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
     };
   }, []);
 
-  const refundQueue = useMemo<CancellationRefundQueueItem[]>(
+  const cancellationQueue = useMemo<CancellationQueueItem[]>(
     () =>
       orders
+        .flatMap((order) => {
+          const records = order.cancellationRecords || [];
+          return records.length
+            ? records.map<CancellationQueueItem>((record) => ({ order, record }))
+            : [{ order, record: undefined }];
+        })
+        .sort((left, right) =>
+          String(right.record?.createdAt || right.order.cancelledAt || right.order.createdAt || right.order.date).localeCompare(
+            String(left.record?.createdAt || left.order.cancelledAt || left.order.createdAt || left.order.date),
+          ),
+        ),
+    [orders],
+  );
+  const refundQueue = useMemo<CancellationQueueItem[]>(
+    () =>
+      orders
+        .filter(needsCancellationRefund)
         .flatMap((order) => {
           const records = (order.cancellationRecords || []).filter(
             (record) => record.refundStatus !== "Not applicable",
           );
           return records.length
-            ? records.map<CancellationRefundQueueItem>((record) => ({ order, record }))
+            ? records.map<CancellationQueueItem>((record) => ({ order, record }))
             : [{ order, record: undefined }];
         })
         .sort((left, right) =>
@@ -6754,17 +7936,6 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
   const pendingRefunds = refundQueue.filter(
     ({ order, record }) =>
       record ? record.refundStatus !== "Completed" : !hasCompletedCancellationRefund(order),
-  );
-  const completedRefunds = refundQueue.filter(
-    ({ order, record }) =>
-      record ? record.refundStatus === "Completed" : hasCompletedCancellationRefund(order),
-  );
-  const pendingRefundAmount = pendingRefunds.reduce(
-    (total, { order, record }) =>
-      total +
-      (record?.refundAmount ??
-        (Number(order.total.replace(/[^0-9.]/g, "")) || 0)),
-    0,
   );
   const formatCancellationDate = (
     order: OrderRecord,
@@ -6781,6 +7952,73 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
           hour: "2-digit",
           minute: "2-digit",
         });
+  };
+  const renderCancellationCard = ({ order, record }: CancellationQueueItem) => {
+    const refundKey = `${order.id}:${record?.id || "legacy"}`;
+    const selectedItems = record
+      ? record.itemIndexes
+          .map((index) => order.items?.[index])
+          .filter((item): item is OrderItem => Boolean(item))
+          .map((item) => item.productName || item.name)
+      : [];
+    const fullOrder = record?.fullOrder ?? order.status === "Cancelled";
+    const refundStatus = record?.refundStatus || order.refundStatus || (order.paymentMethod === "cod" ? "Not applicable" : "Not recorded");
+    const noRefundRequired = refundStatus === "Not applicable";
+    const refundCompleted = record
+      ? record.refundStatus === "Completed"
+      : hasCompletedCancellationRefund(order);
+    const refundPending = !noRefundRequired && needsCancellationRefund(order) && !refundCompleted &&
+      (!record || record.refundStatus === "Pending");
+    const refundAmountLabel = record ? formatAdminCurrency(record.refundAmount) : order.total;
+    const refundReference = record?.refundReference || order.refundReference;
+    return (
+      <article className="cancelled-order-card" key={refundKey}>
+        <div className="refund-request-card-head">
+          <div>
+            <strong>{order.id}</strong>
+            <small>{formatCancellationDate(order, record)} · {order.customerName}</small>
+          </div>
+          <span className={`status-pill ${fullOrder ? "cancelled" : "pending"}`}>
+            {fullOrder ? "Cancelled" : "Partially cancelled"}
+          </span>
+        </div>
+        <div className="refund-request-details">
+          <div>
+            <small>Payment &amp; refund</small>
+            <strong>{orderPaymentLabel(order)}</strong>
+            <span>{noRefundRequired ? "No refund required" : refundCompleted ? "Refund completed" : refundPending ? `Refund pending · ${refundAmountLabel}` : "Refund status not recorded"}</span>
+          </div>
+          <div>
+            <small>Cancellation reason</small>
+            <strong>{record?.reason || order.cancellationReason || "Not recorded"}</strong>
+            <span>{record?.description || order.cancellationDescription || "Customer cancellation"}</span>
+          </div>
+        </div>
+        <p className="cancelled-order-items">
+          {fullOrder ? "Full order cancellation" : "Selected items"}
+          {selectedItems.length ? ` · ${selectedItems.join(", ")}` : ""}
+        </p>
+        {refundPending && (
+          <div className="cancelled-order-refund-form">
+            <button
+              className="module-primary"
+              type="button"
+              disabled={busyOrderId !== null || !order.razorpayPaymentId}
+              onClick={() => void issueRazorpayRefund(order, record)}
+            >
+              {busyOrderId === refundKey
+                ? "Issuing refund…"
+                : `Issue refund ${refundAmountLabel}`}
+            </button>
+          </div>
+        )}
+        {refundCompleted && (
+          <p className="cancelled-order-refund-record">
+            Refund recorded{refundReference ? ` · ${refundReference}` : ""}
+          </p>
+        )}
+      </article>
+    );
   };
   const issueRazorpayRefund = async (
     order: OrderRecord,
@@ -6829,81 +8067,6 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
       setBusyOrderId(null);
     }
   };
-  const renderOrderCard = ({
-    order,
-    record,
-  }: {
-    order: OrderRecord;
-    record?: CustomerCancellationRecord;
-  }) => {
-    const refundKey = `${order.id}:${record?.id || "legacy"}`;
-    const refundCompleted = record
-      ? record.refundStatus === "Completed"
-      : hasCompletedCancellationRefund(order);
-    const selectedItems = record
-      ? record.itemIndexes
-          .map((index) => order.items?.[index])
-          .filter((item): item is OrderItem => Boolean(item))
-          .map((item) => item.productName || item.name)
-      : [];
-    return (
-      <article className="cancelled-order-card" key={refundKey}>
-        <div className="refund-request-card-head">
-          <div>
-            <strong>{order.id}</strong>
-            <small>
-              {formatCancellationDate(order, record)} · {order.customerName}
-            </small>
-          </div>
-          <span
-            className={`status-pill ${
-              refundCompleted ? "refunded" : "pending"
-            }`}
-          >
-            {refundCompleted ? "Refund completed" : "Refund pending"}
-          </span>
-        </div>
-        <div className="refund-request-details">
-          <div>
-            <small>Refund amount</small>
-            <strong>{record ? formatAdminCurrency(record.refundAmount) : order.total}</strong>
-            <span>Online payment · refund through Razorpay</span>
-          </div>
-          <div>
-            <small>Cancellation reason</small>
-            <strong>{record?.reason || order.cancellationReason || "Not recorded"}</strong>
-            <span>{record?.description || order.cancellationDescription || "Customer cancellation"}</span>
-          </div>
-        </div>
-        {record && (
-          <p className="cancelled-order-items">
-            {record.fullOrder ? "Full order cancellation" : "Selected items"}
-            {selectedItems.length ? ` · ${selectedItems.join(", ")}` : ""}
-          </p>
-        )}
-        {!refundCompleted && (
-          <div className="cancelled-order-refund-form">
-            <button
-              className="module-primary"
-              type="button"
-              disabled={busyOrderId !== null || !order.razorpayPaymentId}
-              onClick={() => void issueRazorpayRefund(order, record)}
-            >
-              {busyOrderId === refundKey
-                ? "Issuing refund…"
-                : `Issue refund ${record ? formatAdminCurrency(record.refundAmount) : order.total}`}
-            </button>
-          </div>
-        )}
-        {refundCompleted && (
-          <p className="cancelled-order-refund-record">
-            Refund recorded{record?.refundReference || order.refundReference ? ` · ${record?.refundReference || order.refundReference}` : ""}
-          </p>
-        )}
-      </article>
-    );
-  };
-
   return (
     <section className="panel module-workspace cancelled-orders-workspace">
       <div className="module-workspace-head">
@@ -6911,68 +8074,88 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
           <p className="eyebrow">PAYMENTS &amp; CANCELLATIONS</p>
           <h2>Cancelled orders</h2>
           <p>
-            Issue refunds for cancelled online payments securely from this
-            page using Razorpay.
+            Review each customer cancellation and issue an eligible online refund
+            from the same card. Customer return requests stay separate.
           </p>
         </div>
         <div className="module-summary refund-request-summary">
           <span>
             <i className="status-light" />
-            {pendingRefunds.length} refund{pendingRefunds.length === 1 ? "" : "s"} pending
+            {cancellationQueue.length} cancellation{cancellationQueue.length === 1 ? "" : "s"}
           </span>
-          <span>{formatAdminCurrency(pendingRefundAmount)} to refund</span>
+          <span>{pendingRefunds.length} refund{pendingRefunds.length === 1 ? "" : "s"} pending</span>
         </div>
-      </div>
-      <div className="refund-request-notice">
-        <strong>Secure Razorpay refund</strong>
-        <span>
-          The saved original payment and cancellation amount are verified on
-          the server before Razorpay receives a refund request.
-        </span>
       </div>
       {error && <p className="return-alert return-alert-error">{error}</p>}
       {loading ? (
         <div className="refund-request-empty">Loading cancelled orders…</div>
-      ) : !refundQueue.length ? (
+      ) : !cancellationQueue.length ? (
         <div className="refund-request-empty">
-          <strong>No cancelled online payments</strong>
-          <span>Cancelled online payments awaiting a refund will appear here automatically.</span>
+          <strong>No cancelled orders</strong>
+          <span>Customer cancellations will appear here automatically.</span>
         </div>
       ) : (
         <>
           <section className="cancelled-order-section">
             <div className="report-detail-head">
               <div>
-                <p className="eyebrow">ONLINE PAYMENT REFUNDS</p>
-                <h3>Refund queue</h3>
+                <p className="eyebrow">CANCELLATION QUEUE</p>
+                <h3>Cancellation and refund status</h3>
                 <span>
-                  {pendingRefunds.length} awaiting refund · {completedRefunds.length} completed
+                  COD cancellations need no refund. Paid online cancellations show their refund action here.
                 </span>
               </div>
             </div>
-            {refundQueue.length ? (
-              <div className="refund-request-list">
-                {refundQueue.map(renderOrderCard)}
-              </div>
-            ) : (
-              <p className="refund-request-empty">
-                No cancelled online payments need a refund.
-              </p>
-            )}
+            <div className="refund-request-list">
+              {cancellationQueue.map(renderCancellationCard)}
+            </div>
           </section>
+          {pendingRefunds.length > 0 && (
+            <div className="refund-request-notice">
+              <strong>Secure Razorpay refund</strong>
+              <span>
+                The saved original payment and cancellation amount are verified on
+                the server before Razorpay receives a refund request.
+              </span>
+            </div>
+          )}
         </>
       )}
     </section>
   );
 }
 
-function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => void }) {
+function RefundRequestsWorkspace({
+  onNotify,
+  requestType = "Return",
+}: {
+  onNotify: (message: string) => void;
+  requestType?: ReturnRequestKind;
+}) {
   const [requests, setRequests] = useState<RefundRequest[]>([]);
   const [onlineOrders, setOnlineOrders] = useState<OrderRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [customerType, setCustomerType] = useState<"online" | "walk-in">("online");
-  const requestedRefundCount = requests.filter((request) => request.status === "Requested").length;
+  const [exchangeApprovalRequest, setExchangeApprovalRequest] = useState<RefundRequest | null>(null);
+  const [exchangeDeliveryDraft, setExchangeDeliveryDraft] = useState<ExchangeDeliveryDetails>({
+    recipientName: "",
+    phone: "",
+    email: "",
+    address: "",
+    notes: "",
+  });
+  const [exchangeApprovalError, setExchangeApprovalError] = useState("");
+  const [exchangeShipmentRequest, setExchangeShipmentRequest] = useState<RefundRequest | null>(null);
+  const [exchangeShipmentDraft, setExchangeShipmentDraft] = useState({ weightGrams: "500", pickupLocation: "", pickupTime: "11:00" });
+  const [exchangeShipmentError, setExchangeShipmentError] = useState("");
+  const [exchangePickupLocations, setExchangePickupLocations] = useState<string[]>([]);
+  const [exchangePickupDefaultTime, setExchangePickupDefaultTime] = useState("11:00");
+  const [exchangePickupConfigError, setExchangePickupConfigError] = useState("");
+  const [exchangePickupLoading, setExchangePickupLoading] = useState(false);
+  const isExchangeWorkspace = requestType === "Exchange";
+  const visibleRequests = requests.filter((request) => request.requestType === requestType);
+  const requestedRequestCount = visibleRequests.filter((request) => request.status === "Requested").length;
   const refundItemQuantities = (
     request: RefundRequest,
     choices: ReturnType<typeof onlineRefundChoices>,
@@ -7001,6 +8184,44 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
     );
   };
 
+  const openExchangeApproval = (request: RefundRequest) => {
+    const order = onlineOrders.find((candidate) => candidate.id === request.orderId);
+    const savedDetails = request.exchangeDelivery;
+    setExchangeDeliveryDraft({
+      recipientName: savedDetails?.recipientName || order?.customerName || request.customerName,
+      phone: savedDetails?.phone || order?.userPhone || order?.phone || request.phone,
+      email: savedDetails?.email || order?.userEmail || order?.email || "",
+      address: savedDetails?.address || order?.address || "",
+      notes: savedDetails?.notes || "",
+    });
+    setExchangeApprovalError("");
+    setExchangeApprovalRequest(request);
+  };
+
+  const closeExchangeApproval = () => {
+    if (busyId === exchangeApprovalRequest?.id) return;
+    setExchangeApprovalRequest(null);
+    setExchangeApprovalError("");
+  };
+
+  const openExchangeShipment = (request: RefundRequest) => {
+    const shipment = request.exchangeShipment;
+    const pickupLocation = shipment?.pickupLocation || exchangePickupLocations[0] || "";
+    setExchangeShipmentDraft({
+      weightGrams: String(shipment?.weightGrams || 500),
+      pickupLocation,
+      pickupTime: shipment?.pickupRequestTime || exchangePickupDefaultTime,
+    });
+    setExchangeShipmentError("");
+    setExchangeShipmentRequest(request);
+  };
+
+  const closeExchangeShipment = () => {
+    if (busyId === exchangeShipmentRequest?.id) return;
+    setExchangeShipmentRequest(null);
+    setExchangeShipmentError("");
+  };
+
   useEffect(() => {
     let active = true;
     const updateRequestsIfChanged = (next: RefundRequest[]) => {
@@ -7012,7 +8233,7 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
     const loadRequests = async () => {
       const [remote, ordersRemote] = await Promise.all([fetchStoreSetting("refundRequests"), fetchStoreOrders<OrderRecord>()]);
       if (!active) return;
-      const localRequests = parseRefundRequests(window.localStorage.getItem("fanzzy-refund-requests"));
+      const localRequests = parseRefundRequests(browserLocalStorage.getItem("fanzzy-refund-requests"));
       const remoteRequests = parseRefundRequests(remote.value);
       updateRequestsIfChanged(remote.error ? localRequests : remoteRequests);
       updateOnlineOrdersIfChanged(ordersRemote.data?.filter((order) => !order.posSale) || []);
@@ -7053,6 +8274,85 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
     };
   }, []);
 
+  useEffect(() => {
+    if (isExchangeWorkspace) setCustomerType("online");
+  }, [isExchangeWorkspace]);
+
+  useEffect(() => {
+    if (!isExchangeWorkspace) return;
+    let active = true;
+    setExchangePickupLoading(true);
+    void adminApiFetch("/admin/delhivery/config", { cache: "no-store" })
+      .then(async (response) => {
+        const result = await response.json() as { pickupLocations?: string[]; defaultPickupTime?: string; configurationError?: string; error?: string };
+        if (!response.ok) throw new Error(result.error || "Could not load Delhivery pickup settings");
+        if (!active) return;
+        const locations = Array.isArray(result.pickupLocations) ? result.pickupLocations.filter(Boolean) : [];
+        setExchangePickupLocations(locations);
+        setExchangePickupDefaultTime(result.defaultPickupTime || "11:00");
+        setExchangePickupConfigError(result.configurationError || (locations.length ? "" : "No Delhivery pickup warehouse is configured."));
+      })
+      .catch((error) => {
+        if (active) setExchangePickupConfigError(error instanceof Error ? error.message : "Could not load Delhivery pickup settings");
+      })
+      .finally(() => { if (active) setExchangePickupLoading(false); });
+    return () => { active = false; };
+  }, [isExchangeWorkspace]);
+
+  const exchangeShipmentKey = useMemo(
+    () =>
+      requests
+        .filter(
+          (request) =>
+            request.requestType === "Exchange" &&
+            request.status === "Approved" &&
+            request.exchangeShipment?.awb,
+        )
+        .map((request) => `${request.id}::${request.exchangeShipment?.awb}`)
+        .sort()
+        .join("|"),
+    [requests],
+  );
+
+  useEffect(() => {
+    if (!isExchangeWorkspace || !exchangeShipmentKey) return;
+    let active = true;
+    const shipments = exchangeShipmentKey.split("|").map((value) => {
+      const [requestId, waybill] = value.split("::");
+      return { requestId, waybill };
+    });
+    const refreshExchangeTracking = async () => {
+      const updates = await Promise.all(shipments.map(async ({ requestId, waybill }) => {
+        try {
+          const response = await adminApiFetch("/exchanges/delhivery/track", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ requestId, waybill }),
+            cache: "no-store",
+          });
+          if (!response.ok) return null;
+          const body = await response.json() as { status?: RefundRequestStatus; exchangeShipment?: ExchangeShipment };
+          return body.status && body.exchangeShipment ? { requestId, status: body.status, exchangeShipment: body.exchangeShipment } : null;
+        } catch {
+          return null;
+        }
+      }));
+      if (!active) return;
+      const byRequest = new Map(updates.filter((update): update is NonNullable<typeof update> => Boolean(update)).map((update) => [update.requestId, update]));
+      if (!byRequest.size) return;
+      setRequests((current) => current.map((request) => {
+        const update = byRequest.get(request.id);
+        return update ? { ...request, status: update.status, exchangeShipment: update.exchangeShipment } : request;
+      }));
+    };
+    void refreshExchangeTracking();
+    const timer = window.setInterval(() => { void refreshExchangeTracking(); }, 60_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [exchangeShipmentKey, isExchangeWorkspace]);
+
   const updateStatus = async (request: RefundRequest, status: RefundRequestStatus) => {
     if (busyId) return;
     const localTestOrder = onlineOrders.find((order) => order.id === request.orderId)?.localTestOrder === true;
@@ -7085,8 +8385,8 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
         const updatedOrders = Array.isArray(result.orders) ? result.orders : [];
         if (!next.length || !updatedOrders.length) throw new Error("Refund was completed, but the updated data could not be loaded.");
 
-        window.localStorage.setItem("fanzzy-refund-requests", JSON.stringify(next));
-        window.localStorage.setItem("fanzzy-orders", JSON.stringify(updatedOrders));
+        browserLocalStorage.setItem("fanzzy-refund-requests", JSON.stringify(next));
+        browserLocalStorage.setItem(dataCacheKey("fanzzy-orders"), JSON.stringify(updatedOrders));
         setRequests(next);
         setOnlineOrders(updatedOrders.filter((order) => !order.posSale));
         window.dispatchEvent(new Event("fanzzy-refund-requests-updated"));
@@ -7098,7 +8398,7 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
         return;
       }
       const remote = await fetchStoreSetting("refundRequests");
-      const current = parseRefundRequests(remote.value || window.localStorage.getItem("fanzzy-refund-requests"));
+      const current = parseRefundRequests(remote.value || browserLocalStorage.getItem("fanzzy-refund-requests"));
       const next = current.map((item) => item.id === request.id
         ? {
           ...item,
@@ -7108,7 +8408,7 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
         : item);
       const error = await saveStoreSetting("refundRequests", JSON.stringify(next));
       if (error) throw new Error("Refund request could not be updated.");
-      window.localStorage.setItem("fanzzy-refund-requests", JSON.stringify(next));
+      browserLocalStorage.setItem("fanzzy-refund-requests", JSON.stringify(next));
       setRequests(next);
       window.dispatchEvent(new Event("fanzzy-refund-requests-updated"));
       onNotify(`${request.id} marked ${status.toLowerCase()}`);
@@ -7119,7 +8419,95 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
     }
   };
 
+  const approveExchange = async () => {
+    const request = exchangeApprovalRequest;
+    if (!request || request.requestType !== "Exchange" || busyId) return;
+    const delivery = {
+      recipientName: exchangeDeliveryDraft.recipientName.trim(),
+      phone: exchangeDeliveryDraft.phone.trim(),
+      email: exchangeDeliveryDraft.email.trim(),
+      address: exchangeDeliveryDraft.address.trim(),
+      notes: exchangeDeliveryDraft.notes.trim(),
+    };
+    if (!delivery.recipientName || !delivery.phone) {
+      setExchangeApprovalError("Recipient name and phone number are required to approve this exchange.");
+      return;
+    }
+    setBusyId(request.id);
+    setExchangeApprovalError("");
+    try {
+      const remote = await fetchStoreSetting("refundRequests");
+      const current = parseRefundRequests(remote.value || browserLocalStorage.getItem("fanzzy-refund-requests"));
+      if (!current.some((item) => item.id === request.id && item.requestType === "Exchange")) {
+        throw new Error("This exchange request is no longer available. Refresh the list and try again.");
+      }
+      const next = current.map((item) => item.id === request.id
+        ? { ...item, status: "Approved" as const, exchangeDelivery: delivery, updatedAt: new Date().toISOString() }
+        : item);
+      const error = await saveStoreSetting("refundRequests", JSON.stringify(next));
+      if (error) throw new Error("Exchange request could not be approved.");
+      browserLocalStorage.setItem("fanzzy-refund-requests", JSON.stringify(next));
+      setRequests(next);
+      window.dispatchEvent(new Event("fanzzy-refund-requests-updated"));
+      setExchangeApprovalRequest(null);
+      onNotify(`${request.id} approved with replacement delivery details`);
+    } catch (error) {
+      setExchangeApprovalError(error instanceof Error ? error.message : "Exchange request could not be approved.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const createExchangeShipment = async () => {
+    const request = exchangeShipmentRequest;
+    if (!request || request.requestType !== "Exchange" || busyId) return;
+    const weightGrams = Math.round(Number(exchangeShipmentDraft.weightGrams));
+    if (!Number.isFinite(weightGrams) || weightGrams < 500 || weightGrams > 30_000) {
+      setExchangeShipmentError("Enter a packed parcel weight between 500 and 30,000 grams.");
+      return;
+    }
+    if (!exchangePickupLocations.includes(exchangeShipmentDraft.pickupLocation)) {
+      setExchangeShipmentError("Select the configured Delhivery pickup location.");
+      return;
+    }
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(exchangeShipmentDraft.pickupTime)) {
+      setExchangeShipmentError("Enter a valid Delhivery pickup time.");
+      return;
+    }
+    setBusyId(request.id);
+    setExchangeShipmentError("");
+    try {
+      const response = await adminApiFetch("/admin/exchanges/delhivery/create", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          requestId: request.id,
+          weightGrams,
+          pickupLocation: exchangeShipmentDraft.pickupLocation,
+          pickupTime: exchangeShipmentDraft.pickupTime,
+        }),
+      });
+      const result = await response.json() as { request?: unknown; error?: string };
+      if (!response.ok || !result.request) throw new Error(result.error || "Could not create the replacement shipment.");
+      const parsed = parseRefundRequests(JSON.stringify([result.request]))[0];
+      if (!parsed) throw new Error("The replacement shipment could not be read.");
+      setRequests((current) => {
+        const next = current.map((item) => item.id === parsed.id ? parsed : item);
+        browserLocalStorage.setItem("fanzzy-refund-requests", JSON.stringify(next));
+        return next;
+      });
+      window.dispatchEvent(new Event("fanzzy-refund-requests-updated"));
+      setExchangeShipmentRequest(null);
+      onNotify(parsed.exchangeShipment?.awb ? `Replacement shipment created · AWB ${parsed.exchangeShipment.awb}` : "Replacement shipment created.");
+    } catch (error) {
+      setExchangeShipmentError(error instanceof Error ? error.message : "Could not create the replacement shipment.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const renderOnlineRequest = (request: RefundRequest) => {
+    const isExchange = request.requestType === "Exchange";
     const order = onlineOrders.find((candidate) => candidate.id === request.orderId);
     const razorpayPaymentId = order?.razorpayPaymentId?.trim() || "";
     const localTestOrder = order?.localTestOrder === true;
@@ -7131,15 +8519,16 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
       try { preview = selectOnlineRefundItems(order, Object.entries(quantities).map(([orderItemId, quantity]) => ({ orderItemId, quantity: Number(quantity) }))); } catch { preview = null; }
     }
     const savedSelections = request.selections?.length ? request.selections : request.selection ? [request.selection] : [];
+    const exchangeDetails = request.exchangeDetails;
 
     return <article className="refund-request-card" key={request.id}>
-      <div className="refund-request-card-head"><div><strong>{request.orderId}</strong><small>{request.id} · {new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(request.createdAt))}</small></div><span className={`status-pill ${request.status.toLowerCase()}`}>{request.status}</span></div>
+      <div className="refund-request-card-head"><div><strong>{request.orderId}</strong><small>{request.id} · {isExchange ? "EXCHANGE" : "RETURN"} · {new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(request.createdAt))}</small></div><span className={`status-pill ${request.status.toLowerCase()}`}>{request.status}</span></div>
       <div className="refund-request-details">
         <div><small>Customer</small><strong>{request.customerName}</strong><span>{request.phone || "Phone not provided"}</span></div>
-        <div><small>{savedSelections.length ? "Selected refund" : "Original order total"}</small><strong>{request.amount}</strong><span>{request.reason}</span></div>
+        <div><small>{savedSelections.length ? `Selected ${isExchange ? "exchange" : "return"}` : "Original order total"}</small><strong>{request.amount}</strong><span>{request.reason}</span></div>
       </div>
       {request.status === "Requested" && <div className="online-refund-item-picker">
-        <p>Customer-selected products and quantities are shown below. Review the request, then record the refund.</p>
+        <p>{isExchange ? "Customer-selected products and quantities are shown below. Approve the exchange only after arranging the replacement." : "Customer-selected products and quantities are shown below. Review the request, then record the refund."}</p>
         {order && requestedChoices.length ? <div className="online-refund-line-picker">{requestedChoices.map((choice) => {
           const quantity = quantities[choice.id] || "";
           return <div className="online-refund-line" key={choice.id}>
@@ -7147,15 +8536,25 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
             <strong>{quantity} requested</strong>
           </div>;
         })}</div> : <p className="return-alert return-alert-error">Customer-selected products could not be loaded. Approval is unavailable.</p>}
-        {preview?.length ? <p className="online-refund-preview">Refund for {preview.map((selection) => `${selection.quantity} × ${selection.productName}`).join(", ")}: <strong>{formatAdminCurrency(preview.reduce((total, selection) => total + selection.refundAmount, 0))}</strong></p> : null}
-        {razorpayPaymentId ? <p className="online-refund-payment-id">Razorpay payment ID: <code>{razorpayPaymentId}</code></p> : localTestOrder ? <p className="online-refund-preview">Local test order: complete a simulated refund to verify return status and stock. Razorpay will not be contacted.</p> : <p className="return-alert return-alert-error">The original Razorpay payment ID is missing, so this refund cannot be sent through Razorpay.</p>}
+        {!isExchange && preview?.length ? <p className="online-refund-preview">Refund for {preview.map((selection) => `${selection.quantity} × ${selection.productName}`).join(", ")}: <strong>{formatAdminCurrency(preview.reduce((total, selection) => total + selection.refundAmount, 0))}</strong></p> : null}
+        {!isExchange && (razorpayPaymentId ? <p className="online-refund-payment-id">Razorpay payment ID: <code>{razorpayPaymentId}</code></p> : localTestOrder ? <p className="online-refund-preview">Local test order: complete a simulated refund to verify return status and stock. Razorpay will not be contacted.</p> : <p className="return-alert return-alert-error">The original Razorpay payment ID is missing, so this refund cannot be sent through Razorpay.</p>)}
       </div>}
-      {savedSelections.length > 0 && <p className="online-refund-preview">Selected return: {savedSelections.map((selection) => `${selection.quantity} × ${selection.productName}${selection.variantName ? ` · ${selection.variantName}` : ""}${selection.size ? ` · Size ${selection.size}` : ""}`).join(", ")} · {formatAdminCurrency(savedSelections.reduce((total, selection) => total + selection.refundAmount, 0))}</p>}
+      {savedSelections.length > 0 && <p className="online-refund-preview">Selected {isExchange ? "exchange" : "return"}: {savedSelections.map((selection) => `${selection.quantity} × ${selection.productName}${selection.variantName ? ` · ${selection.variantName}` : ""}${selection.size ? ` · Size ${selection.size}` : ""}`).join(", ")}{isExchange ? "" : ` · ${formatAdminCurrency(savedSelections.reduce((total, selection) => total + selection.refundAmount, 0))}`}</p>}
+      {isExchange && exchangeDetails && <section className="exchange-request-details">
+        <div><small>Customer reason</small><strong>{exchangeDetails.reason}</strong>{exchangeDetails.reasonNote && <span>{exchangeDetails.reasonNote}</span>}</div>
+        <div><small>Requested replacement</small><strong>{exchangeDetails.replacement ? [exchangeDetails.replacement.productName, exchangeDetails.replacement.variantName, exchangeDetails.replacement.size ? `Size ${exchangeDetails.replacement.size}` : ""].filter(Boolean).join(" · ") : "To be confirmed"}</strong>{exchangeDetails.replacement && <span>{exchangeDetails.replacement.stock} available when requested</span>}</div>
+        {exchangeDetails.evidenceImages?.length ? <div className="exchange-evidence"><small>Customer images</small><span>{exchangeDetails.evidenceImages.map((image, index) => <a href={image} key={image} target="_blank" rel="noreferrer"><img src={image} alt={`Customer exchange evidence ${index + 1}`} /></a>)}</span></div> : null}
+      </section>}
+      {isExchange && request.exchangeShipment && <section className="exchange-request-details">
+        <div><small>Replacement shipment</small><strong>{request.exchangeShipment.awb || (request.exchangeShipment.status === "pending" ? "Creating shipment" : "Shipment needs attention")}</strong><span>{request.exchangeShipment.awb ? `Delhivery AWB · ${request.exchangeShipment.awb}` : request.exchangeShipment.error || "Awaiting a Delhivery AWB"}</span></div>
+        <div><small>Live delivery status</small><strong>{request.exchangeShipment.liveStatus || (request.exchangeShipment.status === "created" ? "Manifested" : "Waiting")}</strong><span>{request.exchangeShipment.liveLocation || (request.exchangeShipment.pickupRequestStatus === "created" ? "Pickup scheduled" : request.exchangeShipment.pickupRequestError || "Tracking will update from Delhivery")}</span></div>
+      </section>}
       <div className="refund-request-actions">
-        {request.status === "Requested" && <><button className="module-primary" type="button" disabled={busyId !== null || !preview?.length || (!razorpayPaymentId && !localTestOrder)} onClick={() => void updateStatus(request, "Refunded")}>{busyId === request.id ? "Issuing refund…" : localTestOrder ? "Complete local test refund" : "Issue refund in Razorpay"}</button><button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Rejected")}>Reject</button></>}
-        {request.status === "Approved" && <button className="module-primary" type="button" disabled={busyId !== null || (!razorpayPaymentId && !localTestOrder)} onClick={() => void updateStatus(request, "Refunded")}>{busyId === request.id ? "Issuing refund…" : localTestOrder ? "Complete local test refund" : "Issue refund in Razorpay"}</button>}
+        {request.status === "Requested" && (isExchange ? <><button className="module-primary" type="button" disabled={busyId !== null || !requestedChoices.length} onClick={() => openExchangeApproval(request)}>Review &amp; approve</button><button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Rejected")}>Reject</button></> : <><button className="module-primary" type="button" disabled={busyId !== null || !preview?.length || (!razorpayPaymentId && !localTestOrder)} onClick={() => void updateStatus(request, "Refunded")}>{busyId === request.id ? "Issuing refund…" : localTestOrder ? "Complete local test refund" : "Issue refund in Razorpay"}</button><button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Rejected")}>Reject</button></>)}
+        {request.status === "Approved" && (isExchange ? request.exchangeShipment?.awb ? <span className="refund-request-closed">Replacement shipment created · Delhivery will update delivery automatically</span> : <><span className="refund-request-closed">Exchange approved · create the replacement shipment</span><button className="module-primary" type="button" disabled={busyId !== null || exchangePickupLoading || Boolean(exchangePickupConfigError)} onClick={() => openExchangeShipment(request)}>Create Delhivery replacement</button></> : <button className="module-primary" type="button" disabled={busyId !== null || (!razorpayPaymentId && !localTestOrder)} onClick={() => void updateStatus(request, "Refunded")}>{busyId === request.id ? "Issuing refund…" : localTestOrder ? "Complete local test refund" : "Issue refund in Razorpay"}</button>)}
         {request.status === "Rejected" && <span className="refund-request-closed">No further action</span>}
-        {request.status === "Refunded" && <span className="refund-request-closed">Refund completed</span>}
+        {request.status === "Delivered" && isExchange && <span className="refund-request-closed">Replacement delivered by Delhivery</span>}
+        {request.status === "Refunded" && <span className="refund-request-closed">{isExchange ? "Exchange completed" : "Refund completed"}</span>}
       </div>
     </article>;
   };
@@ -7165,30 +8564,147 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
       <div className="module-workspace-head">
         <div>
           <p className="eyebrow">CUSTOMER CARE</p>
-          <h2>Refund requests</h2>
-          <p>Choose the customer type, then review online requests or process an in-store POS refund.</p>
+          <h2>{isExchangeWorkspace ? "Exchange requests" : "Return & refund requests"}</h2>
+          <p>{isExchangeWorkspace
+            ? "Review customer exchange requests and arrange replacement fulfilment."
+            : "Review customer returns, issue online refunds, or process an in-store POS refund."}</p>
         </div>
-        <div className="module-summary refund-request-summary"><span><i className="status-light" />{requestedRefundCount} awaiting review</span><span>{requests.length} total request{requests.length === 1 ? "" : "s"}</span></div>
+        <div className="module-summary refund-request-summary"><span><i className="status-light" />{requestedRequestCount} awaiting review</span><span>{visibleRequests.length} total request{visibleRequests.length === 1 ? "" : "s"}</span></div>
       </div>
-      <div className="refund-customer-options" role="tablist" aria-label="Customer type">
-        <button className={customerType === "online" ? "module-primary" : "module-secondary"} type="button" role="tab" aria-selected={customerType === "online"} onClick={() => setCustomerType("online")}>Online customer{requestedRefundCount ? ` · ${requestedRefundCount} pending` : ""}</button>
+      {!isExchangeWorkspace && <div className="refund-customer-options" role="tablist" aria-label="Customer type">
+        <button className={customerType === "online" ? "module-primary" : "module-secondary"} type="button" role="tab" aria-selected={customerType === "online"} onClick={() => setCustomerType("online")}>Online customer{requestedRequestCount ? ` · ${requestedRequestCount} pending` : ""}</button>
         <button className={customerType === "walk-in" ? "module-primary" : "module-secondary"} type="button" role="tab" aria-selected={customerType === "walk-in"} onClick={() => setCustomerType("walk-in")}>Walk-in customer</button>
-      </div>
-      {customerType === "walk-in" ? <>
+      </div>}
+      {!isExchangeWorkspace && customerType === "walk-in" ? <>
         <div className="refund-request-notice"><strong>POS refund</strong><span>Search for the original POS sale, then record the returned item, inventory outcome, and refund payment details.</span></div>
         <PosRefundsWorkspace onNotify={onNotify} embedded />
       </> : <>
-        <div className="refund-request-notice"><strong>Secure Razorpay refund</strong><span>The selected item amount and original payment are verified on the server. Issuing the refund sends it to Razorpay, records its reference, and restores stock.</span></div>
-        {loading ? <div className="refund-request-empty">Loading refund requests…</div> : requests.length ? <div className="refund-request-list">{requests.map(renderOnlineRequest)}</div> : <div className="refund-request-empty"><strong>No refund requests yet</strong><span>Requests from delivered customer orders will appear here.</span></div>}
+        <div className="refund-request-notice"><strong>{isExchangeWorkspace ? "Exchange fulfilment" : "Online returns"}</strong><span>{isExchangeWorkspace ? "Approving an exchange never triggers a Razorpay refund. Arrange the replacement fulfilment after approval." : "Returns are verified before a Razorpay refund is issued."}</span></div>
+        {loading ? <div className="refund-request-empty">Loading {isExchangeWorkspace ? "exchange" : "refund"} requests…</div> : visibleRequests.length ? <div className="refund-request-list">{visibleRequests.map(renderOnlineRequest)}</div> : <div className="refund-request-empty"><strong>No {isExchangeWorkspace ? "exchange" : "refund"} requests yet</strong><span>Requests from delivered customer orders will appear here.</span></div>}
       </>}
+      {exchangeApprovalRequest && (
+        <div className="product-modal-backdrop exchange-approval-backdrop" onClick={closeExchangeApproval}>
+          <section
+            className="product-detail-card exchange-approval-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="exchange-approval-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              className="product-modal-close"
+              type="button"
+              onClick={closeExchangeApproval}
+              disabled={busyId === exchangeApprovalRequest.id}
+              aria-label="Close exchange approval"
+            >
+              ×
+            </button>
+            <div className="product-detail-copy">
+              <p className="eyebrow">EXCHANGE APPROVAL</p>
+              <h3 id="exchange-approval-title">Confirm replacement details</h3>
+              <p className="exchange-approval-intro">Check or update the recipient details before approving this exchange. These changes apply only to the replacement fulfilment and do not alter the original order.</p>
+              <div className="exchange-approval-reference">
+                <span><small>Exchange request</small><strong>{exchangeApprovalRequest.id}</strong></span>
+                <span><small>Original order</small><strong>{exchangeApprovalRequest.orderId}</strong></span>
+                <span><small>Customer reason</small><strong>{exchangeApprovalRequest.reason}</strong></span>
+              </div>
+              {exchangeApprovalRequest.exchangeDetails?.replacement && <p className="exchange-approval-replacement">Requested replacement: <strong>{[exchangeApprovalRequest.exchangeDetails.replacement.productName, exchangeApprovalRequest.exchangeDetails.replacement.variantName, exchangeApprovalRequest.exchangeDetails.replacement.size ? `Size ${exchangeApprovalRequest.exchangeDetails.replacement.size}` : ""].filter(Boolean).join(" · ")}</strong></p>}
+              <form
+                className="exchange-approval-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void approveExchange();
+                }}
+              >
+                <label>
+                  Recipient name <span>*</span>
+                  <input value={exchangeDeliveryDraft.recipientName} onChange={(event) => setExchangeDeliveryDraft((current) => ({ ...current, recipientName: event.target.value }))} autoComplete="name" />
+                </label>
+                <label>
+                  Mobile number <span>*</span>
+                  <input value={exchangeDeliveryDraft.phone} onChange={(event) => setExchangeDeliveryDraft((current) => ({ ...current, phone: event.target.value }))} autoComplete="tel" inputMode="tel" />
+                </label>
+                <label>
+                  Email address
+                  <input value={exchangeDeliveryDraft.email} onChange={(event) => setExchangeDeliveryDraft((current) => ({ ...current, email: event.target.value }))} autoComplete="email" type="email" />
+                </label>
+                <label className="exchange-approval-wide">
+                  Replacement delivery address
+                  <textarea value={exchangeDeliveryDraft.address} onChange={(event) => setExchangeDeliveryDraft((current) => ({ ...current, address: event.target.value }))} rows={3} />
+                </label>
+                <label className="exchange-approval-wide">
+                  Fulfilment notes
+                  <textarea value={exchangeDeliveryDraft.notes} onChange={(event) => setExchangeDeliveryDraft((current) => ({ ...current, notes: event.target.value }))} placeholder="Optional instructions for pickup or replacement delivery" rows={2} />
+                </label>
+                {exchangeApprovalError && <p className="exchange-approval-error" role="alert">{exchangeApprovalError}</p>}
+                <div className="product-detail-actions exchange-approval-actions">
+                  <button className="module-secondary" type="button" disabled={busyId === exchangeApprovalRequest.id} onClick={closeExchangeApproval}>Cancel</button>
+                  <button className="module-primary" type="submit" disabled={busyId === exchangeApprovalRequest.id}>{busyId === exchangeApprovalRequest.id ? "Approving…" : "Approve exchange"}</button>
+                </div>
+              </form>
+            </div>
+          </section>
+        </div>
+      )}
+      {exchangeShipmentRequest && (
+        <div className="product-modal-backdrop exchange-approval-backdrop" onClick={closeExchangeShipment}>
+          <section
+            className="product-detail-card exchange-approval-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="exchange-shipment-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button className="product-modal-close" type="button" onClick={closeExchangeShipment} disabled={busyId === exchangeShipmentRequest.id} aria-label="Close replacement shipment">
+              ×
+            </button>
+            <div className="product-detail-copy">
+              <p className="eyebrow">DELHIVERY REPLACEMENT</p>
+              <h3 id="exchange-shipment-title">Create replacement shipment</h3>
+              <p className="exchange-approval-intro">This creates a separate Delhivery AWB for the replacement. Its live courier status will automatically complete the exchange when Delhivery marks it delivered.</p>
+              <div className="exchange-approval-reference">
+                <span><small>Exchange request</small><strong>{exchangeShipmentRequest.id}</strong></span>
+                <span><small>Original order</small><strong>{exchangeShipmentRequest.orderId}</strong></span>
+                <span><small>Replacement</small><strong>{exchangeShipmentRequest.exchangeDetails?.replacement?.size ? `Size ${exchangeShipmentRequest.exchangeDetails.replacement.size}` : exchangeShipmentRequest.exchangeDetails?.replacement?.productName || "To be confirmed"}</strong></span>
+              </div>
+              <form className="exchange-approval-form" onSubmit={(event) => { event.preventDefault(); void createExchangeShipment(); }}>
+                <label>
+                  Packed parcel weight <span>*</span>
+                  <input type="number" min="500" max="30000" step="1" inputMode="numeric" value={exchangeShipmentDraft.weightGrams} onChange={(event) => setExchangeShipmentDraft((current) => ({ ...current, weightGrams: event.target.value }))} />
+                </label>
+                <label>
+                  Delhivery pickup location <span>*</span>
+                  <select value={exchangeShipmentDraft.pickupLocation} onChange={(event) => setExchangeShipmentDraft((current) => ({ ...current, pickupLocation: event.target.value }))} disabled={exchangePickupLoading}>
+                    <option value="">{exchangePickupLoading ? "Loading locations…" : "Select pickup location"}</option>
+                    {exchangePickupLocations.map((location) => <option key={location} value={location}>{location}</option>)}
+                  </select>
+                </label>
+                <label>
+                  Pickup time <span>*</span>
+                  <input type="time" step="60" value={exchangeShipmentDraft.pickupTime} onChange={(event) => setExchangeShipmentDraft((current) => ({ ...current, pickupTime: event.target.value }))} />
+                </label>
+                {exchangePickupConfigError && <p className="exchange-approval-error" role="alert">{exchangePickupConfigError}</p>}
+                {exchangeShipmentError && <p className="exchange-approval-error" role="alert">{exchangeShipmentError}</p>}
+                <div className="product-detail-actions exchange-approval-actions">
+                  <button className="module-secondary" type="button" disabled={busyId === exchangeShipmentRequest.id} onClick={closeExchangeShipment}>Cancel</button>
+                  <button className="module-primary" type="submit" disabled={busyId === exchangeShipmentRequest.id || exchangePickupLoading || Boolean(exchangePickupConfigError)}>{busyId === exchangeShipmentRequest.id ? "Creating…" : "Create Delhivery shipment"}</button>
+                </div>
+              </form>
+            </div>
+          </section>
+        </div>
+      )}
     </section>
   );
 }
 
 function OrdersWorkspace({
   onNotify,
+  searchQuery = "",
 }: {
   onNotify: (message: string) => void;
+  searchQuery?: string;
 }) {
   const [orders, setOrders] = useState<OrderRecord[]>(adminOrders);
   const [filter, setFilter] = useState<OrderDateFilter>("this-month");
@@ -7220,7 +8736,7 @@ function OrdersWorkspace({
     let active = true;
     const loadRefundHistory = async () => {
       const remote = await fetchStoreSetting("refundRequests");
-      const stored = remote.value || window.localStorage.getItem("fanzzy-refund-requests");
+      const stored = remote.value || browserLocalStorage.getItem("fanzzy-refund-requests");
       if (active) setRefundRequests(parseRefundRequests(stored));
     };
     const refresh = () => { void loadRefundHistory().catch(() => undefined); };
@@ -7266,14 +8782,14 @@ function OrdersWorkspace({
       const localOrders: OrderRecord[] = [];
       if (!isLocalTestPreview) {
         try {
-          const stored = window.localStorage.getItem("fanzzy-orders");
+          const stored = browserLocalStorage.getItem(dataCacheKey("fanzzy-orders"));
           const parsed = stored ? JSON.parse(stored) as OrderRecord[] : [];
           if (Array.isArray(parsed)) parsed.forEach((order) => {
             const normalized = normalizeOrderRecordForDisplay(order);
             if (normalized && !isDemoOrder(normalized) && hasConfirmedPayment(normalized)) localOrders.push(normalized);
           });
         } catch {
-          window.localStorage.removeItem("fanzzy-orders");
+          browserLocalStorage.removeItem(dataCacheKey("fanzzy-orders"));
         }
       }
       // Show locally cached orders only while the first live request is loading.
@@ -7292,7 +8808,7 @@ function OrdersWorkspace({
         const normalized = normalizeOrderRecordForDisplay(order);
         if (normalized && !isDemoOrder(normalized) && hasConfirmedPayment(normalized)) merged.set(normalized.id, normalized);
       });
-      localOrders.forEach((order) => { if (!merged.has(order.id)) merged.set(order.id, order); });
+      if (remote.error || remote.data === null) localOrders.forEach((order) => { if (!merged.has(order.id)) merged.set(order.id, order); });
       const nextOrders = Array.from(merged.values());
       setOrders((current) => orderListsEqual(current, nextOrders) ? current : nextOrders);
       const [catalog, variantsRemote] = await Promise.all([fetchCatalogProducts(), fetchStoreSetting("productVariants")]);
@@ -7397,7 +8913,7 @@ function OrdersWorkspace({
 
   const persistOrders = async (next: OrderRecord[]) => {
     setOrders(next);
-    window.localStorage.setItem("fanzzy-orders", JSON.stringify(next));
+    browserLocalStorage.setItem(dataCacheKey("fanzzy-orders"), JSON.stringify(next));
     // Retain pending payments while an admin updates an order.
     const remote = await fetchStoreOrders<OrderRecord>();
     const allOrders = new Map<string, OrderRecord>();
@@ -7430,7 +8946,7 @@ function OrdersWorkspace({
         const orderDate = String(order.date || "").slice(0, 10);
         const matchesDate = orderDate >= from && orderDate <= to;
         const matchesStatus = statusFilter === "all" || orderListStatus(order) === statusFilter;
-        return matchesDate && matchesStatus;
+        return matchesDate && matchesStatus && matchesAdminOrderSearch(order, searchQuery);
       })
       // Keep a deterministic newest-first order so polling cannot reshuffle
       // same-day rows when the remote array arrives in a different order.
@@ -7440,7 +8956,7 @@ function OrdersWorkspace({
         const createdOrder = String(right.createdAt || "").localeCompare(String(left.createdAt || ""));
         return createdOrder || String(right.id || "").localeCompare(String(left.id || ""));
       });
-  }, [orders, filter, fromDate, statusFilter, toDate]);
+  }, [orders, filter, fromDate, searchQuery, statusFilter, toDate]);
 
   const formatOrderDate = (value: string) => {
     const date = new Date(`${String(value || "").slice(0, 10)}T00:00:00`);
@@ -7568,12 +9084,18 @@ function OrdersWorkspace({
   };
   const saveOrder = () => {
     if (!selectedOrder) return;
-    const updated = { ...selectedOrder, phone: phone.trim() };
+    const normalizedPhone = sanitizePhoneInput(phone);
+    if (normalizedPhone && !isValidPhoneNumber(normalizedPhone)) {
+      onNotify("Enter a valid customer WhatsApp number with 7 to 15 digits");
+      return false;
+    }
+    const updated = { ...selectedOrder, phone: normalizedPhone };
     persistOrders(
       orders.map((order) => (order.id === updated.id ? updated : order)),
     );
     setSelectedOrder(null);
     onNotify(`${updated.id} saved`);
+    return true;
   };
   const updateOrderStatus = (status: OrderStatus) => {
     if (!selectedOrder) return;
@@ -7586,12 +9108,12 @@ function OrdersWorkspace({
   };
   const sendWhatsApp = () => {
     if (!selectedOrder) return;
-    const digits = phone.replace(/\D/g, "");
-    if (!digits) {
-      onNotify("Add the customer's WhatsApp number first");
+    if (!isValidPhoneNumber(phone)) {
+      onNotify("Enter a valid customer WhatsApp number before sending");
       return;
     }
-    saveOrder();
+    const digits = phone.replace(/\D/g, "");
+    if (!saveOrder()) return;
     const message = `Hello ${selectedOrder.customerName}, this is fanZZy regarding order ${selectedOrder.id}. Current status: ${selectedOrder.status}. Order total: ${selectedOrder.total}.`;
     window.open(
       `https://wa.me/${digits}?text=${encodeURIComponent(message)}`,
@@ -7733,7 +9255,7 @@ function OrdersWorkspace({
         ))}
       </div>
       {filteredOrders.length === 0 && (
-        <p className="empty-filter">No orders found for these dates.</p>
+        <p className="empty-filter" role="status">{searchQuery.trim() ? "No orders match your search and selected filters." : "No orders found for these dates."}</p>
       )}
       {selectedOrder && (
         <div
@@ -7894,7 +9416,10 @@ function OrdersWorkspace({
                 <input
                   type="tel"
                   value={phone}
-                  onChange={(event) => setPhone(event.target.value)}
+                  inputMode="tel"
+                  autoComplete="tel"
+                  aria-invalid={phone.length > 0 && !isValidPhoneNumber(phone)}
+                  onChange={(event) => setPhone(sanitizePhoneInput(event.target.value))}
                   placeholder="e.g. +91 98765 43210"
                 />
               </label>
@@ -7937,9 +9462,11 @@ function OrdersWorkspace({
 function OrdersRecoveryWorkspace({
   onNotify,
   onRetry,
+  searchQuery = "",
 }: {
   onNotify: (message: string) => void;
   onRetry: () => void;
+  searchQuery?: string;
 }) {
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -7965,6 +9492,8 @@ function OrdersRecoveryWorkspace({
     return () => { active = false; };
   }, []);
 
+  const visibleOrders = orders.filter((order) => matchesAdminOrderSearch(order, searchQuery));
+
   return (
     <section className="panel module-workspace orders-workspace">
       <div className="module-workspace-head">
@@ -7981,8 +9510,8 @@ function OrdersRecoveryWorkspace({
         <span>{error || "The detailed Orders view hit a display problem, so this safe list was opened instead."}</span>
         <button className="module-secondary" type="button" onClick={() => onNotify("Use Retry full workspace to return to the detailed order controls")}>About this view</button>
       </div>
-      {loading ? <p className="empty-filter">Loading orders…</p> : orders.length ? <div className="order-list orders-recovery-list">
-        {orders.map((order) => <div key={order.id}>
+      {loading ? <p className="empty-filter">Loading orders…</p> : visibleOrders.length ? <div className="order-list orders-recovery-list">
+        {visibleOrders.map((order) => <div key={order.id}>
            <span>
              <strong>{order.id}</strong>
              <small>{order.date} · {order.customerName}</small>
@@ -7993,7 +9522,7 @@ function OrdersRecoveryWorkspace({
           <i className={`status-pill ${orderListStatus(order).toLowerCase().replaceAll(" ", "-")}`}>{orderListStatus(order)}</i>
           <b>{order.total}</b>
         </div>)}
-      </div> : <p className="empty-filter">No confirmed orders found.</p>}
+      </div> : <p className="empty-filter" role="status">{searchQuery.trim() ? "No orders match your search." : "No confirmed orders found."}</p>}
     </section>
   );
 }
@@ -8013,7 +9542,7 @@ function HubWorkspace({
     const loadHubs = async () => {
       const remote = await fetchStoreSetting("pickupHubs");
       const remoteHubs = remote.value ? parseAdminPickupHubs(remote.value) : [];
-      const localHubs = parseAdminPickupHubs(window.localStorage.getItem("fanzzy-pickup-hubs"));
+      const localHubs = parseAdminPickupHubs(browserLocalStorage.getItem("fanzzy-pickup-hubs"));
       const storedHubs = remoteHubs.length ? remoteHubs : localHubs;
       if (active && storedHubs.length) setHubs(storedHubs);
     };
@@ -8025,7 +9554,7 @@ function HubWorkspace({
 
   const persistHubs = async (next: PickupHub[]) => {
     const remoteError = await saveStoreSetting("pickupHubs", JSON.stringify(next));
-    window.localStorage.setItem("fanzzy-pickup-hubs", JSON.stringify(next));
+    browserLocalStorage.setItem("fanzzy-pickup-hubs", JSON.stringify(next));
     window.dispatchEvent(new Event("fanzzy-pickup-hubs-updated"));
     onNotify(remoteError ? "Hubs saved locally; Supabase needs its tables" : "Pickup hubs updated on storefront");
   };
@@ -8117,7 +9646,7 @@ function DeliveryChargeWorkspace({
     const loadDeliveryCharge = async () => {
       const remote = await fetchStoreSetting("deliveryCharge");
       const stored =
-        remote.value || window.localStorage.getItem("fanzzy-delivery-charge");
+        remote.value || browserLocalStorage.getItem("fanzzy-delivery-charge");
       if (!stored) return;
       try {
         const parsed = JSON.parse(stored) as {
@@ -8139,7 +9668,7 @@ function DeliveryChargeWorkspace({
           setFreeAbove(String(Number.isFinite(parsed.freeAbove) ? parsed.freeAbove : 999));
         }
       } catch {
-        window.localStorage.removeItem("fanzzy-delivery-charge");
+        browserLocalStorage.removeItem("fanzzy-delivery-charge");
       }
     };
     void loadDeliveryCharge();
@@ -8153,7 +9682,7 @@ function DeliveryChargeWorkspace({
     const nextFreeAbove = Math.max(0, Number(freeAbove) || 0);
     const value = JSON.stringify({ enabled, amount: nextAmount, freeAboveEnabled, freeAbove: nextFreeAbove });
     const remoteError = await saveStoreSetting("deliveryCharge", value);
-    window.localStorage.setItem("fanzzy-delivery-charge", value);
+    browserLocalStorage.setItem("fanzzy-delivery-charge", value);
     window.dispatchEvent(new Event("fanzzy-delivery-charge-updated"));
     onNotify(
       remoteError
@@ -8264,7 +9793,7 @@ function HomepageWorkspace({
       const remoteDuration = await fetchStoreSetting("heroSlideDuration");
       const storedDuration =
         remoteDuration.value ||
-        window.localStorage.getItem("fanzzy-hero-slide-duration");
+        browserLocalStorage.getItem("fanzzy-hero-slide-duration");
       if (active && storedDuration) {
         const parsedDuration = Number(storedDuration);
         if (Number.isFinite(parsedDuration))
@@ -8272,7 +9801,7 @@ function HomepageWorkspace({
       }
       const remoteSlides = await fetchStoreSetting("heroSlides");
       const storedSlides =
-        remoteSlides.value || window.localStorage.getItem("fanzzy-hero-slides");
+        remoteSlides.value || browserLocalStorage.getItem("fanzzy-hero-slides");
       if (storedSlides) {
         try {
           const parsed = JSON.parse(storedSlides);
@@ -8288,12 +9817,12 @@ function HomepageWorkspace({
             return;
           }
         } catch {
-          window.localStorage.removeItem("fanzzy-hero-slides");
+          browserLocalStorage.removeItem("fanzzy-hero-slides");
         }
       }
       const legacy = await fetchStoreSetting("heroImage");
       const storedLegacy =
-        legacy.value || window.localStorage.getItem("fanzzy-hero-image");
+        legacy.value || browserLocalStorage.getItem("fanzzy-hero-image");
       if (active && storedLegacy) {
         const next = [storedLegacy, ...defaultHeroSlides.slice(1)];
         setHeroImages(next);
@@ -8379,12 +9908,12 @@ function HomepageWorkspace({
       "heroSlideDuration",
       String(nextDuration),
     );
-    window.localStorage.setItem(
+    browserLocalStorage.setItem(
       "fanzzy-hero-slides",
       JSON.stringify(nextImages),
     );
-    window.localStorage.setItem("fanzzy-hero-image", activeImages[0]);
-    window.localStorage.setItem(
+    browserLocalStorage.setItem("fanzzy-hero-image", activeImages[0]);
+    browserLocalStorage.setItem(
       "fanzzy-hero-slide-duration",
       String(nextDuration),
     );
@@ -8595,12 +10124,12 @@ const updateLocalProductCategories = (
   previousSection: CategorySection,
   nextSection: CategorySection,
 ) => {
-  const stored = window.localStorage.getItem("fanzzy-products");
+  const stored = browserLocalStorage.getItem(dataCacheKey("fanzzy-products"));
   if (!stored) return;
   try {
     const parsed = JSON.parse(stored) as Array<{ category?: unknown }>;
     if (!Array.isArray(parsed)) return;
-    window.localStorage.setItem("fanzzy-products", JSON.stringify(parsed.map((product) => ({
+    browserLocalStorage.setItem(dataCacheKey("fanzzy-products"), JSON.stringify(parsed.map((product) => ({
       ...product,
       category: typeof product.category === "string"
         ? renamedProductCategory(product.category, previousName, nextName, previousSection, nextSection)
@@ -8654,7 +10183,7 @@ function CategoryWorkspace({
       if (active) setCategoryProducts(fanzzyProducts);
       let localCategories: AdminCategory[] = [];
       let sharedCategories: AdminCategory[] = [];
-      const stored = window.localStorage.getItem("fanzzy-categories");
+      const stored = browserLocalStorage.getItem("fanzzy-categories");
       if (stored) {
         try {
           const parsed = JSON.parse(stored) as Array<Partial<AdminCategory>>;
@@ -8670,7 +10199,7 @@ function CategoryWorkspace({
               .filter((category) => !isVendorOnlyCategory(category));
           }
         } catch {
-          window.localStorage.removeItem("fanzzy-categories");
+          browserLocalStorage.removeItem("fanzzy-categories");
         }
       }
       if (shared.value) {
@@ -8743,6 +10272,7 @@ function CategoryWorkspace({
   };
   const saveCategory = async () => {
     if (!name.trim()) return onNotify("Category name is required");
+    if (!isCategoryNameAvailable(categories, name)) return onNotify(`A category named ${name.trim()} already exists. Use Edit to update it.`);
     let nextImage = categoryImage;
     let imageSavedLocally = false;
     if (categoryFile) {
@@ -8779,11 +10309,6 @@ function CategoryWorkspace({
           : `${category.name} category added`,
     );
   };
-  const openCategory = (category: AdminCategory) => {
-    setSelectedCategory(category);
-    setIsEditing(false);
-    onNotify(`${category.name} category selected`);
-  };
   const startEditingCategory = (category: AdminCategory) => {
     setSelectedCategory(category);
     setEditName(category.name);
@@ -8799,6 +10324,7 @@ function CategoryWorkspace({
   const saveCategoryEdit = async () => {
     if (!selectedCategory || !editName.trim())
       return onNotify("Category name is required");
+    if (!isCategoryNameAvailable(categories, editName, selectedCategory)) return onNotify(`A category named ${editName.trim()} already exists. Use Edit to update it.`);
     let nextImage = editImage;
     let imageSavedLocally = false;
     if (editImageFile) {
@@ -8846,6 +10372,8 @@ function CategoryWorkspace({
     );
   };
   const deleteCategory = async (category: AdminCategory) => {
+    const productCount = getCategoryPieceCount(category);
+    if (productCount > 0) return onNotify(`Cannot delete ${category.name} while ${productCount} product${productCount === 1 ? "" : "s"} use it. Move those products first.`);
     if (!window.confirm(`Delete ${category.name}?`)) return;
     const remoteError = await removeCatalogCategory(category.name);
     const nextCategories = categories.filter((item) => item.name !== category.name);
@@ -8889,14 +10417,6 @@ function CategoryWorkspace({
           <p className="eyebrow">CATALOG</p>
           <h2>Categories</h2>
           <p>Keep collections easy to browse with clear category structure.</p>
-        </div>
-        <div className="module-actions">
-          <button
-            className="module-secondary"
-            onClick={() => onNotify("Category reorder mode opened")}
-          >
-            Reorder ↗
-          </button>
         </div>
       </div>
       {isAdding && (
@@ -9001,25 +10521,14 @@ function CategoryWorkspace({
                     key={`${category.name}-${index}`}
                     className={`category-list-row ${selectedCategory?.name === category.name ? "selected" : ""}`}
                   >
-                    <button
-                      className="category-list-main"
-                      onClick={() => openCategory(category)}
-                    >
+                    <div className="category-list-main">
                       <span className="module-row-number">
                         {String(index + 1).padStart(2, "0")}
                       </span>
                       <strong>{category.name}</strong>
                       <small>{getCategoryPieceCount(category)} pieces</small>
-                      <b>↗</b>
-                    </button>
+                    </div>
                     <div className="product-row-actions">
-                      <button
-                        onClick={() => openCategory(category)}
-                        aria-label={`View ${category.name}`}
-                        title="View category"
-                      >
-                        <Eye size={15} strokeWidth={1.8} aria-hidden="true" />
-                      </button>
                       <button
                         onClick={() => startEditingCategory(category)}
                         aria-label={`Edit ${category.name}`}
@@ -9100,45 +10609,13 @@ function CategoryWorkspace({
           </div>
         </div>
       )}
-      {selectedCategory && !isEditing && (
-        <div className="product-detail-card category-detail-card">
-          <div className="product-detail-image">
-            <img
-              src={
-                selectedCategory.image ||
-                defaultCategoryImages[selectedCategory.name] ||
-                ""
-              }
-              alt={`${selectedCategory.name} category card`}
-            />
-          </div>
-          <div className="product-detail-copy">
-            <p className="eyebrow">CATEGORY DETAILS</p>
-            <h3>{selectedCategory.name}</h3>
-            <p className="product-detail-meta">{selectedCategory.section === "luxury" ? "Luxury category" : "Normal category"}</p>
-            <div className="product-detail-actions">
-              <button
-                className="module-primary"
-                onClick={() => startEditingCategory(selectedCategory)}
-              >
-                Edit category
-              </button>
-              <button
-                className="module-secondary"
-                onClick={() => setSelectedCategory(null)}
-              >
-                Close
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </section>
   );
 }
 
 class OrdersWorkspaceBoundary extends Component<{
   onNotify: (message: string) => void;
+  searchQuery?: string;
 }, {
   hasError: boolean;
 }> {
@@ -9154,9 +10631,9 @@ class OrdersWorkspaceBoundary extends Component<{
 
   render() {
     if (this.state.hasError) {
-      return <OrdersRecoveryWorkspace onNotify={this.props.onNotify} onRetry={() => this.setState({ hasError: false })} />;
+      return <OrdersRecoveryWorkspace onNotify={this.props.onNotify} onRetry={() => this.setState({ hasError: false })} searchQuery={this.props.searchQuery} />;
     }
-    return <OrdersWorkspace onNotify={this.props.onNotify} />;
+    return <OrdersWorkspace onNotify={this.props.onNotify} searchQuery={this.props.searchQuery} />;
   }
 }
 
@@ -9179,48 +10656,326 @@ type PosCartSelection = {
   variantName?: string;
   size?: string;
 };
+type PosHeldBill = {
+  id: string;
+  heldAt: string;
+  cart: Record<string, { selection: PosCartSelection; quantity: number }>;
+  customerName: string;
+  customerPhone: string;
+  discountValue: string;
+  posCouponCode: string;
+  total: number;
+  cartUnits: number;
+  posExchange?: PosExchangeReceipt;
+};
+type PosRefundRecord = {
+  id: string;
+  orderId: string;
+  customerName: string;
+  amount: number;
+  paymentMethod: PosPaymentMethod;
+  reason: string;
+  createdAt: string;
+};
 
-function PosWorkspace({
+const posHeldBillsStorageKey = "fanzzy-pos-held-bills";
+const posRefundsStorageKey = "fanzzy-pos-refunds";
+const posSalesStorageKey = dataCacheKey("fanzzy-pos-sales");
+const readPosHeldBills = (): PosHeldBill[] => {
+  if (typeof window === "undefined") return [];
+  try {
+    const parsed = JSON.parse(browserLocalStorage.getItem(posHeldBillsStorageKey) || "[]");
+    return Array.isArray(parsed)
+      ? parsed.filter((bill): bill is PosHeldBill => Boolean(bill) && typeof bill.id === "string" && typeof bill.heldAt === "string" && Boolean(bill.cart) && typeof bill.cart === "object").slice(0, 50)
+      : [];
+  } catch {
+    return [];
+  }
+};
+const persistPosHeldBills = (bills: PosHeldBill[]) => {
+  if (typeof window === "undefined") return;
+  try {
+    browserLocalStorage.setItem(posHeldBillsStorageKey, JSON.stringify(bills));
+  } catch {
+    // The counter remains usable when browser storage is unavailable.
+  }
+};
+const readPosSales = (): OrderRecord[] => {
+  if (typeof window === "undefined") return [];
+  try {
+    const parsed = JSON.parse(browserLocalStorage.getItem(posSalesStorageKey) || "[]");
+    return Array.isArray(parsed)
+      ? parsed.map(normalizeOrderRecordForDisplay).filter((order): order is OrderRecord => Boolean(order && isRecordedPosSale(order))).slice(0, 100)
+      : [];
+  } catch {
+    return [];
+  }
+};
+const persistPosSales = async (orders: OrderRecord[]) => {
+  if (typeof window === "undefined") return;
+  try {
+    browserLocalStorage.setItem(posSalesStorageKey, JSON.stringify(orders.slice(0, 100)));
+    await flushBrowserStorage();
+  } catch {
+    // The shared order store remains the source of truth when browser storage is unavailable.
+  }
+};
+const readPosRefundRecords = (value: string | null | undefined): PosRefundRecord[] => {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.flatMap((record): PosRefundRecord[] => {
+        if (!record || typeof record !== "object") return [];
+        const candidate = record as Partial<PosRefundRecord>;
+        const amount = Number(candidate.amount);
+        return typeof candidate.id === "string" && typeof candidate.orderId === "string" && typeof candidate.createdAt === "string" &&
+          (candidate.paymentMethod === "Cash" || candidate.paymentMethod === "UPI" || candidate.paymentMethod === "Card") &&
+          Number.isFinite(amount) && amount > 0
+          ? [{
+              id: candidate.id,
+              orderId: candidate.orderId,
+              customerName: typeof candidate.customerName === "string" ? candidate.customerName : "Walk-in customer",
+              amount,
+              paymentMethod: candidate.paymentMethod,
+              reason: typeof candidate.reason === "string" ? candidate.reason : "Customer refund",
+              createdAt: candidate.createdAt,
+            }]
+          : [];
+      }).slice(0, 200)
+      : [];
+  } catch {
+    return [];
+  }
+};
+
+export function PosWorkspace({
   onNotify,
   request = 0,
 }: {
-  onNotify: (message: string) => void;
+  onNotify: (message: string, durationMs?: number) => void;
   request?: number;
 }) {
+  const readOnlyPos = process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test" && process.env.NEXT_PUBLIC_FANZZY_DATA_MODE === "live-read-only";
+  const posProductPlaceholderImage = `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/fanzzy-mark.png`;
+  const handlePosProductImageError = (event: React.SyntheticEvent<HTMLImageElement>) => {
+    const image = event.currentTarget;
+    if (image.getAttribute("src") !== posProductPlaceholderImage) {
+      image.classList.add("is-placeholder");
+      image.setAttribute("src", posProductPlaceholderImage);
+    }
+  };
   const [products, setProducts] = useState<AdminProduct[]>([]);
   const [loading, setLoading] = useState(true);
   const [inputValue, setInputValue] = useState("");
   const [productSearch, setProductSearch] = useState("");
+  const [posCategoryFilter, setPosCategoryFilter] = useState("All");
   const [cart, setCart] = useState<Record<string, { selection: PosCartSelection; quantity: number }>>({});
   const [lastProduct, setLastProduct] = useState<AdminProduct | null>(null);
   const [variantPickerProduct, setVariantPickerProduct] = useState<AdminProduct | null>(null);
   const [error, setError] = useState("");
   const [customerName, setCustomerName] = useState("");
+  const [customerNameRequired, setCustomerNameRequired] = useState(false);
   const [customerPhone, setCustomerPhone] = useState("");
+  const [customerPhoneInvalid, setCustomerPhoneInvalid] = useState(false);
   const [discountValue, setDiscountValue] = useState("");
   const [posPromotions, setPosPromotions] = useState<SalesPromotion[]>([]);
+  const [posAgents, setPosAgents] = useState<CatalogAgent[]>([]);
+  const [posMarketingRecords, setPosMarketingRecords] = useState<MarketingRecord[]>([]);
   const [posCouponCode, setPosCouponCode] = useState("");
+  const [posCouponApplied, setPosCouponApplied] = useState(false);
   const [posPromotionTime, setPosPromotionTime] = useState(() => new Date());
   const [purchaseHistory, setPurchaseHistory] = useState<string[]>([]);
   const [historyAvailable, setHistoryAvailable] = useState(false);
-  const [lockedPosPromotion, setLockedPosPromotion] = useState<ReturnType<typeof evaluateSalesPromotions> | null>(null);
+  const [paymentPanelOpen, setPaymentPanelOpen] = useState(false);
+  const [localBillPreviewOpen, setLocalBillPreviewOpen] = useState(false);
+  const [localCartBarDismissed, setLocalCartBarDismissed] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<PosPaymentMethod>("Cash");
+  const [paymentMethodChosen, setPaymentMethodChosen] = useState(false);
+  const [roundOffOverride, setRoundOffOverride] = useState<boolean | null>(null);
+  const [splitCashAmount, setSplitCashAmount] = useState("");
+  const [splitUpiAmount, setSplitUpiAmount] = useState("");
   const [checkoutBusy, setCheckoutBusy] = useState(false);
+  const checkoutBusyRef = useRef(false);
   const [lastSale, setLastSale] = useState<OrderRecord | null>(null);
-  const [posQr, setPosQr] = useState<PosQrState>({ status: "idle" });
-  const [posQrRefresh, setPosQrRefresh] = useState(0);
-  const posQrRef = useRef<PosQrState>({ status: "idle" });
-  const posQrRequestRef = useRef(0);
+  const [heldBills, setHeldBills] = useState<PosHeldBill[]>([]);
+  const [draftsOpen, setDraftsOpen] = useState(false);
+  const [viewedDraft, setViewedDraft] = useState<PosHeldBill | null>(null);
+  const [refundDialogOpen, setRefundDialogOpen] = useState(false);
+  const [refundOrders, setRefundOrders] = useState<OrderRecord[]>([]);
+  const [refundOrdersLoading, setRefundOrdersLoading] = useState(false);
+  const [saleHistoryOpen, setSaleHistoryOpen] = useState(false);
+  const [saleHistorySection, setSaleHistorySection] = useState<"Sales" | "Returns" | "Drafts">("Sales");
+  const [posSales, setPosSales] = useState<OrderRecord[]>([]);
+  const [posRefundHistory, setPosRefundHistory] = useState<PosRefundRecord[]>([]);
+  const [posReturnHistory, setPosReturnHistory] = useState<WalkInReturnRecord[]>([]);
+  const [posSalesLoading, setPosSalesLoading] = useState(false);
+  const [viewedPosSale, setViewedPosSale] = useState<OrderRecord | null>(null);
+  const [saleHistoryFilter, setSaleHistoryFilter] = useState("");
+  const [saleHistoryDateFrom, setSaleHistoryDateFrom] = useState("");
+  const [saleHistoryDateTo, setSaleHistoryDateTo] = useState("");
+  const [returnHistoryFilter, setReturnHistoryFilter] = useState("");
+  const [returnHistoryDateFrom, setReturnHistoryDateFrom] = useState("");
+  const [returnHistoryDateTo, setReturnHistoryDateTo] = useState("");
+  const [returnHistoryActionFilter, setReturnHistoryActionFilter] = useState<"All" | "Refund" | "Exchange" | "Replacement">("All");
+  const [refundOrderId, setRefundOrderId] = useState("");
+  const [refundSummary, setRefundSummary] = useState<ReturnOrderSummary | null>(null);
+  const [refundSelectedQuantities, setRefundSelectedQuantities] = useState<Record<string, string>>({});
+  const [refundBillFilter, setRefundBillFilter] = useState("");
+  const [refundBillSearchOpen, setRefundBillSearchOpen] = useState(false);
+  const [refundBillDateFrom, setRefundBillDateFrom] = useState("");
+  const [refundBillDateTo, setRefundBillDateTo] = useState("");
+  const [refundProductFilter, setRefundProductFilter] = useState("");
+  const [refundMode, setRefundMode] = useState<"Refund" | "Exchange" | "Replacement">("Refund");
+  const [exchangeProductFilter, setExchangeProductFilter] = useState("");
+  const [exchangeProduct, setExchangeProduct] = useState<AdminProduct | null>(null);
+  const [exchangeCart, setExchangeCart] = useState<Record<string, { selection: PosCartSelection; quantity: number }>>({});
+  const [posExchangeReceipt, setPosExchangeReceipt] = useState<PosExchangeReceipt | null>(null);
+  const [refundMethod, setRefundMethod] = useState<PosPaymentMethod | "">("");
+  const [refundReason, setRefundReason] = useState("");
+  const [refundDescription, setRefundDescription] = useState("");
+  const [refundDamaged, setRefundDamaged] = useState(false);
+  const [refundSettlementStatus, setRefundSettlementStatus] = useState<"Pending" | "Completed">("Completed");
+  const [refundReference, setRefundReference] = useState("");
+  const [refundDialogError, setRefundDialogError] = useState("");
+  const [refundSaving, setRefundSaving] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const customerNameInputRef = useRef<HTMLInputElement>(null);
+  const customerPhoneInputRef = useRef<HTMLInputElement>(null);
   const lookupProductRef = useRef<(value: string) => void>(() => undefined);
   const lastAutoLookupRef = useRef("");
+  const saveHeldBills = useCallback((nextBills: PosHeldBill[]) => {
+    if (readOnlyPos) return;
+    setHeldBills(nextBills);
+    persistPosHeldBills(nextBills);
+  }, []);
+
+  useEffect(() => {
+    const syncHeldBills = () => setHeldBills(readPosHeldBills());
+    syncHeldBills();
+    window.addEventListener("storage", syncHeldBills);
+    return () => window.removeEventListener("storage", syncHeldBills);
+  }, []);
+
+  const loadRefundOrders = useCallback(async () => {
+    setRefundOrdersLoading(true);
+    try {
+      // POS history is backed up in IndexedDB.  Wait for it alongside the
+      // server request so a temporarily unavailable database cannot make the
+      // history look empty (or let a subsequent POS save replace the cache).
+      const [remote] = await Promise.all([
+        fetchStoreOrders<OrderRecord>(),
+        prepareBrowserStorage(),
+      ]);
+      let localOrders: OrderRecord[] = [];
+      try {
+        const parsed = JSON.parse(browserLocalStorage.getItem(dataCacheKey("fanzzy-orders")) || "[]");
+        if (Array.isArray(parsed)) localOrders = parsed as OrderRecord[];
+      } catch {
+        localOrders = [];
+      }
+      const uniqueOrders = new Map<string, OrderRecord>();
+      authoritativeRecords(remote, [...localOrders, ...readPosSales()]).forEach((order) => {
+        if (!order?.id) return;
+        const current = uniqueOrders.get(order.id);
+        uniqueOrders.set(order.id, current ? { ...current, ...order } : order);
+      });
+      setRefundOrders(Array.from(uniqueOrders.values()).filter((order) => isRecordedPosSale(order) && order.status !== "Cancelled").sort((left, right) => Date.parse(right.createdAt || right.date || "") - Date.parse(left.createdAt || left.date || "")));
+    } finally {
+      setRefundOrdersLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadRefundOrders();
+    const refresh = () => { void loadRefundOrders(); };
+    window.addEventListener("fanzzy-orders-updated", refresh);
+    window.addEventListener("storage", refresh);
+    return () => {
+      window.removeEventListener("fanzzy-orders-updated", refresh);
+      window.removeEventListener("storage", refresh);
+    };
+  }, [loadRefundOrders]);
+
+  const loadPosSales = useCallback(async () => {
+    setPosSalesLoading(true);
+    try {
+      // Read the durable POS backup before building the visible history. This
+      // keeps existing sales available while the local database reconnects.
+      const [remote, , refundResponse, returnsRemote] = await Promise.all([
+        fetchStoreOrders<OrderRecord>(),
+        prepareBrowserStorage(),
+        adminApiFetch("/admin/pos-refunds").catch(() => null),
+        fetchStoreSetting("walkInReturns"),
+      ]);
+      let localOrders: OrderRecord[] = [];
+      try {
+        const parsed = JSON.parse(browserLocalStorage.getItem(dataCacheKey("fanzzy-orders")) || "[]");
+        if (Array.isArray(parsed)) localOrders = parsed as OrderRecord[];
+      } catch {
+        localOrders = [];
+      }
+      const uniqueOrders = new Map<string, OrderRecord>();
+      authoritativeRecords(remote, [...localOrders, ...readPosSales()]).forEach((order) => {
+        if (!order?.id) return;
+        const current = uniqueOrders.get(order.id);
+        uniqueOrders.set(order.id, current ? { ...current, ...order } : order);
+      });
+      setPosSales(Array.from(uniqueOrders.values())
+        .filter((order) => isRecordedPosSale(order) && order.status !== "Cancelled")
+        .sort((left, right) => Date.parse(right.createdAt || right.date || "") - Date.parse(left.createdAt || left.date || "")));
+      const refundResult = refundResponse && typeof refundResponse.json === "function"
+        ? await refundResponse.json().catch(() => null) as { refunds?: unknown } | null
+        : null;
+      setPosRefundHistory(Array.isArray(refundResult?.refunds)
+        ? readPosRefundRecords(JSON.stringify(refundResult.refunds))
+        : readPosRefundRecords(browserLocalStorage.getItem(posRefundsStorageKey)));
+      try {
+        const parsed = JSON.parse(returnsRemote.value || browserLocalStorage.getItem("fanzzy-walk-in-returns") || "[]") as unknown;
+        setPosReturnHistory(Array.isArray(parsed) ? parsed as WalkInReturnRecord[] : []);
+      } catch {
+        setPosReturnHistory([]);
+      }
+    } finally {
+      setPosSalesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const refresh = () => { void loadPosSales(); };
+    void loadPosSales();
+    window.addEventListener("fanzzy-orders-updated", refresh);
+    window.addEventListener("fanzzy-pos-refunds-updated", refresh);
+    window.addEventListener("fanzzy-walk-in-returns-updated", refresh);
+    window.addEventListener("storage", refresh);
+    return () => {
+      window.removeEventListener("fanzzy-orders-updated", refresh);
+      window.removeEventListener("fanzzy-pos-refunds-updated", refresh);
+      window.removeEventListener("fanzzy-walk-in-returns-updated", refresh);
+      window.removeEventListener("storage", refresh);
+    };
+  }, [loadPosSales]);
 
   useEffect(() => {
     let alive = true;
     const load = async () => {
-      const [settings, orders] = await Promise.all([loadSalesPromotions(), fetchStoreOrders<OrderRecord>()]);
+      const [settings, orders, couponSettings] = await Promise.all([
+        loadSalesPromotions(),
+        fetchStoreOrders<OrderRecord>(),
+        fetchStoreSettings(["agents", "marketingRecords"] as const),
+      ]);
       if (!alive) return;
+      const parseCouponSettings = <T,>(value: string | null, storageKey: string) => {
+        try {
+          const parsed = JSON.parse(value || browserLocalStorage.getItem(storageKey) || "[]");
+          return Array.isArray(parsed) ? parsed as T[] : [];
+        } catch {
+          return [];
+        }
+      };
       setPosPromotions(settings.promotions);
+      setPosAgents(parseCouponSettings<CatalogAgent>(couponSettings.agents.value, "fanzzy-agents"));
+      setPosMarketingRecords(parseCouponSettings<MarketingRecord>(couponSettings.marketingRecords.value, "fanzzy-marketing-records"));
       setHistoryAvailable(!orders.error);
       setPurchaseHistory((orders.data || []).filter((order) => order.status !== "Cancelled" && (order.status === "Delivered" || order.paymentStatus === "paid" || order.paymentStatus === "cod_collected")).map((order) => order.phone || order.userPhone || ""));
     };
@@ -9228,10 +10983,14 @@ function PosWorkspace({
     const timer = window.setInterval(() => setPosPromotionTime(new Date()), 30000);
     const sync = () => { void load(); };
     const unsubscribe = subscribeToStoreSetting("salesPromotions", sync);
+    const unsubscribeAgents = subscribeToStoreSetting("agents", sync);
+    const unsubscribeMarketing = subscribeToStoreSetting("marketingRecords", sync);
     window.addEventListener("fanzzy-sales-promotions-updated", sync);
+    window.addEventListener("fanzzy-agents-updated", sync);
+    window.addEventListener("fanzzy-marketing-updated", sync);
     window.addEventListener("fanzzy-orders-updated", sync);
     window.addEventListener("storage", sync);
-    return () => { alive = false; window.clearInterval(timer); unsubscribe(); window.removeEventListener("fanzzy-sales-promotions-updated", sync); window.removeEventListener("fanzzy-orders-updated", sync); window.removeEventListener("storage", sync); };
+    return () => { alive = false; window.clearInterval(timer); unsubscribe(); unsubscribeAgents(); unsubscribeMarketing(); window.removeEventListener("fanzzy-sales-promotions-updated", sync); window.removeEventListener("fanzzy-agents-updated", sync); window.removeEventListener("fanzzy-marketing-updated", sync); window.removeEventListener("fanzzy-orders-updated", sync); window.removeEventListener("storage", sync); };
   }, []);
 
   useEffect(() => {
@@ -9266,7 +11025,7 @@ function PosWorkspace({
       const sizeStockMap = readSettingMap<Record<string, Record<string, number>>>(productSettings.productSizeStock.value, {});
       let localCatalog: PosCatalogSource[] = [];
       try {
-        const stored = JSON.parse(window.localStorage.getItem("fanzzy-products") || "[]");
+        const stored = JSON.parse(browserLocalStorage.getItem(dataCacheKey("fanzzy-products")) || "[]");
         if (Array.isArray(stored)) localCatalog = stored as PosCatalogSource[];
       } catch {
         localCatalog = [];
@@ -9368,12 +11127,13 @@ function PosWorkspace({
     const options = variantOptions(product);
     return options.length ? options.reduce((sum, option) => sum + option.stock, 0) : product.stock;
   };
+  const hasPosSalePrice = (selection: Pick<PosCartSelection, "price">) => parseMoney(selection.price) > 0;
   const addSelection = (selection: PosCartSelection, product: AdminProduct) => {
-    if (upiPaymentActive) {
-      setError("Switch away from UPI before changing this sale, or complete the confirmed payment.");
+    const currentQuantity = cart[selection.key]?.quantity || 0;
+    if (!hasPosSalePrice(selection)) {
+      setError(`${product.name} has no sale price. Set a selling price in Admin before adding it to the POS bill.`);
       return;
     }
-    const currentQuantity = cart[selection.key]?.quantity || 0;
     if (product.status === "Draft" || selection.stock <= 0) {
       setError(`${product.name} is out of stock and cannot be added.`);
       return;
@@ -9389,8 +11149,10 @@ function PosWorkspace({
     setLastProduct(product);
     setVariantPickerProduct(null);
     setLastSale(null);
+    setPaymentPanelOpen(false);
     setError("");
     setInputValue("");
+    setProductSearch("");
     lastAutoLookupRef.current = "";
     onNotify(`${product.name}${selection.variantName ? ` · ${selection.variantName}` : selection.size ? ` · Size ${selection.size}` : ""} added to POS cart`);
     window.requestAnimationFrame(() => inputRef.current?.focus());
@@ -9398,12 +11160,17 @@ function PosWorkspace({
   const closeVariantPicker = () => {
     setVariantPickerProduct(null);
     setInputValue("");
+    setProductSearch("");
     lastAutoLookupRef.current = "";
     window.requestAnimationFrame(() => inputRef.current?.focus());
   };
   const addProduct = (product: AdminProduct) => {
     const options = variantOptions(product);
     if (options.length) {
+      if (!options.some((option) => option.stock > 0 && hasPosSalePrice(option))) {
+        setError(`${product.name} has no available option with a sale price. Set a selling price in Admin before adding it to the POS bill.`);
+        return;
+      }
       setVariantPickerProduct(product);
       setInputValue("");
       lastAutoLookupRef.current = "";
@@ -9414,6 +11181,7 @@ function PosWorkspace({
   };
 
   const lookupProduct = (value: string) => {
+    if (readOnlyPos) { setProductSearch(value.trim()); return; }
     const rawValue = value.trim();
     if (!rawValue) {
       setError("Enter or scan a barcode first.");
@@ -9422,7 +11190,8 @@ function PosWorkspace({
     const normalized = normalizeBarcodeValue(rawValue);
     lastAutoLookupRef.current = normalized;
     const match = products.find((product) => normalizeBarcodeValue(product.barcode || "") === normalized)
-      || products.find((product) => normalizeBarcodeValue(product.sku) === normalized);
+      || products.find((product) => normalizeBarcodeValue(product.sku) === normalized)
+      || products.find((product) => normalizeBarcodeValue(product.name) === normalized);
     if (!match) {
       setError(`No product found for barcode “${rawValue}”.`);
       return;
@@ -9431,8 +11200,9 @@ function PosWorkspace({
   };
   const handleBarcodeInputChange = (value: string) => {
     setInputValue(value);
+    setProductSearch(value);
     const normalized = normalizeBarcodeValue(value);
-    if (loading || upiPaymentActive || !normalized || lastAutoLookupRef.current === normalized) return;
+    if (loading || !normalized || lastAutoLookupRef.current === normalized) return;
     const hasExactMatch = products.some((product) => normalizeBarcodeValue(product.barcode || "") === normalized)
       || products.some((product) => normalizeBarcodeValue(product.sku) === normalized);
     if (!hasExactMatch) return;
@@ -9457,120 +11227,158 @@ function PosWorkspace({
     const product = products.find((candidate) => candidate.sku === selection.sku);
     return product && quantity > 0 ? [{ product, selection, quantity }] : [];
   }), [cart, products]);
+  const hasCartItems = cartLines.length > 0;
+  const viewedDraftLines = useMemo(() => viewedDraft
+    ? Object.values(viewedDraft.cart).filter((line) => line.quantity > 0)
+    : [], [viewedDraft]);
+  const viewedDraftSubtotal = viewedDraftLines.reduce((sum, line) => sum + parseMoney(line.selection.price) * line.quantity, 0);
+  const viewedDraftDiscount = parseMoney(viewedDraft?.discountValue || "0");
   const cartUnits = cartLines.reduce((total, line) => total + line.quantity, 0);
   const subtotal = cartLines.reduce((total, line) => total + parseMoney(line.selection.price) * line.quantity, 0);
+  const posCouponMatch = useMemo(() => {
+    const code = normalizeCouponMatch(posCouponCode);
+    if (!code || subtotal <= 0) return null;
+    const agent = posAgents.find((candidate) => candidate.status === "Active" && normalizeCouponMatch(candidate.couponCode) === code);
+    if (agent) {
+      const discount = couponDiscountForSubtotal(`${agent.discountPercent}%`, subtotal);
+      return discount > 0 ? { discount, label: `${agent.name} agent coupon`, recordedCode: agent.couponCode } : null;
+    }
+    const marketing = posMarketingRecords.find((candidate) => candidate.kind === "Coupon" && candidate.status === "Active" && normalizeCouponMatch(candidate.code) === code);
+    if (!marketing) return null;
+    const discount = couponDiscountForSubtotal(marketing.discount, subtotal);
+    return discount > 0 ? { discount, label: marketing.name || "Coupon", recordedCode: marketing.code || posCouponCode.trim().toUpperCase() } : null;
+  }, [posAgents, posCouponCode, posMarketingRecords, subtotal]);
   const computedPosPromotion = evaluateSalesPromotions(posPromotions, cartLines.map(({ selection, quantity }) => ({ productId: selection.sku, category: selection.category, price: parseMoney(selection.price), quantity })), { couponCode: posCouponCode, customerPhone, previousCustomerPhones: purchaseHistory, historyAvailable, now: websitePromotionClock(posPromotionTime) });
-  const posPromotion = paymentMethod === "UPI" && lockedPosPromotion ? lockedPosPromotion : computedPosPromotion;
-  const manualPosDiscount = Math.min(subtotal, Math.max(0, Number(discountValue) || 0));
-  const appliedPosPromotion = posPromotion.discount >= manualPosDiscount && posPromotion.discount > 0 ? posPromotion : null;
-  const discount = Math.min(subtotal, Math.max(manualPosDiscount, posPromotion.discount));
-  const total = Math.max(0, subtotal - discount);
-  const qrPaymentFingerprint = cartLines.map(({ selection, quantity }) => `${selection.key}:${quantity}`).sort().join("|");
-  const upiPaymentActive = paymentMethod === "UPI" && (posQr.status === "loading" || posQr.status === "ready" || posQr.status === "paid");
-  const upiPaymentConfirmed = paymentMethod === "UPI" && posQr.status === "paid" && Boolean(posQr.paymentId);
-  const visibleProducts = useMemo(() => {
-    const query = productSearch.trim().toLowerCase();
-    return products.filter((product) => !query || `${product.name} ${product.sku} ${product.barcode || ""} ${product.category}`.toLowerCase().includes(query)).slice(0, 24);
-  }, [productSearch, products]);
-
+  const posPromotion = computedPosPromotion;
+  // A POS sale must always collect a positive amount. Keep at least ₹1 on a
+  // whole-rupee-or-higher bill (or the entire value for a smaller bill) after
+  // any manual discount, coupon, or automatic promotion.
+  const minimumPosPayment = subtotal > 0 ? Math.min(1, subtotal) : 0;
+  const maximumPosDiscount = Math.max(0, subtotal - minimumPosPayment);
+  const normalizeManualPosDiscount = (value: string) => {
+    const next = value.replace(/[^0-9.]/g, "");
+    if (!next) return "";
+    const parsed = Number(next);
+    return Number.isFinite(parsed) ? String(Math.min(maximumPosDiscount, Math.max(0, parsed))) : "";
+  };
+  const manualPosDiscount = Math.min(maximumPosDiscount, Math.max(0, Number(discountValue) || 0));
   useEffect(() => {
-    const requestNumber = ++posQrRequestRef.current;
-    const previousQr = posQrRef.current;
-    if (previousQr.id && previousQr.status !== "paid") {
-      void fetch(`${adminRazorpayApiUrl("pos-qr")}?id=${encodeURIComponent(previousQr.id)}`, { method: "DELETE" }).catch(() => undefined);
-    }
-    posQrRef.current = { status: "idle" };
-
-    if (paymentMethod !== "UPI" || !qrPaymentFingerprint || total < 1) {
-      const idleTimer = window.setTimeout(() => setPosQr({ status: "idle" }), 0);
-      return () => window.clearTimeout(idleTimer);
-    }
-
-    const timer = window.setTimeout(async () => {
-      setLockedPosPromotion((current) => current || computedPosPromotion);
-      const loadingState: PosQrState = { status: "loading" };
-      posQrRef.current = loadingState;
-      setPosQr(loadingState);
-      try {
-        const orderToken = globalThis.crypto?.randomUUID?.().replace(/-/g, "").slice(-6).toUpperCase() || String(Date.now()).slice(-6);
-        const orderId = `#FZ-POS-${orderToken}`;
-        const response = await fetch(adminRazorpayApiUrl("pos-qr"), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ amount: Math.round(total * 100), reference: orderId, orderId }),
-        });
-        const payload = await response.json() as { id?: string; imageUrl?: string; paymentUrl?: string; mode?: "native_qr" | "payment_link"; amount?: number; closeBy?: number; error?: string };
-        if (!response.ok || !payload.id || (!payload.imageUrl && !payload.paymentUrl)) throw new Error(payload.error || "Could not create the Razorpay payment QR.");
-        if (posQrRequestRef.current !== requestNumber) {
-          void fetch(`${adminRazorpayApiUrl("pos-qr")}?id=${encodeURIComponent(payload.id)}`, { method: "DELETE" }).catch(() => undefined);
-          return;
-        }
-        const readyState: PosQrState = { status: "ready", id: payload.id, orderId, imageUrl: payload.imageUrl, paymentUrl: payload.paymentUrl, mode: payload.mode, amount: payload.amount || Math.round(total * 100), closeBy: payload.closeBy };
-        posQrRef.current = readyState;
-        setPosQr(readyState);
-      } catch (qrError) {
-        if (posQrRequestRef.current !== requestNumber) return;
-        const rawMessage = qrError instanceof Error ? qrError.message : "Could not create the Razorpay payment QR.";
-        const message = /requested url|not found|not enabled|feature/i.test(rawMessage)
-          ? "Razorpay could not create a payment request. Check that Payment Links are enabled for this merchant account."
-          : rawMessage;
-        const errorState: PosQrState = { status: "error", message };
-        posQrRef.current = errorState;
-        setPosQr(errorState);
-      }
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [paymentMethod, posQrRefresh, qrPaymentFingerprint, total]);
-
-  useEffect(() => {
-    if (posQr.status !== "ready" || !posQr.id) return;
-    let active = true;
-    let checking = false;
-    const checkPayment = async () => {
-      if (checking) return;
-      checking = true;
-      try {
-        const response = await fetch(`${adminRazorpayApiUrl("pos-qr")}?id=${encodeURIComponent(posQr.id!)}`, { cache: "no-store" });
-        const payload = await response.json() as { paid?: boolean; paymentId?: string; amount?: number; status?: string; error?: string };
-        if (!response.ok) throw new Error(payload.error || "Could not check the UPI payment.");
-        if (!active || !payload.paid || !payload.paymentId) return;
-        if (Number(payload.amount) !== Number(posQr.amount)) {
-          const mismatchState: PosQrState = { ...posQr, status: "error", message: "Razorpay reported a payment with a different amount. Do not complete this sale." };
-          posQrRef.current = mismatchState;
-          setPosQr(mismatchState);
-          return;
-        }
-        const paidState: PosQrState = { ...posQr, status: "paid", paymentId: payload.paymentId };
-        posQrRef.current = paidState;
-        setPosQr(paidState);
-        onNotify(`UPI payment received · ${payload.paymentId}`);
-      } catch {
-        // Keep the active QR visible and retry. A transient status check must
-        // never make the cashier generate a second QR for the same sale.
-      } finally {
-        checking = false;
-      }
-    };
-    void checkPayment();
-    const interval = window.setInterval(() => void checkPayment(), 2500);
-    return () => {
-      active = false;
-      window.clearInterval(interval);
-    };
-  }, [onNotify, posQr]);
-
-  useEffect(() => () => {
-    const currentQr = posQrRef.current;
-    if (currentQr.id && currentQr.status !== "paid") {
-      void fetch(`${adminRazorpayApiUrl("pos-qr")}?id=${encodeURIComponent(currentQr.id)}`, { method: "DELETE", keepalive: true }).catch(() => undefined);
-    }
-  }, []);
-
-  const updateQuantity = (selection: PosCartSelection, delta: number) => {
-    if (upiPaymentActive) {
-      setError("Switch away from UPI before changing quantities, or complete the confirmed payment.");
+    const normalized = normalizeManualPosDiscount(discountValue);
+    if (normalized !== discountValue) setDiscountValue(normalized);
+  }, [discountValue, maximumPosDiscount]);
+  const appliedPosCoupon = posCouponMatch && posCouponMatch.discount >= Math.max(manualPosDiscount, posPromotion.discount) ? posCouponMatch : null;
+  const appliedPosPromotion = !appliedPosCoupon && posPromotion.discount >= manualPosDiscount && posPromotion.discount > 0 ? posPromotion : null;
+  const discount = Math.min(maximumPosDiscount, Math.max(manualPosDiscount, posPromotion.discount, posCouponMatch?.discount || 0));
+  const posCouponMessage = appliedPosCoupon
+    ? `${appliedPosCoupon.label} · −${formatAdminCurrency(discount)}`
+    : appliedPosPromotion?.promotion && (!posCouponCode || appliedPosPromotion.promotion.type === "coupon")
+      ? `${appliedPosPromotion.promotion.name} · −${formatAdminCurrency(discount)}`
+      : posCouponCode
+        ? !cartLines.length
+          ? "Add an item before applying a coupon."
+          : "This coupon is not active or is not eligible for this bill."
+        : posCouponApplied
+          ? "Enter a coupon code to apply it."
+          : "Eligible Fanzzy offers are applied automatically.";
+  const total = Math.max(minimumPosPayment, subtotal - discount);
+  const roundOffDefault = paymentMethodChosen && paymentMethod === "Cash";
+  const roundOffEnabled = roundOffOverride ?? roundOffDefault;
+  const paymentTotal = roundOffEnabled ? Math.max(minimumPosPayment, Math.floor(total)) : total;
+  const roundOffAmount = Math.max(0, total - paymentTotal);
+  const roundOffStatus = roundOffOverride === null && roundOffDefault
+    ? "Auto enabled"
+    : roundOffEnabled ? "Enabled" : "Disabled";
+  const splitPaymentPartInPaise = (value: string) => {
+    const normalized = value.trim();
+    if (!/^\d+(?:\.\d{1,2})?$/.test(normalized)) return null;
+    const parsed = Number(normalized);
+    return Number.isSafeInteger(Math.round(parsed * 100)) ? Math.round(parsed * 100) : null;
+  };
+  const splitCashPaise = splitPaymentPartInPaise(splitCashAmount);
+  const splitUpiPaise = splitPaymentPartInPaise(splitUpiAmount);
+  const splitTotalPaise = Math.round(paymentTotal * 100);
+  const formatSplitPaymentAmount = (paise: number) => {
+    const amount = (Math.max(0, paise) / 100).toFixed(2);
+    return amount.endsWith(".00") ? amount.slice(0, -3) : amount.endsWith("0") ? amount.slice(0, -1) : amount;
+  };
+  const updateSplitCashAmount = (value: string) => {
+    const nextCashAmount = value.replace(/[^0-9.]/g, "");
+    setSplitCashAmount(nextCashAmount);
+    if (!nextCashAmount) {
+      setSplitUpiAmount("");
       return;
     }
+    const nextCashPaise = splitPaymentPartInPaise(nextCashAmount);
+    if (nextCashPaise === null) return;
+    setSplitUpiAmount(formatSplitPaymentAmount(splitTotalPaise - nextCashPaise));
+  };
+  const splitPaymentIsComplete = paymentMethod === "Split"
+    && splitCashPaise !== null
+    && splitUpiPaise !== null
+    && splitCashPaise > 0
+    && splitUpiPaise > 0
+    && splitCashPaise + splitUpiPaise === splitTotalPaise;
+  const splitPaymentDifference = splitCashPaise === null || splitUpiPaise === null
+    ? null
+    : splitTotalPaise - splitCashPaise - splitUpiPaise;
+  const posCategories = useMemo(() => Array.from(new Set(
+    products.map((product) => product.category.trim()).filter(Boolean),
+  )).sort((left, right) => left.localeCompare(right)), [products]);
+  const visibleProducts = useMemo(() => {
+    const query = productSearch.trim().toLowerCase();
+    return products.filter((product) =>
+      (posCategoryFilter === "All" || product.category.trim() === posCategoryFilter)
+      && (!query || `${product.name} ${product.sku} ${product.barcode || ""} ${product.category}`.toLowerCase().includes(query)),
+    );
+  }, [posCategoryFilter, productSearch, products]);
+
+  const applyPosCoupon = () => {
+    const code = posCouponCode.trim().toUpperCase();
+    setPosCouponCode(code);
+    setPosCouponApplied(true);
+    if (!code) {
+      setError("Enter a coupon code to apply.");
+      return;
+    }
+    if (!cartLines.length) {
+      setError("Add an item before applying a coupon.");
+      return;
+    }
+    setError("");
+  };
+
+  const requireCustomerName = () => {
+    if (customerName.trim()) return true;
+    setCustomerNameRequired(true);
+    setError("Customer name is required before completing this sale.");
+    window.requestAnimationFrame(() => {
+      customerNameInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+      customerNameInputRef.current?.focus();
+    });
+    return false;
+  };
+
+  const requireValidCustomerPhone = () => {
+    if (!customerPhone) {
+      setCustomerPhoneInvalid(false);
+      return true;
+    }
+    const normalizedPhone = normalizeIndianMobileNumber(customerPhone);
+    if (isValidIndianMobileNumber(normalizedPhone)) {
+      setCustomerPhone(normalizedPhone);
+      setCustomerPhoneInvalid(false);
+      return true;
+    }
+    setCustomerPhoneInvalid(true);
+    setError("Enter a valid 10-digit Indian mobile number starting with 6–9.");
+    window.requestAnimationFrame(() => {
+      customerPhoneInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+      customerPhoneInputRef.current?.focus();
+    });
+    return false;
+  };
+
+  const updateQuantity = (selection: PosCartSelection, delta: number) => {
     const nextQuantity = Math.max(0, Math.min(selection.stock, (cart[selection.key]?.quantity || 0) + delta));
     setCart((current) => {
       const next = { ...current };
@@ -9578,41 +11386,512 @@ function PosWorkspace({
       else next[selection.key] = { selection, quantity: nextQuantity };
       return next;
     });
+    setPaymentPanelOpen(false);
     if (nextQuantity === 0 && lastProduct?.sku === selection.sku) setLastProduct(null);
     setError("");
   };
 
   const clearSale = () => {
-    if (upiPaymentConfirmed) {
-      setError("This UPI payment is already received. Complete the sale before starting another bill.");
-      return;
-    }
+    setLocalBillPreviewOpen(false);
+    setLocalCartBarDismissed(false);
     setCart({});
     setDiscountValue("");
     setPosCouponCode("");
-    setLockedPosPromotion(null);
+    setPosCouponApplied(false);
+    setPaymentPanelOpen(false);
+    setSplitCashAmount("");
+    setSplitUpiAmount("");
     setCustomerName("");
+    setCustomerNameRequired(false);
     setCustomerPhone("");
+    setCustomerPhoneInvalid(false);
     setLastProduct(null);
     setError("");
     setLastSale(null);
+    setPosExchangeReceipt(null);
     window.requestAnimationFrame(() => inputRef.current?.focus());
   };
 
-  const choosePaymentMethod = (method: PosPaymentMethod) => {
-    if (upiPaymentConfirmed && method !== "UPI") {
-      setError("This UPI payment is already received. Complete the sale before changing payment method.");
+  const holdSale = () => {
+    if (readOnlyPos) { setError("Saving bills is disabled in the read-only preview."); return; }
+    if (!cartLines.length) {
+      setError("Add an item before putting a bill on hold.");
       return;
     }
-    setLockedPosPromotion(method === "UPI" ? computedPosPromotion : null);
+    const token = globalThis.crypto?.randomUUID?.().replace(/-/g, "").slice(-6).toUpperCase() || String(Date.now()).slice(-6);
+    const heldBill: PosHeldBill = {
+      id: `HOLD-${token}`,
+      heldAt: new Date().toISOString(),
+      cart: Object.fromEntries(Object.entries(cart).map(([key, line]) => [key, { selection: { ...line.selection }, quantity: line.quantity }])),
+      customerName,
+      customerPhone,
+      discountValue,
+      posCouponCode,
+      total,
+      cartUnits,
+      posExchange: posExchangeReceipt || undefined,
+    };
+    saveHeldBills([heldBill, ...heldBills]);
+    setCart({});
+    setInputValue("");
+    setProductSearch("");
+    setDiscountValue("");
+    setPosCouponCode("");
+    setPosCouponApplied(false);
+    setPaymentPanelOpen(false);
+    setPaymentMethod("Cash");
+    setPaymentMethodChosen(false);
+    setCustomerName("");
+    setCustomerNameRequired(false);
+    setCustomerPhone("");
+    setCustomerPhoneInvalid(false);
+    setLastProduct(null);
+    setLastSale(null);
+    setPosExchangeReceipt(null);
+    setError("");
+    onNotify(`${heldBill.id} is on hold. You can start the next bill.`);
+    window.requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
+  const resumeHeldBill = (heldBill: PosHeldBill) => {
+    if (readOnlyPos) { setError("Saved bills cannot be changed in the preview. Select products to build a temporary bill."); return; }
+    if (cartLines.length) {
+      setError("Hold or clear the current bill before opening a held bill.");
+      return;
+    }
+    setCart(heldBill.cart);
+    setDiscountValue(heldBill.discountValue);
+    setPosCouponCode(heldBill.posCouponCode);
+    setPosCouponApplied(Boolean(heldBill.posCouponCode));
+    setCustomerName(heldBill.customerName);
+    setCustomerNameRequired(false);
+    setCustomerPhone(heldBill.customerPhone);
+    setCustomerPhoneInvalid(false);
+    setPaymentPanelOpen(false);
+    setPaymentMethod("Cash");
+    setPaymentMethodChosen(false);
+    setLastProduct(null);
+    setLastSale(null);
+    setPosExchangeReceipt(heldBill.posExchange || null);
+    saveHeldBills(heldBills.filter((bill) => bill.id !== heldBill.id));
+    setDraftsOpen(false);
+    setViewedDraft(null);
+    setError("");
+    onNotify(`${heldBill.id} restored. Continue to payment when ready.`);
+    window.requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
+  const openRefundDialog = () => {
+    if (readOnlyPos) { setError("Returns and exchanges are disabled in the read-only preview. View existing returns in Sale history."); return; }
+    if (cartLines.length) {
+      setError("Hold or clear the current bill before starting a return or exchange.");
+      return;
+    }
+    setRefundOrderId("");
+    setRefundSummary(null);
+    setRefundSelectedQuantities({});
+    setRefundBillFilter("");
+    setRefundBillSearchOpen(false);
+    setRefundBillDateFrom("");
+    setRefundBillDateTo("");
+    setRefundProductFilter("");
+    setRefundMode("Refund");
+    setExchangeProductFilter("");
+    setExchangeProduct(null);
+    setExchangeCart({});
+    setRefundMethod("");
+    setRefundReason("");
+    setRefundDescription("");
+    setRefundDamaged(false);
+    setRefundSettlementStatus("Completed");
+    setRefundReference("");
+    setRefundDialogError("");
+    setRefundDialogOpen(true);
+    void loadRefundOrders();
+    void loadPosSales();
+  };
+
+  const closeRefundDialog = () => {
+    setRefundDialogOpen(false);
+    setRefundSummary(null);
+    setRefundSelectedQuantities({});
+    setRefundBillFilter("");
+    setRefundBillSearchOpen(false);
+    setRefundBillDateFrom("");
+    setRefundBillDateTo("");
+    setRefundProductFilter("");
+    setExchangeProductFilter("");
+    setExchangeProduct(null);
+    setExchangeCart({});
+    setRefundDialogError("");
+  };
+
+  const openSaleHistory = () => {
+    setViewedPosSale(null);
+    setSaleHistorySection("Sales");
+    setSaleHistoryFilter("");
+    setSaleHistoryDateFrom("");
+    setSaleHistoryDateTo("");
+    setReturnHistoryFilter("");
+    setReturnHistoryDateFrom("");
+    setReturnHistoryDateTo("");
+    setReturnHistoryActionFilter("All");
+    setSaleHistoryOpen(true);
+    void loadPosSales();
+  };
+
+  const closeSaleHistory = () => {
+    setSaleHistoryOpen(false);
+    setViewedPosSale(null);
+    setSaleHistoryFilter("");
+    setSaleHistoryDateFrom("");
+    setSaleHistoryDateTo("");
+    setSaleHistorySection("Sales");
+    setReturnHistoryFilter("");
+    setReturnHistoryDateFrom("");
+    setReturnHistoryDateTo("");
+    setReturnHistoryActionFilter("All");
+  };
+
+  const openDrafts = () => {
+    setViewedDraft(null);
+    setDraftsOpen(true);
+  };
+
+  const closeDrafts = () => {
+    setDraftsOpen(false);
+    setViewedDraft(null);
+  };
+
+  const selectRefundOrder = async (orderId: string) => {
+    const order = refundOrders.find((candidate) => candidate.id === orderId);
+    setRefundOrderId(orderId);
+    setRefundSummary(null);
+    setRefundSelectedQuantities({});
+    setRefundProductFilter("");
+    setExchangeProductFilter("");
+    setExchangeProduct(null);
+    setExchangeCart({});
+    setRefundMethod(order?.posPaymentMethod === "Cash" || order?.posPaymentMethod === "UPI" || order?.posPaymentMethod === "Card" ? order.posPaymentMethod : "Cash");
+    setRefundReason("");
+    setRefundDescription("");
+    setRefundDamaged(false);
+    setRefundSettlementStatus("Completed");
+    setRefundReference("");
+    setRefundDialogError("");
+    if (!order) return;
+    try {
+      const response = await adminApiFetch(`/admin/returns?orderId=${encodeURIComponent(order.id)}`, { cache: "no-store" });
+      const result = await response.json() as ReturnOrderSummary & { error?: string };
+      if (!response.ok) throw new Error(result.error || "Could not load products for this POS bill.");
+      setRefundSummary(result);
+    } catch (loadError) {
+      setRefundDialogError(loadError instanceof Error ? loadError.message : "Could not load products for this POS bill.");
+    }
+  };
+
+  useEffect(() => {
+    if (!refundDialogOpen || !refundOrderId || !/already been fully returned/i.test(refundDialogError)) return;
+    void selectRefundOrder(refundOrderId);
+  }, [refundDialogOpen, refundOrderId, refundDialogError]);
+
+  const selectedRefundLines = (refundSummary?.lines || []).filter((line) =>
+    Object.prototype.hasOwnProperty.call(refundSelectedQuantities, line.id) && line.remainingEligible > 0,
+  );
+  const selectedRefundAmount = selectedRefundLines.reduce(
+    (total, line) => total + refundAmountForLineQuantity(line, Number(refundSelectedQuantities[line.id])),
+    0,
+  );
+  const filteredRefundLines = (refundSummary?.lines || []).filter((line) => `${line.productName} ${line.sku} ${line.variantName} ${line.size}`.toLowerCase().includes(refundProductFilter.trim().toLowerCase()));
+  const hasReturnableRefundLines = (refundSummary?.lines || []).some((line) => line.remainingEligible > 0);
+  const exchangeCatalog = products
+    .filter((product) => product.status !== "Draft" && productAvailableStock(product) > 0)
+    .filter((product) => {
+      const options = variantOptions(product);
+      return options.length ? options.some((selection) => selection.stock > 0 && hasPosSalePrice(selection)) : hasPosSalePrice(baseSelection(product));
+    })
+    .filter((product) => `${product.name} ${product.sku} ${product.barcode || ""}`.toLowerCase().includes(exchangeProductFilter.trim().toLowerCase()))
+    .slice(0, 8);
+  const exchangeProductForBill = exchangeProduct;
+  const exchangeOptions = exchangeProductForBill ? variantOptions(exchangeProductForBill).filter((selection) => selection.stock > 0 && hasPosSalePrice(selection)) : [];
+  const exchangeItems = Object.values(exchangeCart);
+  const exchangeLineTotal = exchangeItems.reduce((sum, item) => sum + parseMoney(item.selection.price) * item.quantity, 0);
+  const exchangeLastProduct = exchangeItems.length ? products.find((product) => product.sku === exchangeItems[0].selection.sku) || null : null;
+  const exchangeSelectionBelowReturnValue = refundMode === "Exchange" && exchangeItems.length > 0 && exchangeLineTotal < selectedRefundAmount;
+  const replacementItems = refundMode === "Replacement" ? selectedRefundLines.map((line) => {
+    const product = products.find((candidate) => candidate.sku === line.sku || candidate.sku === line.productId) || null;
+    const options = product ? variantOptions(product) : [];
+    const selection = options.length
+      ? options.find((candidate) => candidate.variantName === (line.variantName || undefined) && candidate.size === (line.size || undefined)) || null
+      : product ? baseSelection(product) : null;
+    return { line, product, selection, quantity: Math.floor(Number(refundSelectedQuantities[line.id]) || 0) };
+  }) : [];
+  const unavailableReplacementItem = replacementItems.find(({ product, selection, quantity }) => !product || !selection || !hasPosSalePrice(selection) || quantity < 1 || selection.stock < quantity) || null;
+  const unavailableReplacementReason = (() => {
+    if (!unavailableReplacementItem) return "";
+    const { line, product, selection, quantity } = unavailableReplacementItem;
+    const itemLabel = `${line.productName}${line.variantName ? ` · ${line.variantName}` : line.size ? ` · Size ${line.size}` : ""}`;
+    if (!product) return `${itemLabel} is no longer available for replacement.`;
+    if (!selection) return `${itemLabel} is no longer available for replacement.`;
+    if (!hasPosSalePrice(selection)) return `${itemLabel} has no sale price for replacement.`;
+    if (quantity < 1) return `Enter a replacement quantity for ${itemLabel}.`;
+    if (selection.stock <= 0) return `${itemLabel} is out of stock for replacement.`;
+    return `Only ${selection.stock} unit${selection.stock === 1 ? "" : "s"} of ${itemLabel} are in stock for replacement.`;
+  })();
+  const replacementCart = Object.fromEntries(replacementItems.flatMap(({ selection, quantity }) => selection ? [[selection.key, { selection, quantity }] as const] : []));
+  const replacementTotal = replacementItems.reduce((sum, { selection, quantity }) => sum + (selection ? parseMoney(selection.price) * quantity : 0), 0);
+  const replacementProduct = replacementItems.find(({ product }) => product)?.product || null;
+  const exchangeCreditApplied = refundMode === "Exchange" && exchangeItems.length && !exchangeSelectionBelowReturnValue ? selectedRefundAmount : refundMode === "Replacement" ? selectedRefundAmount : 0;
+  const exchangeCashRefund = refundMode === "Refund" ? selectedRefundAmount : 0;
+  const exchangeBalanceDue = refundMode === "Exchange" ? Math.max(0, exchangeLineTotal - exchangeCreditApplied) : 0;
+  const refundDescriptionMissing = refundReason === "Other" && !refundDescription.trim();
+  const refundActionDisabledReason = (() => {
+    if (refundSaving) return "The return is being recorded.";
+    if (!refundSummary) return "Select the original POS bill first.";
+    if (!selectedRefundLines.length) return "Select at least one returned product.";
+    if (selectedRefundLines.some((line) => {
+      const quantity = Math.floor(Number(refundSelectedQuantities[line.id]));
+      return !Number.isFinite(quantity) || quantity < 1 || quantity > line.remainingEligible;
+    })) return "Enter a valid return quantity for every selected product.";
+    if (!refundReason) return "Select a return reason.";
+    if (refundDescriptionMissing) return "Describe the return reason.";
+    if (refundMode === "Exchange") {
+      if (!exchangeItems.length) return "Add at least one in-stock item for the exchange.";
+      if (exchangeItems.some((item) => item.quantity < 1 || item.quantity > item.selection.stock)) return "Choose valid quantities for the new exchange items.";
+      if (exchangeSelectionBelowReturnValue) {
+        const shortfall = Math.max(0, selectedRefundAmount - exchangeLineTotal);
+        return `Add ${formatPosPaymentCurrency(shortfall)} or more. New items must total at least ${formatPosPaymentCurrency(selectedRefundAmount)}.`;
+      }
+    }
+    if (refundMode === "Replacement" && unavailableReplacementItem) return unavailableReplacementReason;
+    if (refundMode === "Refund" && !refundMethod) return "Choose a refund payment method.";
+    if (refundMode === "Refund" && refundMethod === "Card" && refundSettlementStatus === "Completed" && !refundReference.trim()) return "Enter the completed card refund reference.";
+    return "";
+  })();
+  const chooseExchangeProduct = (product: AdminProduct) => {
+    const options = variantOptions(product).filter((selection) => selection.stock > 0 && hasPosSalePrice(selection));
+    if (options.length === 1) {
+      addExchangeSelection(options[0]);
+      return;
+    }
+    if (!options.length && hasPosSalePrice(baseSelection(product))) {
+      addExchangeSelection(baseSelection(product));
+      return;
+    }
+    setExchangeProduct(product);
+    setRefundDialogError("");
+  };
+  const addExchangeSelection = (selection: PosCartSelection) => {
+    if (!hasPosSalePrice(selection) || selection.stock < 1) return;
+    if ((exchangeCart[selection.key]?.quantity || 0) >= selection.stock) {
+      setRefundDialogError(`Only ${selection.stock} ${selection.variantName || selection.size || selection.productName} available.`);
+      return;
+    }
+    setExchangeCart((current) => ({ ...current, [selection.key]: { selection, quantity: (current[selection.key]?.quantity || 0) + 1 } }));
+    setExchangeProduct(null);
+    setExchangeProductFilter("");
+    setRefundDialogError("");
+  };
+  const updateExchangeQuantity = (selection: PosCartSelection, value: string) => {
+    const quantity = Math.max(0, Math.min(selection.stock, Math.floor(Number(value) || 0)));
+    setExchangeCart((current) => {
+      const next = { ...current };
+      if (quantity) next[selection.key] = { selection, quantity };
+      else delete next[selection.key];
+      return next;
+    });
+    setRefundDialogError("");
+  };
+
+  const saveRefundDetails = async () => {
+    if (!refundSummary) return setRefundDialogError("Choose a completed bill first.");
+    if (!selectedRefundLines.length) return setRefundDialogError("Select at least one returned product.");
+    if (refundMode !== "Replacement" && !refundMethod) return setRefundDialogError("Choose the refund payment method.");
+    const selections = selectedRefundLines.map((line) => ({ line, quantity: Math.floor(Number(refundSelectedQuantities[line.id])) }));
+    if (selections.some(({ quantity }) => !Number.isFinite(quantity) || quantity < 1)) return setRefundDialogError("Each selected product needs a return quantity of at least 1.");
+    if (selections.some(({ line, quantity }) => quantity > line.remainingEligible)) return setRefundDialogError("A return quantity cannot exceed the remaining eligible quantity.");
+    if (!refundReason) return setRefundDialogError("Select a reason for the return.");
+    if (refundDescriptionMissing) return setRefundDialogError("Describe the return reason.");
+    if (refundMode === "Exchange" && !exchangeItems.length) return setRefundDialogError("Add at least one in-stock item to the exchange.");
+    if (refundMode === "Exchange" && exchangeItems.some((item) => item.quantity < 1 || item.quantity > item.selection.stock)) return setRefundDialogError("Choose valid quantities for the exchange items.");
+    if (refundMode === "Exchange" && exchangeSelectionBelowReturnValue) return setRefundDialogError("Choose a new item with a value equal to or higher than the returned items.");
+    if (refundMode === "Replacement" && unavailableReplacementItem) return setRefundDialogError(unavailableReplacementReason);
+    if (refundMode === "Refund" && refundMethod === "Card" && refundSettlementStatus === "Completed" && !refundReference.trim()) return setRefundDialogError("Enter the card refund reference before completing the refund.");
+    setRefundSaving(true);
+    setRefundDialogError("");
+    try {
+      let latestSummary = refundSummary;
+      let remainingExchangeCredit = exchangeCreditApplied;
+      for (const [index, selection] of selections.entries()) {
+        const fullReturnValue = refundAmountForLineQuantity(selection.line, selection.quantity);
+        const creditForLine = refundMode === "Replacement" ? fullReturnValue : refundMode === "Exchange" ? Math.min(fullReturnValue, remainingExchangeCredit) : 0;
+        remainingExchangeCredit -= creditForLine;
+        const response = await adminApiFetch("/admin/returns", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            orderId: refundSummary.order.id,
+            orderItemId: selection.line.id,
+            quantity: selection.quantity,
+            reason: refundReason,
+            description: refundDescription,
+            damaged: refundDamaged,
+            refundMethod,
+            refundReference,
+            settlementStatus: refundMode === "Refund" ? refundSettlementStatus : "Completed",
+            cashAmount: fullReturnValue - creditForLine,
+            returnMode: refundMode,
+            exchangeCreditApplied: creditForLine,
+            staffMember: "POS terminal",
+            clientRequestId: createWalkInReturnRequestId(refundSummary.order.id, selection.line.id, index),
+          }),
+        });
+        const result = await response.json() as { summary?: ReturnOrderSummary; error?: string };
+        if (!response.ok || !result.summary) throw new Error(result.error || "Could not record the POS return.");
+        latestSummary = result.summary;
+      }
+      setRefundSummary(latestSummary);
+      window.dispatchEvent(new Event("fanzzy-products-updated"));
+      window.dispatchEvent(new Event("fanzzy-product-damages-updated"));
+      window.dispatchEvent(new Event("fanzzy-orders-updated"));
+      window.dispatchEvent(new Event("fanzzy-walk-in-returns-updated"));
+      if (refundMode === "Exchange" && exchangeItems.length) {
+        setPosExchangeReceipt({
+          originalOrderId: refundSummary.order.id,
+          returnedItems: selections.map(({ line, quantity }) => ({
+            name: line.productName,
+            quantity,
+            price: formatPosPaymentCurrency(line.unitPrice),
+            productId: line.productId,
+            variantName: line.variantName || undefined,
+            size: line.size || undefined,
+          })),
+          returnedValue: selectedRefundAmount,
+          exchangeCreditApplied,
+          reason: refundReason,
+        });
+        setCart(exchangeCart);
+        setDiscountValue(exchangeCreditApplied ? String(exchangeCreditApplied) : "");
+        setPosCouponCode("");
+        setPosCouponApplied(false);
+        setCustomerName(refundSummary.order.customerName || "");
+        setCustomerNameRequired(false);
+        setCustomerPhone(normalizeIndianMobileNumber(refundSummary.order.userPhone || refundSummary.order.phone || ""));
+        setCustomerPhoneInvalid(false);
+        setPaymentMethod("Cash");
+        setPaymentMethodChosen(false);
+        setPaymentPanelOpen(false);
+        setLastProduct(exchangeLastProduct);
+      }
+      if (refundMode === "Replacement" && replacementProduct && Object.keys(replacementCart).length) {
+        setPosExchangeReceipt(null);
+        setCart(replacementCart);
+        setDiscountValue(replacementTotal ? String(replacementTotal) : "");
+        setPosCouponCode("");
+        setPosCouponApplied(false);
+        setCustomerName(refundSummary.order.customerName || "");
+        setCustomerNameRequired(false);
+        setCustomerPhone(normalizeIndianMobileNumber(refundSummary.order.userPhone || refundSummary.order.phone || ""));
+        setCustomerPhoneInvalid(false);
+        setPaymentMethod("Cash");
+        setPaymentMethodChosen(false);
+        setPaymentPanelOpen(false);
+        setLastProduct(replacementProduct);
+      }
+      closeRefundDialog();
+      onNotify(refundMode === "Exchange"
+        ? `Exchange return recorded. ${formatPosPaymentCurrency(exchangeCreditApplied)} credit is applied to the new bill.${exchangeBalanceDue ? ` Collect ${formatPosPaymentCurrency(exchangeBalanceDue)} at payment.` : ""}`
+        : refundMode === "Replacement"
+          ? "Replacement recorded. A zero-balance replacement bill is ready to complete."
+          : `${selections.length} product return${selections.length === 1 ? "" : "s"} recorded · ${formatPosPaymentCurrency(selectedRefundAmount)} via ${refundMethod}.${refundDamaged ? " Marked as damaged." : " Restocked."}`);
+    } catch (saveError) {
+      const message = saveError instanceof Error ? saveError.message : "Could not record the POS return.";
+      if (/already been fully returned/i.test(message)) {
+        await selectRefundOrder(refundOrderId);
+        onNotify("This return was already recorded. The bill has been refreshed.");
+      } else {
+        setRefundDialogError(message);
+      }
+    } finally {
+      setRefundSaving(false);
+    }
+  };
+
+  const choosePaymentMethod = (method: PosPaymentMethod) => {
+    if (method === "Split" && paymentMethod !== "Split") {
+      setSplitCashAmount("");
+      setSplitUpiAmount("");
+    }
     setPaymentMethod(method);
+    setPaymentMethodChosen(true);
+    setRoundOffOverride(null);
     setError("");
   };
 
+  const openPaymentPanel = () => {
+    if (readOnlyPos) { setError("Payments are disabled in the read-only preview."); return; }
+    if (!cartLines.length) {
+      setError("Add at least one item before continuing to payment.");
+      return;
+    }
+    if (paymentTotal <= 0) {
+      setError("The POS payment total must be greater than ₹0. Reduce the discount and try again.");
+      return;
+    }
+    if (!requireCustomerName() || !requireValidCustomerPhone()) return;
+    setError("");
+    setPaymentMethodChosen(false);
+    setRoundOffOverride(null);
+    setSplitCashAmount("");
+    setSplitUpiAmount("");
+    setPaymentPanelOpen(true);
+  };
+
+  const returnToBill = () => {
+    setPaymentPanelOpen(false);
+    setPaymentMethodChosen(false);
+    setRoundOffOverride(null);
+    setError("");
+  };
+
+  useEffect(() => {
+    if (!paymentPanelOpen) return;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") returnToBill();
+    };
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [paymentPanelOpen, returnToBill]);
+
   const completeSale = async () => {
-    if (!cartLines.length || checkoutBusy) return;
-    if (paymentMethod === "UPI" && !upiPaymentConfirmed) {
-      setError(posQr.status === "error" ? posQr.message || "Could not create the UPI QR code." : "Ask the customer to scan the Razorpay QR and wait for payment confirmation.");
+    if (readOnlyPos) { setError("Bill preview only. Creating orders and payments is disabled."); return; }
+    if (!cartLines.length || checkoutBusy || checkoutBusyRef.current) return;
+    if (paymentTotal <= 0) {
+      setError("The POS payment total must be greater than ₹0. Reduce the discount and try again.");
+      return;
+    }
+    if (!paymentPanelOpen || !paymentMethodChosen) {
+      setError("Choose a payment method before completing the sale.");
+      return;
+    }
+    const hasCustomerName = requireCustomerName();
+    const hasValidCustomerPhone = requireValidCustomerPhone();
+    if (!hasCustomerName || !hasValidCustomerPhone) {
+      // Customer fields live on the bill preview, outside this dialog.  Close
+      // it before focusing an invalid field so the required-error state is
+      // visible and actionable instead of leaving checkout looking stuck.
+      setPaymentPanelOpen(false);
+      setPaymentMethodChosen(false);
+      setRoundOffOverride(null);
+      return;
+    }
+    if (paymentMethod === "Split" && !splitPaymentIsComplete) {
+      setError("Enter cash and UPI amounts that exactly match the bill total.");
+      return;
+    }
+    const unpricedLine = cartLines.find(({ selection }) => parseMoney(selection.price) <= 0);
+    if (unpricedLine) {
+      setError(`${unpricedLine.product.name} has no sale price. Set a price or remove it before completing the sale.`);
       return;
     }
     const unavailable = cartLines.find(({ product, selection, quantity }) => product.status === "Draft" || quantity > selection.stock);
@@ -9620,64 +11899,44 @@ function PosWorkspace({
       setError(`${unavailable.product.name} does not have enough stock.`);
       return;
     }
+    checkoutBusyRef.current = true;
     setCheckoutBusy(true);
     setError("");
     try {
-      const baseCartLines = cartLines.filter(({ selection }) => !selection.variantName && !selection.size);
-      if (isSupabaseReady && baseCartLines.length) {
-        const stockResult = await decrementCatalogStock(baseCartLines.map(({ selection, quantity }) => ({ sku: selection.sku, quantity })));
-        if (stockResult.error) throw stockResult.error;
-      }
-      const nextProducts = products.map((product) => {
-        const productLines = cartLines.filter(({ selection }) => selection.sku === product.sku);
-        if (!productLines.length) return product;
-        const variants = (product.variants || []).map((variant, index) => {
-          const variantName = variant.name || `Option ${index + 1}`;
-          const sold = productLines
-            .filter(({ selection }) => selection.variantName === variantName || (selection.size && selection.size === (variant.size || variant.name)))
-            .reduce((sum, line) => sum + line.quantity, 0);
-          return sold && Number.isFinite(Number(variant.stock))
-            ? { ...variant, stock: Math.max(0, Math.floor(Number(variant.stock) - sold)) }
-            : variant;
-        });
-        const sizeStock = { ...(product.sizeStock || {}) };
-        productLines.forEach(({ selection, quantity }) => {
-          if (selection.size) sizeStock[selection.size] = Math.max(0, Math.floor(Number(sizeStock[selection.size] ?? selection.stock) - quantity));
-        });
-        const sold = productLines.reduce((sum, line) => sum + line.quantity, 0);
-        const stock = Math.max(0, product.stock - sold);
-        const variantType = product.variantType || (product.sizes?.length ? "size" : "normal");
-        const hasStock = hasSellableStock(stock, variantType, product.sizes || [], sizeStock, variants);
-        return { ...product, stock, variants, sizeStock, status: hasStock ? stock < 10 ? "Low stock" as const : "Published" as const : "Draft" as const };
-      });
-      setProducts(nextProducts);
-      persistCatalog(nextProducts);
-      await Promise.all([saveProductVariants(nextProducts), saveProductSizeStock(nextProducts)]);
-
       const now = new Date();
-      const token = paymentMethod === "UPI" && posQr.orderId
-        ? posQr.orderId.replace(/^#FZ-POS-/i, "")
-        : globalThis.crypto?.randomUUID?.().replace(/-/g, "").slice(-6).toUpperCase() || String(Date.now()).slice(-6);
+      const token = globalThis.crypto?.randomUUID?.().replace(/-/g, "").slice(-6).toUpperCase() || String(Date.now()).slice(-6);
+      const exchangeCreditApplied = posExchangeReceipt
+        ? Math.min(discount, posExchangeReceipt.exchangeCreditApplied)
+        : 0;
+      const nonExchangeDiscount = Math.max(0, discount - exchangeCreditApplied);
       const order: OrderRecord = {
-        id: posQr.orderId || `#FZ-POS-${token}`,
+        id: `#FZ-POS-${token}`,
         invoiceNumber: `POS-${token}`,
         date: now.toISOString().slice(0, 10),
         createdAt: now.toISOString(),
         status: "Delivered",
-        total: formatAdminCurrency(total),
-        customerName: customerName.trim() || "Walk-in customer",
+        total: formatPosPaymentCurrency(paymentTotal),
+        customerName: customerName.trim(),
         phone: customerPhone.trim(),
         address: "In-store POS sale",
         fulfillmentMethod: "pickup",
         pickupHubName: "In-store POS",
-        paymentMethod: paymentMethod === "Cash" ? "cod" : "online",
-        paymentStatus: paymentMethod === "Cash" ? "cod_collected" : "paid",
+        paymentMethod: paymentMethod === "Cash" || paymentMethod === "Split" ? "cod" : "online",
+        paymentStatus: paymentMethod === "Cash" || paymentMethod === "Split" ? "cod_collected" : "paid",
         posPaymentMethod: paymentMethod,
+        posSplitPayment: paymentMethod === "Split" && splitCashPaise !== null && splitUpiPaise !== null
+          ? { cash: splitCashPaise / 100, upi: splitUpiPaise / 100 }
+          : undefined,
         posSale: true,
-        razorpayPaymentId: paymentMethod === "UPI" ? posQr.paymentId : undefined,
-        razorpayQrCodeId: paymentMethod === "UPI" ? posQr.id : undefined,
-        coupon: appliedPosPromotion?.promotion ? `${appliedPosPromotion.promotion.name}${appliedPosPromotion.promotion.type === "coupon" ? ` (${appliedPosPromotion.promotion.couponCode})` : ""}` : discount > 0 ? "POS discount" : undefined,
-        couponDiscount: discount,
+        posExchange: posExchangeReceipt
+          ? { ...posExchangeReceipt, exchangeCreditApplied }
+          : undefined,
+        coupon: [
+          appliedPosCoupon?.recordedCode || (appliedPosPromotion?.promotion ? `${appliedPosPromotion.promotion.name}${appliedPosPromotion.promotion.type === "coupon" ? ` (${appliedPosPromotion.promotion.couponCode})` : ""}` : nonExchangeDiscount > 0 ? "POS discount" : ""),
+          posExchangeReceipt ? `Exchange credit from ${posExchangeReceipt.originalOrderId}` : "",
+          roundOffAmount > 0 ? "POS round-off" : "",
+        ].filter(Boolean).join(" · ") || undefined,
+        couponDiscount: discount + roundOffAmount,
         inventoryAdjusted: true,
         items: cartLines.map(({ product, selection, quantity }) => ({
           productId: product.sku,
@@ -9685,96 +11944,377 @@ function PosWorkspace({
           name: `${product.billName || product.name}${selection.variantName ? ` · ${selection.variantName}` : selection.size ? ` · Size ${selection.size}` : ""}`,
           quantity,
           price: selection.price,
+          hsnCode: product.hsnCode,
+          gstRate: Math.max(0, Number(product.gstRate) || 0),
           image: selection.image,
           variantName: selection.variantName,
           variantImage: selection.variantName ? selection.image : undefined,
           size: selection.size,
         })),
       };
-      let localOrders: OrderRecord[] = [];
+      let completedOrder = order;
+      let completedOrders: OrderRecord[] = [order];
+
+      // Cash, card, physical UPI, and cash + physical UPI splits use the same
+      // local POS transaction. None load or redirect to an online gateway.
+      const committed = await commitAtomicPosSale(order);
+      completedOrder = committed.order;
+      completedOrders = committed.orders;
+      const stockBySku = new Map(committed.products.map((product) => [product.sku, product]));
+      const nextProducts = products.map((product) => {
+        const saved = stockBySku.get(product.sku);
+        return saved ? { ...product, stock: saved.stock, status: saved.status, variants: saved.variants, sizeStock: saved.sizeStock } : product;
+      });
+      setProducts(nextProducts);
+      persistCatalog(nextProducts);
+
+      // The server record is authoritative. These two browser copies merely
+      // make the Sale history responsive while it reloads after a refresh.
       try {
-        const parsed = JSON.parse(window.localStorage.getItem("fanzzy-orders") || "[]") as OrderRecord[];
-        if (Array.isArray(parsed)) localOrders = parsed;
+        browserLocalStorage.setItem(dataCacheKey("fanzzy-orders"), JSON.stringify(completedOrders));
       } catch {
-        localOrders = [];
+        // A full browser cache must not turn a committed sale into an error.
       }
-      const remoteOrders = await fetchStoreOrders<OrderRecord>();
-      const mergedOrders = new Map<string, OrderRecord>();
-      remoteOrders.data?.forEach((candidate) => { if (candidate?.id) mergedOrders.set(candidate.id, candidate); });
-      localOrders.forEach((candidate) => { if (candidate?.id && !mergedOrders.has(candidate.id)) mergedOrders.set(candidate.id, candidate); });
-      mergedOrders.set(order.id, order);
-      const nextOrders = [order, ...Array.from(mergedOrders.values()).filter((candidate) => candidate.id !== order.id)];
-      window.localStorage.setItem("fanzzy-orders", JSON.stringify(nextOrders));
-      const orderSaveError = await saveStoreOrders(nextOrders);
+      // The durable backup loads asynchronously.  Await it before merging a
+      // new sale so an early checkout can never overwrite older POS history.
+      await prepareBrowserStorage();
+      await persistPosSales([completedOrder, ...readPosSales().filter((candidate) => candidate.id !== completedOrder.id)]);
       window.dispatchEvent(new Event("fanzzy-orders-updated"));
+      setPosSales((current) => [completedOrder, ...current.filter((candidate) => candidate.id !== completedOrder.id)]);
       setCart({});
       setDiscountValue("");
       setPosCouponCode("");
-      setLockedPosPromotion(null);
+      setPaymentPanelOpen(false);
+      setSplitCashAmount("");
+      setSplitUpiAmount("");
       setCustomerName("");
       setCustomerPhone("");
+      setCustomerPhoneInvalid(false);
       setLastProduct(null);
-      posQrRef.current = { status: "idle" };
-      setPosQr({ status: "idle" });
-      setLastSale(order);
-      onNotify(orderSaveError ? `${order.id} completed and saved on this device` : `${order.id} sale completed`);
+      setPosExchangeReceipt(null);
+      setLastSale(completedOrder);
+      onNotify(`${completedOrder.id} sale completed`);
     } catch (saleError) {
       setError(saleError instanceof Error ? saleError.message : "Could not complete this POS sale.");
     } finally {
+      checkoutBusyRef.current = false;
       setCheckoutBusy(false);
       window.requestAnimationFrame(() => inputRef.current?.focus());
     }
   };
   const variantPickerOptions = variantPickerProduct ? variantOptions(variantPickerProduct) : [];
+  const posPayLabel = checkoutBusy ? "Completing sale…" : `Complete sale · ${formatPosPaymentCurrency(paymentTotal)}`;
+  const payPosBill = () => { void completeSale(); };
+  const reprintPosSale = async (order: OrderRecord) => {
+    try {
+      const opened = await printOrderBill(order);
+      if (opened) onNotify(`Print dialog opened for ${order.id}.`, 5_000);
+      else onNotify("Could not open the print dialog. Allow popups and try again.");
+    } catch {
+      onNotify("Could not open the print dialog. Allow popups and try again.");
+    }
+  };
+  const viewedPosSaleItems = (viewedPosSale?.items || []).filter((item) => !item.cancelled);
+  const viewedPosSaleSubtotal = viewedPosSaleItems.reduce((sum, item) => sum + parseMoney(item.price) * Math.max(0, item.quantity), 0);
+  const viewedPosSaleDiscount = Math.min(
+    viewedPosSaleSubtotal,
+    Math.max(0, Number(viewedPosSale?.couponDiscount) || Math.max(0, viewedPosSaleSubtotal - parseMoneyValue(viewedPosSale?.total))),
+  );
+  const posRefundTotals = useMemo(() => [...posRefundHistory, ...posReturnHistory].reduce((totals, record) => {
+    const key = record.orderId.trim().toLowerCase();
+    const amount = "amount" in record ? record.amount : record.refundAmount;
+    totals.set(key, (totals.get(key) || 0) + amount);
+    return totals;
+  }, new Map<string, number>()), [posRefundHistory, posReturnHistory]);
+  const posSalePaymentDetail = (order: Pick<OrderRecord, "posPaymentMethod" | "posSplitPayment" | "paymentMethod">) => {
+    if (order.posPaymentMethod === "Split") {
+      const split = order.posSplitPayment;
+      return split
+        ? `Split · Cash ${formatPosPaymentCurrency(split.cash)} + UPI ${formatPosPaymentCurrency(split.upi)}`
+        : "Split · Cash + UPI";
+    }
+    if (order.posPaymentMethod) return order.posPaymentMethod;
+    return order.paymentMethod === "cod" ? "Cash" : order.paymentMethod === "online" ? "Online" : "Not recorded";
+  };
+  const refundStatusForSale = (order: OrderRecord) => {
+    const refundAmount = posRefundTotals.get(order.id.trim().toLowerCase()) || 0;
+    if (!refundAmount) return { label: "No refund", amount: 0, fullyRefunded: false };
+    const fullyRefunded = Math.round(refundAmount * 100) >= Math.round(parseMoneyValue(order.total) * 100);
+    return { label: fullyRefunded ? "Refunded" : "Partially refunded", amount: refundAmount, fullyRefunded };
+  };
+  const filteredPosSales = posSales.filter((order) => {
+    const text = `${order.id} ${order.customerName || ""}`.toLowerCase();
+    const matchesText = !saleHistoryFilter.trim() || text.includes(saleHistoryFilter.trim().toLowerCase());
+    const rawDate = order.createdAt || order.date || "";
+    const dateKey = /^\d{4}-\d{2}-\d{2}/.test(rawDate)
+      ? rawDate.slice(0, 10)
+      : Number.isNaN(Date.parse(rawDate)) ? "" : new Date(rawDate).toISOString().slice(0, 10);
+    return matchesText
+      && (!saleHistoryDateFrom || dateKey >= saleHistoryDateFrom)
+      && (!saleHistoryDateTo || dateKey <= saleHistoryDateTo);
+  });
+  const posReturnHistoryEntries = [
+    ...posReturnHistory.map((record) => {
+      const sale = posSales.find((order) => order.id.trim().toLowerCase() === record.orderId.trim().toLowerCase());
+      const action = record.returnMode || "Refund";
+      const credit = Math.max(0, Number(record.exchangeCreditApplied) || 0);
+      return {
+        id: record.id,
+        orderId: record.orderId,
+        customerName: sale?.customerName || "",
+        productName: record.productName,
+        action,
+        status: record.refundStatus,
+        amount: action === "Refund" ? record.refundAmount : credit,
+        amountLabel: action === "Refund" ? "Refund" : "Credit",
+        paymentDetail: action === "Refund" ? record.refundMethod : "Applied to replacement bill",
+        reason: record.reason,
+        createdAt: record.createdAt,
+      };
+    }),
+    ...posRefundHistory.map((record) => ({
+      id: record.id,
+      orderId: record.orderId,
+      customerName: record.customerName,
+      productName: "POS terminal refund",
+      action: "Refund",
+      status: "Refund completed",
+      amount: record.amount,
+      amountLabel: "Refund",
+      paymentDetail: record.paymentMethod,
+      reason: record.reason,
+      createdAt: record.createdAt,
+    })),
+  ].sort((left, right) => Date.parse(right.createdAt || "") - Date.parse(left.createdAt || ""));
+  const filteredPosReturnHistory = posReturnHistoryEntries.filter((entry) => {
+    const text = `${entry.orderId} ${entry.customerName} ${entry.productName} ${entry.action} ${entry.status}`.toLowerCase();
+    const matchesText = !returnHistoryFilter.trim() || text.includes(returnHistoryFilter.trim().toLowerCase());
+    const rawDate = entry.createdAt || "";
+    const dateKey = /^\d{4}-\d{2}-\d{2}/.test(rawDate)
+      ? rawDate.slice(0, 10)
+      : Number.isNaN(Date.parse(rawDate)) ? "" : new Date(rawDate).toISOString().slice(0, 10);
+    return matchesText
+      && (returnHistoryActionFilter === "All" || entry.action === returnHistoryActionFilter)
+      && (!returnHistoryDateFrom || dateKey >= returnHistoryDateFrom)
+      && (!returnHistoryDateTo || dateKey <= returnHistoryDateTo);
+  });
+  const filteredRefundOrders = refundOrders.filter((order) => {
+    const text = `${order.id} ${order.customerName || ""}`.toLowerCase();
+    const matchesText = !refundBillFilter.trim() || text.includes(refundBillFilter.trim().toLowerCase());
+    const rawDate = order.createdAt || order.date || "";
+    const dateKey = /^\d{4}-\d{2}-\d{2}/.test(rawDate)
+      ? rawDate.slice(0, 10)
+      : Number.isNaN(Date.parse(rawDate)) ? "" : new Date(rawDate).toISOString().slice(0, 10);
+    const matchesDateFrom = !refundBillDateFrom || dateKey >= refundBillDateFrom;
+    const matchesDateTo = !refundBillDateTo || dateKey <= refundBillDateTo;
+    return matchesText && matchesDateFrom && matchesDateTo;
+  });
+  const visibleRefundOrders = filteredRefundOrders.slice(0, 8);
+
+  const renderBillPreviewItems = () => <section className="pos-preview-items" aria-label="Products in bill preview">
+    <header><div><small>CURRENT SELECTION</small><h4>{cartUnits} item{cartUnits === 1 ? "" : "s"}</h4></div>{cartUnits > 0 && <button type="button" onClick={clearSale} aria-label="Clear preview bill">Clear</button>}</header>
+    {cartLines.length ? cartLines.map(({ selection, quantity }) => <article className="pos-preview-line" key={selection.key}>
+      <img className={selection.image ? undefined : "is-placeholder"} src={selection.image || posProductPlaceholderImage} alt={selection.productName} onError={handlePosProductImageError} />
+      <div className="pos-preview-line-copy"><strong>{selection.productName}</strong><small>{selection.sku}{selection.variantName ? ` · ${selection.variantName}` : selection.size ? ` · Size ${selection.size}` : ""}</small>
+        <div className="pos-preview-stepper"><button type="button" onClick={() => updateQuantity(selection, -1)} aria-label={`Decrease bill preview ${selection.productName}`}>−</button><span aria-label={`Quantity for ${selection.productName}`}>{quantity}</span><button type="button" onClick={() => updateQuantity(selection, 1)} disabled={quantity >= selection.stock} aria-label={`Increase bill preview ${selection.productName}`}>+</button></div>
+      </div>
+      <div className="pos-preview-line-amount"><b>{formatPosPaymentCurrency(parseMoney(selection.price) * quantity)}</b><button type="button" onClick={() => updateQuantity(selection, -quantity)} aria-label={`Remove bill preview ${selection.productName}`}>Remove</button></div>
+    </article>) : <p>Select products to start a bill preview.</p>}
+  </section>;
 
   return (
     <section className="panel module-workspace pos-workspace" aria-labelledby="pos-workspace-title">
-      <div className="pos-workspace-head">
-        <div><p className="eyebrow">LIVE POINT OF SALE</p><h2 id="pos-workspace-title">Counter POS</h2><p>Scan a barcode to add products instantly, take payment, and complete an in-store sale.</p></div>
-        <span className="pos-live-badge"><i /> Scanner ready</span>
-      </div>
       <div className="pos-layout">
-        <div className="pos-catalog-panel">
+        <div className="pos-order-panel">
           <div className="pos-scan-box">
-            <span className="pos-scan-icon">▣</span>
-            <label htmlFor="pos-barcode-input"><small>LIVE BARCODE SCANNER</small><strong>{loading ? "Loading catalog…" : "Scan barcode"}</strong></label>
-            <input id="pos-barcode-input" ref={inputRef} value={inputValue} onChange={(event) => handleBarcodeInputChange(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); lookupProduct(inputValue); } }} placeholder={upiPaymentActive ? "UPI payment in progress" : "Barcode / SKU"} autoComplete="off" spellCheck={false} disabled={upiPaymentActive} />
-            <button className="module-primary" type="button" onClick={() => lookupProduct(inputValue)} disabled={upiPaymentActive}>Add</button>
+            <Search size={19} aria-hidden="true" />
+            <input id="pos-barcode-input" ref={inputRef} value={inputValue} onChange={(event) => handleBarcodeInputChange(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); lookupProduct(inputValue); } }} placeholder={loading ? "Loading product catalogue…" : "Search name, SKU or barcode"} autoComplete="off" spellCheck={false} aria-label="Search an item or scan a barcode" />
+            <button className="pos-search-submit" type="button" onClick={() => lookupProduct(inputValue)} disabled={loading}>{readOnlyPos ? "Search" : "Add item"}</button>
           </div>
+          <nav className="pos-category-strip" aria-label="Filter POS catalogue by category">
+            {["All", ...posCategories].map((category) => <button key={category} type="button" className={posCategoryFilter === category ? "active" : ""} aria-pressed={posCategoryFilter === category} onClick={() => setPosCategoryFilter(category)}>{category}</button>)}
+          </nav>
+          {loading ? <p className="pos-catalog-empty" role="status">Loading products…</p> : visibleProducts.length > 0 ? <>
+            <p className="pos-catalog-count" role="status">{visibleProducts.length} product{visibleProducts.length === 1 ? "" : "s"} found</p>
+            <div className="pos-item-results" role="region" tabIndex={0} aria-label={inputValue.trim() ? "Matching products" : `${posCategoryFilter} products`}>
+              {visibleProducts.map((product) => {
+                const options = variantOptions(product);
+                const availableStock = productAvailableStock(product);
+                const inBill = cartLines.filter(({ selection }) => selection.sku === product.sku).reduce((sum, line) => sum + line.quantity, 0);
+                const hasPricedOption = options.length ? options.some((option) => option.stock > 0 && hasPosSalePrice(option)) : hasPosSalePrice(baseSelection(product));
+                const unavailableReason = product.status === "Draft" || availableStock <= 0 ? "Out of stock" : !hasPricedOption ? "Set sale price in Admin" : "";
+                return <button className={`pos-product-card${inBill ? " is-selected" : ""}`} type="button" key={product.sku} onClick={() => addProduct(product)} disabled={Boolean(unavailableReason)} aria-label={`${product.name}${unavailableReason ? ` · ${unavailableReason}` : ""}`}>
+                  <span className="pos-product-image">
+                    <img className={product.image ? undefined : "is-placeholder"} src={product.image || posProductPlaceholderImage} alt={product.name} loading="lazy" onError={handlePosProductImageError} />
+                    <span className={`pos-product-stock${unavailableReason ? " is-unavailable" : ""}`}>{unavailableReason || `${availableStock} in stock`}</span>
+                    {inBill > 0 && <span className="pos-product-selected">In bill: {inBill}</span>}
+                  </span>
+                  <span className="pos-product-copy">
+                    <strong>{product.name}</strong>
+                    <small>{product.sku} · {product.category}</small>
+                    <small className="pos-product-barcode">{product.barcode || "No barcode"}</small>
+                    <b>{product.price}</b>
+                  </span>
+                </button>;
+              })}
+            </div>
+          </> : <p className="pos-catalog-empty" role="status">No products match {posCategoryFilter === "All" ? "your search" : `this search in ${posCategoryFilter}`}.</p>}
           {error && <p className="pos-error" role="alert">{error}</p>}
           {lastProduct && <div className="pos-last-scan"><img src={lastProduct.image} alt="" /><span><small>LAST ITEM ADDED</small><strong>{lastProduct.name}</strong><em>{lastProduct.barcode} · {lastProduct.price}</em></span><b>✓</b></div>}
-          <div className="pos-product-tools"><div><p className="eyebrow">QUICK ADD</p><h3>Products</h3></div><input value={productSearch} onChange={(event) => setProductSearch(event.target.value)} placeholder="Search name, SKU or barcode…" /></div>
-          <div className="pos-product-grid">
-            {visibleProducts.map((product) => { const availableStock = productAvailableStock(product); const hasOptions = variantOptions(product).length > 0; return <button type="button" className="pos-product-card" key={product.sku} onClick={() => addProduct(product)} disabled={upiPaymentActive || product.status === "Draft" || availableStock <= 0}><span className="pos-product-card-image">{product.image ? <img src={product.image} alt="" /> : <i>✦</i>}<em>{availableStock > 0 ? `${availableStock} in stock` : "Out of stock"}</em></span><span><strong>{product.name}</strong><small>{product.sku} · {product.category}{hasOptions ? " · Variants" : ""}</small><b>{product.price}</b></span></button>; })}
-            {!loading && !visibleProducts.length && <div className="pos-no-products">No matching products found.</div>}
-          </div>
+          <section className="pos-order-sheet" aria-labelledby="pos-workspace-title">
+            <header className="pos-order-head"><div><p className="eyebrow">CURRENT ORDER</p><h2 id="pos-workspace-title">Ordered items</h2></div><span>{cartUnits ? `${cartLines.length} line${cartLines.length === 1 ? "" : "s"} · ${cartUnits} item${cartUnits === 1 ? "" : "s"}` : "No items yet"}</span>{cartUnits > 0 && <button type="button" onClick={clearSale}>Clear bill</button>}</header>
+            <div className="pos-order-columns" aria-hidden="true"><span>#</span><span>Product</span><span>Unit price</span><span>Quantity</span><span>Amount</span></div>
+            <div className={`pos-order-lines${cartLines.length ? " has-items" : ""}`}>
+              {cartLines.length ? cartLines.map(({ product, selection, quantity }, index) => <article className="pos-order-line" key={selection.key}><span className="pos-line-number">{index + 1}</span><div><strong>{product.billName || product.name}</strong><small>{selection.sku}{selection.variantName ? ` · ${selection.variantName}` : selection.size ? ` · Size ${selection.size}` : ""}{selection.barcode ? ` · ${selection.barcode}` : ""}</small></div><span className="pos-line-price">{selection.price}</span><div className="pos-quantity"><button type="button" onClick={() => updateQuantity(selection, -1)} aria-label={`Decrease ${product.name}`}>−</button><span>{quantity}</span><button type="button" onClick={() => updateQuantity(selection, 1)} aria-label={`Increase ${product.name}`}>+</button></div><span className="pos-line-total"><b>{formatAdminCurrency(parseMoney(selection.price) * quantity)}</b><button type="button" onClick={() => updateQuantity(selection, -quantity)} aria-label={`Remove ${product.name}`}><Trash2 size={15} aria-hidden="true" /></button></span></article>) : <div className="pos-empty-cart"><span>⌁</span><strong>Ready for the first item</strong><small>Search the catalogue, scan a barcode, or enter an SKU to build this bill.</small></div>}
+            </div>
+            <footer className="pos-order-footer">Quantities, prices, and tax totals update together as you build the bill.</footer>
+          </section>
         </div>
         <aside className="pos-cart-panel">
-          <div className="pos-cart-head"><div><p className="eyebrow">CURRENT SALE</p><h3>{cartUnits ? `${cartUnits} item${cartUnits === 1 ? "" : "s"}` : "New sale"}</h3></div>{cartUnits > 0 && <button type="button" onClick={clearSale} disabled={upiPaymentConfirmed}>Clear</button>}</div>
-          <div className="pos-cart-lines">
-            {cartLines.length ? cartLines.map(({ product, selection, quantity }) => <article className="pos-cart-line" key={selection.key}><div className="pos-cart-line-image">{selection.image ? <img src={selection.image} alt="" /> : <span>✦</span>}</div><div><strong>{product.name}</strong><small>{selection.sku}{selection.variantName ? ` · ${selection.variantName}` : selection.size ? ` · Size ${selection.size}` : ""}</small><div className="pos-quantity"><button type="button" onClick={() => updateQuantity(selection, -1)} aria-label={`Decrease ${product.name}`} disabled={upiPaymentActive}>−</button><span>{quantity}</span><button type="button" onClick={() => updateQuantity(selection, 1)} aria-label={`Increase ${product.name}`} disabled={upiPaymentActive}>+</button></div></div><span><b>{formatAdminCurrency(parseMoney(selection.price) * quantity)}</b><button type="button" onClick={() => updateQuantity(selection, -quantity)} disabled={upiPaymentActive}>Remove</button></span></article>) : <div className="pos-empty-cart"><span>▣</span><strong>Ready to scan</strong><small>Scan a barcode or tap a product to begin the sale.</small></div>}
-          </div>
-          <div className="pos-customer-fields"><label>Customer name <input value={customerName} onChange={(event) => setCustomerName(event.target.value)} placeholder="Walk-in customer" /></label><label>Mobile number <input value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value.replace(/\D/g, "").slice(0, 10))} inputMode="numeric" placeholder="Optional" /></label></div>
-          <div className="pos-payment-section"><span>Payment method</span><div>{(["Cash", "UPI", "Card"] as PosPaymentMethod[]).map((method) => <button type="button" key={method} className={paymentMethod === method ? "active" : ""} onClick={() => choosePaymentMethod(method)}>{method}</button>)}</div></div>
-          {paymentMethod === "UPI" && cartLines.length > 0 && <section className={`pos-upi-qr pos-upi-qr-${posQr.status}`} aria-live="polite">
-            {posQr.status === "loading" && <><span className="pos-upi-qr-loader" /><div><strong>Creating Razorpay QR…</strong><small>The QR will include the exact bill amount.</small></div></>}
-            {posQr.status === "error" && <><span className="pos-upi-qr-error">!</span><div><strong>QR unavailable</strong><small>{posQr.message}</small><button type="button" onClick={() => setPosQrRefresh((current) => current + 1)}>Retry</button></div></>}
-            {(posQr.status === "ready" || posQr.status === "paid") && (posQr.imageUrl || posQr.paymentUrl) && <>
-              {posQr.imageUrl
-                ? <img src={posQr.imageUrl} alt={`Razorpay UPI QR for ${formatAdminCurrency(total)}`} />
-                : <span className="pos-upi-qr-code" role="img" aria-label={`Razorpay payment QR for ${formatAdminCurrency(total)}`}><QRCode value={posQr.paymentUrl!} size={104} /></span>}
-              <div><small>{posQr.mode === "payment_link" ? "RAZORPAY PAYMENT QR" : "RAZORPAY UPI"}</small><strong>{posQr.status === "paid" ? "Payment received" : `Scan to pay ${formatAdminCurrency(total)}`}</strong><span>{posQr.status === "paid" ? `Confirmed · ${posQr.paymentId}` : posQr.mode === "payment_link" ? "Scan and complete payment on Razorpay…" : "Waiting for payment confirmation…"}</span></div>
-              <b className={posQr.status === "paid" ? "is-paid" : ""}>{posQr.status === "paid" ? "✓" : "•••"}</b>
-            </>}
-          </section>}
-          <div className="pos-promotion-box"><label>Promotion coupon<input aria-label="POS promotion coupon" value={posCouponCode} disabled={upiPaymentActive} onChange={(event) => setPosCouponCode(event.target.value.toUpperCase())} placeholder="Enter a coupon code" /></label><p>{appliedPosPromotion?.promotion ? `${appliedPosPromotion.promotion.name} · −${formatAdminCurrency(appliedPosPromotion.discount)}` : posCouponCode ? "No eligible coupon for this bill." : "Best eligible promotion applies automatically."}</p></div><div className="pos-totals"><label><span>Subtotal</span><strong>{formatAdminCurrency(subtotal)}</strong></label><label><span>Manual discount</span><span className="pos-discount-input">₹<input value={discountValue} onChange={(event) => setDiscountValue(event.target.value.replace(/[^0-9.]/g, ""))} inputMode="decimal" placeholder="0" disabled={upiPaymentActive} /></span></label>{appliedPosPromotion && <label><span>Applied promotion</span><strong>−{formatAdminCurrency(appliedPosPromotion.discount)}</strong></label>}<label className="pos-grand-total"><span>Total</span><strong>{formatAdminCurrency(total)}</strong></label><small>Prices are inclusive of applicable GST.</small></div>
-          <button className="pos-pay-button" type="button" disabled={!cartLines.length || checkoutBusy || (paymentMethod === "UPI" && !upiPaymentConfirmed)} onClick={() => void completeSale()}>{checkoutBusy ? "Completing sale…" : paymentMethod === "UPI" ? upiPaymentConfirmed ? `Complete ${formatAdminCurrency(total)} · UPI paid` : posQr.status === "loading" ? "Creating Razorpay QR…" : `Waiting for UPI payment · ${formatAdminCurrency(total)}` : `Pay ${formatAdminCurrency(total)} · ${paymentMethod}`} <span>→</span></button>
-          {lastSale && <div className="pos-sale-complete"><span>✓</span><div><strong>Sale completed</strong><small>{lastSale.id} · {lastSale.total}</small></div><button type="button" onClick={() => void printOrderBill(lastSale)}>Print receipt</button></div>}
+          <div className="pos-bill-head"><span className="pos-bill-icon"><ReceiptText size={20} aria-hidden="true" /></span><div><p className="eyebrow">LIVE BILL</p><h3>Bill preview</h3></div><b>{cartUnits} item{cartUnits === 1 ? "" : "s"}</b></div>
+          {cartLines.length > 0 && renderBillPreviewItems()}
+          <div className={`pos-customer-fields${hasCartItems && (customerNameRequired || customerPhoneInvalid) ? " is-required" : ""}`}><span className="pos-customer-icon"><UserRoundPlus size={19} aria-hidden="true" /></span><div><input ref={customerNameInputRef} value={customerName} onChange={(event) => { setCustomerName(event.target.value); if (event.target.value.trim()) setCustomerNameRequired(false); }} placeholder="Customer name *" aria-label="Customer name (required)" aria-describedby={hasCartItems && customerNameRequired ? "pos-customer-name-warning" : undefined} aria-invalid={hasCartItems && customerNameRequired || undefined} aria-required="true" required disabled={!hasCartItems} /><input ref={customerPhoneInputRef} value={customerPhone} onChange={(event) => { const nextPhone = normalizeIndianMobileNumber(event.target.value); setCustomerPhone(nextPhone); if (!nextPhone || isValidIndianMobileNumber(nextPhone)) setCustomerPhoneInvalid(false); }} onBlur={() => setCustomerPhoneInvalid(Boolean(customerPhone) && !isValidIndianMobileNumber(customerPhone))} inputMode="numeric" autoComplete="tel-national" maxLength={10} placeholder="10-digit mobile number" aria-label="Customer mobile number" aria-describedby={hasCartItems && customerPhoneInvalid ? "pos-customer-phone-warning" : undefined} aria-invalid={hasCartItems && customerPhoneInvalid || undefined} disabled={!hasCartItems} />{!hasCartItems && <p className="pos-customer-disabled-note">Add an item to enable customer details.</p>}{hasCartItems && customerNameRequired && <p className="pos-customer-required-warning" id="pos-customer-name-warning" role="alert">Customer name is required to continue.</p>}{hasCartItems && customerPhoneInvalid && <p className="pos-customer-required-warning" id="pos-customer-phone-warning" role="alert">Enter a valid 10-digit Indian mobile number starting with 6–9.</p>}</div></div>
+          <div className="pos-promotion-box"><label><input disabled={readOnlyPos} aria-label="POS promotion coupon" value={posCouponCode} onChange={(event) => { setPosCouponCode(event.target.value.toUpperCase()); setPosCouponApplied(false); }} placeholder="Coupon code" /><button type="button" disabled={readOnlyPos} onClick={applyPosCoupon}>Apply</button></label><p aria-live="polite">{posCouponMessage}</p></div>
+          <div className="pos-totals"><label><span>Subtotal</span><strong>{formatPosPaymentCurrency(subtotal)}</strong></label><label><span>Discount</span><span className="pos-discount-input">₹<input value={discountValue} onChange={(event) => setDiscountValue(normalizeManualPosDiscount(event.target.value))} inputMode="decimal" placeholder="0" aria-label="POS discount" /></span></label>{appliedPosCoupon && <label><span>Coupon applied</span><strong>−{formatPosPaymentCurrency(discount)}</strong></label>}{appliedPosPromotion && <label><span>Offer applied</span><strong>−{formatPosPaymentCurrency(discount)}</strong></label>}<label><span>Tax</span><strong>Included</strong></label><label className="pos-grand-total"><span>Grand total</span><strong>{formatPosPaymentCurrency(total)}</strong></label><small>All prices include applicable taxes. At least {formatPosPaymentCurrency(minimumPosPayment || 1)} must remain payable.</small></div>
+          <div className="pos-bill-actions"><button type="button" onClick={holdSale} disabled={readOnlyPos || !cartLines.length || checkoutBusy}>Hold bill</button><button type="button" onClick={openDrafts}>Drafts{heldBills.length ? ` · ${heldBills.length}` : ""}</button><button type="button" disabled={readOnlyPos} onClick={openRefundDialog}>Return / exchange</button><button type="button" onClick={openSaleHistory}>Sale history</button></div>
+          {readOnlyPos ? <><button className="pos-pay-button" type="button" aria-haspopup="dialog" aria-expanded={localBillPreviewOpen} disabled={!cartLines.length} onClick={() => setLocalBillPreviewOpen(true)}>Preview bill · {formatPosPaymentCurrency(total)}</button><p className="pos-preview-note" role="status">Temporary preview only. Nothing is saved and no order or payment is created.</p></> : <button className="pos-pay-button" type="button" aria-haspopup="dialog" aria-expanded={paymentPanelOpen} aria-controls="pos-payment-dialog" disabled={!cartLines.length || checkoutBusy || paymentTotal <= 0} onClick={openPaymentPanel}>Continue to payment · {formatPosPaymentCurrency(total)}</button>}
+          {lastSale && <div className="pos-sale-complete"><span>✓</span><div><strong>Sale completed</strong><small>{lastSale.id} · {lastSale.total}</small></div><button type="button" onClick={() => void reprintPosSale(lastSale)}>Print receipt</button></div>}
         </aside>
       </div>
-      {variantPickerProduct && <div className="product-modal-backdrop" onClick={closeVariantPicker}><div className="product-modal-card pos-variant-modal" role="dialog" aria-modal="true" aria-labelledby="pos-variant-title" onClick={(event) => event.stopPropagation()}><button className="product-modal-close" type="button" onClick={closeVariantPicker} aria-label="Close variant selector">×</button><p className="eyebrow">SELECT VARIANT</p><h3 id="pos-variant-title">{variantPickerProduct.name}</h3><p className="field-help">This barcode belongs to a product with multiple stock options. Choose the exact variant or size before adding it to the POS bill.</p><div className="pos-variant-option-grid">{variantPickerOptions.length ? variantPickerOptions.map((selection) => <article className="pos-variant-option" key={selection.key}><span className="pos-variant-option-image">{selection.image ? <img src={selection.image} alt="" /> : <i>✦</i>}</span><div><strong>{selection.variantName || (selection.size ? `Size ${selection.size}` : variantPickerProduct.name)}</strong><small>{selection.stock > 0 ? `${selection.stock} in stock` : "Out of stock"} · {selection.price}</small></div><button className="module-primary" type="button" disabled={selection.stock <= 0 || upiPaymentActive} onClick={() => addSelection(selection, variantPickerProduct)}>Add</button></article>) : <p className="variant-empty">No variants are configured for this product.</p>}</div></div></div>}
+      {readOnlyPos && cartUnits > 0 && !localBillPreviewOpen && !localCartBarDismissed && <aside className="pos-local-cart-bar" aria-label="Temporary bill"><div role="status"><strong>{cartUnits} item{cartUnits === 1 ? "" : "s"} in bill</strong><span>{formatPosPaymentCurrency(total)}</span></div><button type="button" onClick={() => setLocalBillPreviewOpen(true)}>View bill</button><button className="pos-local-cart-close" type="button" aria-label="Dismiss bill bar" title="Dismiss bill bar" onClick={() => setLocalCartBarDismissed(true)}>×</button></aside>}
+      {readOnlyPos && localBillPreviewOpen && <div className="pos-sale-history-backdrop" onClick={() => setLocalBillPreviewOpen(false)}>
+        <section className="pos-sale-history-modal is-detail" role="dialog" aria-modal="true" aria-labelledby="pos-local-bill-preview-title" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === "Escape") setLocalBillPreviewOpen(false); }}>
+          <header><div><p className="eyebrow">LOCAL PREVIEW · NOT SAVED</p><h3 id="pos-local-bill-preview-title">Bill preview</h3><p>This is a temporary bill. No order, payment or stock change will be recorded.</p></div><button type="button" autoFocus onClick={() => setLocalBillPreviewOpen(false)}>Close preview</button></header>
+          {renderBillPreviewItems()}
+          <section className="pos-sale-detail-totals"><label><span>Subtotal</span><strong>{formatPosPaymentCurrency(subtotal)}</strong></label><label><span>Discount</span><strong>{discount ? `−${formatPosPaymentCurrency(discount)}` : "₹0"}</strong></label><label><span>Tax</span><strong>Included</strong></label><label className="grand-total"><span>Grand total</span><strong>{formatPosPaymentCurrency(total)}</strong></label></section>
+        </section>
+      </div>}
+      {saleHistoryOpen && <div className="pos-sale-history-backdrop" onClick={closeSaleHistory}>
+        <section className={`pos-sale-history-modal${viewedPosSale ? " is-detail" : ""}`} role="dialog" aria-modal="true" aria-labelledby="pos-sale-history-title" onClick={(event) => event.stopPropagation()}>
+          {viewedPosSale ? <>
+            <header><div><p className="eyebrow">COMPLETED BILL</p><h3 id="pos-sale-history-title">Order details</h3><p>Completed in-store POS bill.</p></div><button type="button" onClick={closeSaleHistory}>Close</button></header>
+            <div className="pos-sale-detail-actions"><button type="button" onClick={() => setViewedPosSale(null)}>‹ Back to sales</button><button type="button" onClick={() => void reprintPosSale(viewedPosSale)}><Printer size={15} aria-hidden="true" /> Reprint bill</button></div>
+            <section className="pos-sale-detail-order"><div><span>Order number</span><strong>{viewedPosSale.id}</strong><small>{formatPosOrderDate(viewedPosSale.createdAt || viewedPosSale.date)}</small></div><b>{formatPosPaymentCurrency(parseMoneyValue(viewedPosSale.total))}</b></section>
+            <div className="pos-sale-detail-meta"><span><small>Billing type</small><strong>Retail</strong></span><span><small>Price type</small><strong>Retail</strong></span><span><small>Payment</small><strong>{posSalePaymentDetail(viewedPosSale)}</strong></span><span><small>Refund status</small><strong>{refundStatusForSale(viewedPosSale).label}{refundStatusForSale(viewedPosSale).amount ? ` · ${formatPosPaymentCurrency(refundStatusForSale(viewedPosSale).amount)}` : ""}</strong></span></div>
+            <section className="pos-sale-detail-items"><header><strong>Products ({viewedPosSaleItems.reduce((sum, item) => sum + Math.max(0, item.quantity), 0)})</strong><span>Amount</span></header>{viewedPosSaleItems.length ? viewedPosSaleItems.map((item, index) => <article key={`${item.productId || item.name}-${index}`}><div><strong>{item.quantity} × {item.name}</strong><small>{formatPosPaymentCurrency(parseMoney(item.price))} each</small></div><b>{formatPosPaymentCurrency(parseMoney(item.price) * item.quantity)}</b></article>) : <p>No product lines were saved with this bill.</p>}</section>
+            <section className="pos-sale-detail-totals"><label><span>Subtotal</span><strong>{formatPosPaymentCurrency(viewedPosSaleSubtotal || parseMoneyValue(viewedPosSale.total))}</strong></label><label><span>Discount</span><strong>{viewedPosSaleDiscount ? `−${formatPosPaymentCurrency(viewedPosSaleDiscount)}` : "₹0"}</strong></label><label><span>GST</span><strong>Included</strong></label><label className="grand-total"><span>Grand total</span><strong>{formatPosPaymentCurrency(parseMoneyValue(viewedPosSale.total))}</strong></label></section>
+          </> : <>
+            <header><div><p className="eyebrow">POS HISTORY</p><h3 id="pos-sale-history-title">Sales &amp; activity history</h3><p>{saleHistorySection === "Sales" ? "Completed in-store POS bills, newest first." : saleHistorySection === "Returns" ? "Refund, exchange, and replacement records, newest first." : "Saved POS bills waiting to be completed."}</p></div><button type="button" onClick={closeSaleHistory}>Close</button></header>
+            <nav className="pos-history-tabs" role="tablist" aria-label="POS history section"><button type="button" role="tab" aria-selected={saleHistorySection === "Sales"} className={saleHistorySection === "Sales" ? "active" : ""} onClick={() => setSaleHistorySection("Sales")}>Sales</button><button type="button" role="tab" aria-selected={saleHistorySection === "Returns"} className={saleHistorySection === "Returns" ? "active" : ""} onClick={() => setSaleHistorySection("Returns")}>Returns</button><button type="button" role="tab" aria-selected={saleHistorySection === "Drafts"} className={saleHistorySection === "Drafts" ? "active" : ""} onClick={() => setSaleHistorySection("Drafts")}>Drafts{heldBills.length ? ` · ${heldBills.length}` : ""}</button></nav>
+            {saleHistorySection === "Sales" && <>
+            <section className="pos-sale-history-filters" aria-label="Filter POS sale history">
+              <label className="pos-sale-history-filter-search"><span>Find sale</span><input value={saleHistoryFilter} onChange={(event) => setSaleHistoryFilter(event.target.value)} placeholder="Customer name or POS bill ID" aria-label="Find sale by customer name or POS bill ID" /></label>
+              <label><span>From date</span><input type="date" value={saleHistoryDateFrom} max={saleHistoryDateTo || undefined} onChange={(event) => setSaleHistoryDateFrom(event.target.value)} /></label>
+              <label><span>To date</span><input type="date" value={saleHistoryDateTo} min={saleHistoryDateFrom || undefined} onChange={(event) => setSaleHistoryDateTo(event.target.value)} /></label>
+            </section>
+            {posSalesLoading ? <p className="pos-sale-history-empty">Loading completed POS bills…</p> : posSales.length ? filteredPosSales.length ? <div className="pos-sale-history-list">{filteredPosSales.map((order) => { const refundStatus = refundStatusForSale(order); return <article key={order.id}><div><strong>{order.id}</strong><small>{formatPosOrderDate(order.createdAt || order.date)} · {order.customerName || "Walk-in customer"}</small><small className="pos-sale-history-payment">Payment · {posSalePaymentDetail(order)}</small></div>{refundStatus.amount ? <span className="pos-sale-refund-status">{refundStatus.label}</span> : null}<b>{formatPosPaymentCurrency(parseMoneyValue(order.total))}</b><button type="button" onClick={() => setViewedPosSale(order)}>View</button></article>; })}</div> : <p className="pos-sale-history-empty">No completed POS bills match this filter.</p> : <p className="pos-sale-history-empty">No completed POS sales yet. Complete a bill and it will appear here.</p>}</>}
+            {saleHistorySection === "Returns" && <><nav className="pos-return-history-filters" aria-label="Filter POS returns">{(["All", "Refund", "Exchange", "Replacement"] as const).map((action) => <button type="button" key={action} className={returnHistoryActionFilter === action ? "active" : ""} onClick={() => setReturnHistoryActionFilter(action)}>{action}</button>)}</nav><section className="pos-sale-history-filters" aria-label="Filter POS return history"><label className="pos-sale-history-filter-search"><span>Find record</span><input value={returnHistoryFilter} onChange={(event) => setReturnHistoryFilter(event.target.value)} placeholder="Product, POS bill ID, or action" aria-label="Find POS return by product, bill ID, or action" /></label><label><span>From date</span><input type="date" value={returnHistoryDateFrom} max={returnHistoryDateTo || undefined} onChange={(event) => setReturnHistoryDateFrom(event.target.value)} /></label><label><span>To date</span><input type="date" value={returnHistoryDateTo} min={returnHistoryDateFrom || undefined} onChange={(event) => setReturnHistoryDateTo(event.target.value)} /></label></section>{posSalesLoading ? <p className="pos-sale-history-empty">Loading POS return records…</p> : posReturnHistoryEntries.length ? filteredPosReturnHistory.length ? <div className="pos-sale-history-list pos-return-history-list">{filteredPosReturnHistory.map((entry) => <article key={entry.id}><div><strong>{entry.productName}</strong><small>{entry.orderId} · {entry.customerName || "Walk-in customer"} · {formatPosOrderDate(entry.createdAt)}</small><small>{entry.reason} · {entry.paymentDetail}</small></div><span className={entry.action === "Refund" ? "pos-sale-refund-status" : ""}>{entry.action}</span><span>{entry.status}</span><b>{entry.amountLabel} · {formatPosPaymentCurrency(entry.amount)}</b></article>)}</div> : <p className="pos-sale-history-empty">No return records match this filter.</p> : <p className="pos-sale-history-empty">No refunds, exchanges, or replacements have been recorded yet.</p>}</>}
+            {saleHistorySection === "Drafts" && (heldBills.length ? <div className="pos-sale-history-list">{heldBills.map((bill) => <article key={bill.id}><div><strong>{bill.id}</strong><small>{formatPosOrderDate(bill.heldAt)} · {bill.customerName.trim() || "Walk-in customer"} · {bill.cartUnits} item{bill.cartUnits === 1 ? "" : "s"}</small></div><span>Draft</span><b>{formatPosPaymentCurrency(bill.total)}</b><button type="button" onClick={() => { setSaleHistoryOpen(false); setViewedDraft(bill); setDraftsOpen(true); }}>View</button></article>)}</div> : <p className="pos-sale-history-empty">No draft bills yet. Hold a bill to save it here.</p>)}
+          </>}
+        </section>
+      </div>}
+      {draftsOpen && <div className="pos-sale-history-backdrop" onClick={closeDrafts}>
+        <section className={`pos-sale-history-modal${viewedDraft ? " is-detail" : ""}`} role="dialog" aria-modal="true" aria-labelledby="pos-drafts-title" onClick={(event) => event.stopPropagation()}>
+          {viewedDraft ? <>
+            <header><div><p className="eyebrow">SAVED DRAFT</p><h3 id="pos-drafts-title">Draft details</h3><p>This bill is waiting to be restored and completed.</p></div><button type="button" onClick={closeDrafts}>Close</button></header>
+            <div className="pos-sale-detail-actions"><button type="button" onClick={() => setViewedDraft(null)}>‹ Back to drafts</button><button type="button" onClick={() => resumeHeldBill(viewedDraft)} disabled={readOnlyPos || Boolean(cartLines.length)}>Resume draft</button></div>
+            <section className="pos-sale-detail-order"><div><span>Draft ID</span><strong>{viewedDraft.id}</strong><small>{formatPosOrderDate(viewedDraft.heldAt)}</small></div><b>{formatPosPaymentCurrency(viewedDraft.total)}</b></section>
+            <div className="pos-sale-detail-meta"><span><small>Customer</small><strong>{viewedDraft.customerName.trim() || "Walk-in customer"}</strong></span><span><small>Phone</small><strong>{viewedDraft.customerPhone || "Not provided"}</strong></span><span><small>Coupon</small><strong>{viewedDraft.posCouponCode || "None"}</strong></span></div>
+            <section className="pos-sale-detail-items"><header><strong>Products ({viewedDraft.cartUnits})</strong><span>Amount</span></header>{viewedDraftLines.length ? viewedDraftLines.map(({ selection, quantity }) => <article key={selection.key}><div><strong>{quantity} × {selection.productName}</strong><small>{selection.sku}{selection.variantName ? ` · ${selection.variantName}` : ""}{selection.size ? ` · Size ${selection.size}` : ""} · {formatPosPaymentCurrency(parseMoney(selection.price))} each</small></div><b>{formatPosPaymentCurrency(parseMoney(selection.price) * quantity)}</b></article>) : <p>No product lines were saved with this draft.</p>}</section>
+            <section className="pos-sale-detail-totals"><label><span>Subtotal</span><strong>{formatPosPaymentCurrency(viewedDraftSubtotal)}</strong></label><label><span>Discount</span><strong>{viewedDraftDiscount ? `−${formatPosPaymentCurrency(viewedDraftDiscount)}` : "₹0"}</strong></label><label className="grand-total"><span>Draft total</span><strong>{formatPosPaymentCurrency(viewedDraft.total)}</strong></label></section>
+          </> : <>
+            <header><div><p className="eyebrow">POS DRAFTS</p><h3 id="pos-drafts-title">Draft bills</h3><p>Saved bills are ready to restore and complete.</p></div><button type="button" onClick={closeDrafts}>Close</button></header>
+            {heldBills.length ? <div className="pos-sale-history-list">{heldBills.map((bill) => <article key={bill.id}><div><strong>{bill.id}</strong><small>{formatPosOrderDate(bill.heldAt)} · {bill.customerName.trim() || "Walk-in customer"} · {bill.cartUnits} item{bill.cartUnits === 1 ? "" : "s"}</small></div><span>Draft</span><b>{formatPosPaymentCurrency(bill.total)}</b><button type="button" onClick={() => setViewedDraft(bill)}>View</button></article>)}</div> : <p className="pos-sale-history-empty">No draft bills yet. Hold a bill to save it here.</p>}
+          </>}
+        </section>
+      </div>}
+      {refundDialogOpen && <div className="pos-refund-modal-backdrop" onClick={closeRefundDialog}>
+        <section className="pos-refund-modal" role="dialog" aria-modal="true" aria-labelledby="pos-refund-title" aria-describedby="pos-refund-description" onClick={(event) => event.stopPropagation()}>
+          <header><div><p className="eyebrow">POS RETURN &amp; EXCHANGE</p><h3 id="pos-refund-title">Process returned products</h3><p id="pos-refund-description">Select the original POS bill and returned products, then choose whether to refund or exchange them. Damaged products stay outside sellable stock.</p></div><button type="button" onClick={closeRefundDialog} disabled={refundSaving}>Close</button></header>
+          <div className="pos-refund-form">
+            <label className="pos-refund-wide">Find original bill<div className="pos-refund-bill-search" onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setRefundBillSearchOpen(false); }}><input value={refundBillFilter} onFocus={() => setRefundBillSearchOpen(Boolean(refundBillFilter.trim()))} onChange={(event) => { const next = event.target.value; setRefundBillFilter(next); setRefundBillSearchOpen(Boolean(next.trim())); void selectRefundOrder(""); }} placeholder="Customer name or POS bill ID" autoComplete="off" role="combobox" aria-autocomplete="list" aria-expanded={refundBillSearchOpen && Boolean(refundBillFilter.trim())} aria-controls="pos-refund-bill-options" disabled={refundOrdersLoading || refundSaving} />{refundBillSearchOpen && Boolean(refundBillFilter.trim()) && !refundOrdersLoading && <div className="pos-refund-bill-options" id="pos-refund-bill-options" role="listbox" aria-label="Matching completed POS bills">{visibleRefundOrders.length ? visibleRefundOrders.map((order) => { const refundStatus = refundStatusForSale(order); return <button type="button" role="option" key={order.id} onMouseDown={(event) => event.preventDefault()} onClick={() => { setRefundBillFilter(order.id); setRefundBillSearchOpen(false); void selectRefundOrder(order.id); }} disabled={refundSaving}><span><strong>{order.id}</strong><small>{order.customerName || "Walk-in customer"}</small></span><em>{formatPosPaymentCurrency(parseMoneyValue(order.total))} · {formatPosOrderDate(order.createdAt || order.date)}{refundStatus.amount ? ` · ${refundStatus.label}` : ""}</em></button>; }) : <p>No completed POS bills match this search.</p>}</div>}</div></label>
+            <label>From date<input type="date" value={refundBillDateFrom} max={refundBillDateTo || undefined} onChange={(event) => { setRefundBillDateFrom(event.target.value); setRefundBillSearchOpen(false); void selectRefundOrder(""); }} disabled={refundOrdersLoading || refundSaving} /></label>
+            <label>To date<input type="date" value={refundBillDateTo} min={refundBillDateFrom || undefined} onChange={(event) => { setRefundBillDateTo(event.target.value); setRefundBillSearchOpen(false); void selectRefundOrder(""); }} disabled={refundOrdersLoading || refundSaving} /></label>
+            <label className="pos-refund-wide">Completed POS bill<select value={refundOrderId} onChange={(event) => void selectRefundOrder(event.target.value)} disabled={refundOrdersLoading || refundSaving}><option value="">{refundOrdersLoading ? "Loading POS bills…" : filteredRefundOrders.length ? "Choose a POS bill" : "No completed POS bills match this filter"}</option>{filteredRefundOrders.map((order) => { const refundStatus = refundStatusForSale(order); return <option key={order.id} value={order.id}>{order.id} · {order.customerName ? `${order.customerName} · ` : ""}{formatPosPaymentCurrency(parseMoneyValue(order.total))} · {formatPosOrderDate(order.createdAt || order.date)}{refundStatus.amount ? ` · ${refundStatus.label}` : ""}</option>; })}</select></label>
+          </div>
+          {refundSummary && <>
+            <div className="pos-return-mode" role="group" aria-label="Return action"><button type="button" className={refundMode === "Refund" ? "active" : ""} onClick={() => { setRefundMode("Refund"); setExchangeProduct(null); setExchangeCart({}); }}>Refund</button><button type="button" className={refundMode === "Exchange" ? "active" : ""} onClick={() => { setRefundMode("Exchange"); setRefundSettlementStatus("Completed"); setExchangeProduct(null); setExchangeCart({}); setExchangeProductFilter(""); }}>Exchange</button><button type="button" className={refundMode === "Replacement" ? "active" : ""} onClick={() => { setRefundMode("Replacement"); setRefundMethod("Cash"); setRefundSettlementStatus("Completed"); setExchangeProduct(null); setExchangeCart({}); }}>Replacement</button></div>
+            <section className="pos-refund-products" aria-label="Returned products"><div><strong>{refundMode === "Exchange" ? "Products being exchanged" : refundMode === "Replacement" ? "Products being replaced" : "Returned products"}</strong><small>Select every product physically returned at the counter.</small>{!hasReturnableRefundLines && <p className="pos-refund-locked-warning" role="alert">This bill has already been refunded. Its products cannot be selected again.</p>}<input value={refundProductFilter} onChange={(event) => setRefundProductFilter(event.target.value)} placeholder="Filter returned product or SKU" disabled={refundSaving} /></div>{filteredRefundLines.length ? filteredRefundLines.map((line) => { const selected = Object.prototype.hasOwnProperty.call(refundSelectedQuantities, line.id); const eligible = line.remainingEligible > 0; return <label className={`${selected ? "selected " : ""}${eligible ? "" : "unavailable"}`} key={line.id}><input type="checkbox" checked={selected} disabled={!eligible || refundSaving} onChange={(event) => setRefundSelectedQuantities((current) => { const next = { ...current }; if (event.target.checked) next[line.id] = "1"; else delete next[line.id]; return next; })} /><span><strong>{line.productName}</strong><small>{line.sku}{line.variantName ? ` · ${line.variantName}` : ""}{line.size ? ` · Size ${line.size}` : ""}</small></span><em className={eligible ? "" : "pos-returned-status"}>{eligible ? `${line.remainingEligible} eligible` : "Already refunded · cannot select again"}</em></label>; }) : <p>{refundProductFilter ? "No returned products match that filter." : "No product lines were saved with this bill."}</p>}</section>
+            {selectedRefundLines.length > 0 && <div className="pos-refund-form pos-refund-return-details">
+              {selectedRefundLines.map((line) => <label key={line.id}>{line.productName} · Return quantity<input type="number" min="1" max={line.remainingEligible} value={refundSelectedQuantities[line.id] || "1"} onChange={(event) => { setRefundSelectedQuantities((current) => ({ ...current, [line.id]: event.target.value })); setRefundDialogError(""); }} onWheel={(event) => event.currentTarget.blur()} disabled={refundSaving} /></label>)}
+              {refundMode === "Exchange" && (
+                <section className="pos-exchange-picker pos-refund-wide">
+                  <div className="pos-exchange-picker-head">
+                    <span><strong>New items for exchange</strong><small>Add one or more in-stock products. Their combined value must equal or exceed the returned items value.</small></span>
+                    <input value={exchangeProductFilter} onChange={(event) => { setExchangeProductFilter(event.target.value); setExchangeProduct(null); }} placeholder="Search product, SKU, or barcode" disabled={refundSaving} />
+                  </div>
+                  {exchangeItems.length > 0 && <div className="pos-exchange-cart" aria-label="New items selected for exchange">{exchangeItems.map((item) => <div key={item.selection.key} className="pos-exchange-selected"><span><strong>{item.selection.productName}</strong><small>{item.selection.sku}{item.selection.variantName ? ` · ${item.selection.variantName}` : ""}{item.selection.size ? ` · Size ${item.selection.size}` : ""} · {item.selection.price} each</small></span><label>Qty<input type="number" min="1" max={item.selection.stock} value={item.quantity} onChange={(event) => updateExchangeQuantity(item.selection, event.target.value)} onWheel={(event) => event.currentTarget.blur()} disabled={refundSaving} /></label><button type="button" onClick={() => updateExchangeQuantity(item.selection, "0")} disabled={refundSaving}>Remove</button></div>)}</div>}
+                  {exchangeProductForBill && exchangeOptions.length ? <div className="pos-exchange-option-list">{exchangeOptions.map((option) => <button key={option.key} type="button" onClick={() => addExchangeSelection(option)} disabled={refundSaving}><span><strong>{option.variantName || `Size ${option.size}`}</strong><small>{option.stock} in stock · {option.price}</small></span><b>Add</b></button>)}</div> : <div className="pos-exchange-option-list">{exchangeCatalog.length ? exchangeCatalog.map((product) => <button key={product.sku} type="button" onClick={() => chooseExchangeProduct(product)} disabled={refundSaving}><span><strong>{product.name}</strong><small>{product.sku} · {productAvailableStock(product)} in stock · {product.price}</small></span><b>Add</b></button>) : <p>No in-stock products with a sale price match this search.</p>}</div>}
+                </section>
+              )}
+              {refundMode === "Replacement" && <div className={`pos-replacement-note pos-refund-wide${unavailableReplacementItem ? " unavailable" : ""}`} role={unavailableReplacementItem ? "alert" : undefined}><strong>Like-for-like replacement</strong><small>{unavailableReplacementItem ? unavailableReplacementReason : "The same product, variant, and quantity will be prepared as a zero-balance replacement bill. No refund or payment is due."}</small></div>}
+              <label>Return reason<select value={refundReason} onChange={(event) => { const next = event.target.value; setRefundReason(next); if (next !== "Other") setRefundDescription(""); setRefundDialogError(""); }} disabled={refundSaving}><option value="">Select reason</option>{returnReasons.map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
+              {refundMode === "Refund" && <label>Refund method<select value={refundMethod} onChange={(event) => { const next = event.target.value as PosPaymentMethod; setRefundMethod(next); if (next === "Cash") setRefundSettlementStatus("Completed"); setRefundDialogError(""); }} disabled={refundSaving}><option>Cash</option><option>UPI</option><option>Card</option></select></label>}
+              {refundMode === "Refund" && <label>Refund status<select value={refundSettlementStatus} onChange={(event) => setRefundSettlementStatus(event.target.value as "Pending" | "Completed")} disabled={refundMethod === "Cash" || refundSaving}><option>Pending</option><option>Completed</option></select></label>}
+              {refundMode === "Refund" && (refundMethod === "Card" || refundMethod === "UPI") && <label>{refundMethod === "Card" ? "Card refund reference" : "UPI refund reference (optional)"}<input value={refundReference} onChange={(event) => { setRefundReference(event.target.value); setRefundDialogError(""); }} placeholder={refundMethod === "Card" ? "Card terminal reference" : "UPI transaction reference"} disabled={refundSaving} /></label>}
+              {refundReason === "Other" && <label className={`pos-refund-wide pos-refund-required${refundDescriptionMissing ? " missing" : ""}`}><span>Description <em>Required</em></span><textarea value={refundDescription} onChange={(event) => { setRefundDescription(event.target.value); setRefundDialogError(""); }} placeholder="Describe the return reason" required aria-invalid={refundDescriptionMissing} aria-describedby={refundDescriptionMissing ? "pos-return-description-required" : undefined} disabled={refundSaving} />{refundDescriptionMissing && <small id="pos-return-description-required" role="alert">A description is required when the return reason is Other.</small>}</label>}
+              <label className="pos-refund-damage pos-refund-wide"><input type="checkbox" checked={refundDamaged} onChange={(event) => setRefundDamaged(event.target.checked)} disabled={refundSaving} /><span><strong>Products are damaged</strong><small>{refundDamaged ? "They will be recorded as damaged and will not be added to sellable stock." : "They will be returned to the exact product or variant stock."}</small></span></label>
+            </div>}
+            {selectedRefundLines.length > 0 && (refundMode === "Exchange" ? <div className="pos-exchange-total"><span><small>Returned item value</small><strong>{formatPosPaymentCurrency(selectedRefundAmount)}</strong></span><span><small>New items value</small><strong>{formatPosPaymentCurrency(exchangeLineTotal)}</strong></span><span><small>{exchangeSelectionBelowReturnValue ? "Minimum new items value" : exchangeBalanceDue ? "Amount to collect" : "No amount due"}</small><strong>{formatPosPaymentCurrency(exchangeSelectionBelowReturnValue ? selectedRefundAmount : exchangeBalanceDue)}</strong></span></div> : refundMode === "Replacement" ? <div className="pos-exchange-total"><span><small>Return value</small><strong>{formatPosPaymentCurrency(selectedRefundAmount)}</strong></span><span><small>Replacement value</small><strong>{formatPosPaymentCurrency(replacementTotal)}</strong></span><span><small>Customer pays</small><strong>₹0</strong></span></div> : <div className="pos-refund-total"><span>Refund amount</span><strong>{formatPosPaymentCurrency(selectedRefundAmount)}</strong></div>)}
+          </>}
+          {refundDialogError && <p className="pos-refund-message" role="alert">{refundDialogError}</p>}
+          {refundActionDisabledReason && <p className="pos-refund-disabled-reason" role="status">{refundActionDisabledReason}</p>}
+          <footer><button type="button" onClick={closeRefundDialog} disabled={refundSaving}>Cancel</button><button type="button" className="pos-refund-save" onClick={() => void saveRefundDetails()} disabled={Boolean(refundActionDisabledReason)}>{refundSaving ? "Recording…" : refundMode === "Replacement" ? "Record replacement" : refundMode === "Exchange" ? "Start exchange" : refundDamaged ? "Record damaged return" : "Record return & refund"}</button></footer>
+        </section>
+      </div>}
+      {paymentPanelOpen && <div className="pos-payment-modal-backdrop" onClick={() => returnToBill()}>
+        <section className="pos-payment-modal" id="pos-payment-dialog" role="dialog" aria-modal="true" aria-labelledby="pos-payment-title" aria-describedby="pos-payment-description" onClick={(event) => event.stopPropagation()}>
+          <header className="pos-payment-modal-head">
+            <span className="pos-payment-modal-icon"><CreditCard size={22} aria-hidden="true" /></span>
+            <div><p className="eyebrow">CHECKOUT</p><h3 id="pos-payment-title">Choose payment</h3><p id="pos-payment-description">Select how the customer will pay for this bill.</p></div>
+            <button type="button" className="pos-payment-modal-close" onClick={returnToBill} aria-label="Close payment checkout"><X size={21} aria-hidden="true" /></button>
+          </header>
+          <div className="pos-payment-amount"><div><strong>Amount to collect</strong><span><ReceiptText size={13} aria-hidden="true" /> Current bill · {cartUnits} item{cartUnits === 1 ? "" : "s"}</span></div><b>{formatPosPaymentCurrency(paymentTotal)}</b></div>
+          <div className={`pos-rounding-row${roundOffEnabled ? " is-enabled" : ""}`}><div><strong>Round off bill</strong><small>{roundOffEnabled ? roundOffAmount > 0 ? `Rounded down by ${formatPosPaymentCurrency(roundOffAmount)}` : "Already a whole-rupee amount" : `Keep exact amount ${formatPosPaymentCurrency(total)}`}</small></div><button type="button" onClick={() => setRoundOffOverride((current) => !(current ?? roundOffDefault))} disabled={!paymentMethodChosen} aria-pressed={roundOffEnabled} aria-label={`${roundOffEnabled ? "Disable" : "Enable"} bill round-off`}><i aria-hidden="true" /> {roundOffStatus}</button></div>
+          <div className="pos-payment-methods" aria-label="Payment method">
+            <h4>Payment method</h4>
+            <div className="pos-payment-method-grid">
+              <button type="button" className={paymentMethodChosen && paymentMethod === "Cash" ? "selected" : ""} onClick={() => choosePaymentMethod("Cash")}><Banknote size={23} aria-hidden="true" /><span><strong>Cash</strong><small>Cash at counter</small></span><i aria-hidden="true" /></button>
+              <button type="button" className={paymentMethodChosen && paymentMethod === "UPI" ? "selected" : ""} onClick={() => choosePaymentMethod("UPI")}><QrCode size={23} aria-hidden="true" /><span><strong>UPI</strong><small>Physical scanner</small></span><i aria-hidden="true" /></button>
+              <button type="button" className={paymentMethodChosen && paymentMethod === "Card" ? "selected" : ""} onClick={() => choosePaymentMethod("Card")}><CreditCard size={23} aria-hidden="true" /><span><strong>Card</strong><small>Debit / credit card</small></span><i aria-hidden="true" /></button>
+              <button type="button" className="unavailable" disabled title="Credit payments are not configured yet"><UserRoundPlus size={23} aria-hidden="true" /><span><strong>Credit</strong><small>Coming soon</small></span><em>Unavailable</em></button>
+              <button type="button" className={paymentMethodChosen && paymentMethod === "Split" ? "selected" : ""} onClick={() => choosePaymentMethod("Split")}><SlidersHorizontal size={23} aria-hidden="true" /><span><strong>Split</strong><small>Cash + physical UPI</small></span><i aria-hidden="true" /></button>
+            </div>
+            {paymentMethodChosen && paymentMethod === "Split" && <section className="pos-split-payment" aria-label="Split cash and UPI payment"><div><strong>Split between cash and UPI</strong><small>Enter the cash amount to auto-fill the remaining UPI amount. Either amount can still be edited, and they must equal {formatPosPaymentCurrency(paymentTotal)}.</small></div><label>Cash amount<span>₹<input type="text" inputMode="decimal" value={splitCashAmount} onChange={(event) => updateSplitCashAmount(event.target.value)} placeholder="0.00" aria-label="Cash split amount" autoComplete="off" /></span></label><label>UPI amount<span>₹<input type="text" inputMode="decimal" value={splitUpiAmount} onChange={(event) => setSplitUpiAmount(event.target.value.replace(/[^0-9.]/g, ""))} placeholder="0.00" aria-label="UPI split amount" autoComplete="off" /></span></label><p className={splitPaymentIsComplete ? "is-balanced" : ""} role="status">{splitPaymentIsComplete ? `Balanced · Cash ${formatPosPaymentCurrency((splitCashPaise || 0) / 100)} + UPI ${formatPosPaymentCurrency((splitUpiPaise || 0) / 100)}` : splitPaymentDifference === null ? "Enter a valid amount for both Cash and UPI." : splitPaymentDifference > 0 ? `${formatPosPaymentCurrency(splitPaymentDifference / 100)} still to collect.` : `${formatPosPaymentCurrency(Math.abs(splitPaymentDifference) / 100)} too much entered.`}</p></section>}
+            {!paymentMethodChosen && <p className="pos-payment-choice-help">Choose a payment method to continue.</p>}
+          </div>
+          {error && <p className="pos-payment-checkout-error" role="alert">{error}</p>}
+          <footer className="pos-payment-modal-actions"><button type="button" onClick={returnToBill}>Back to bill</button><button type="button" className="pos-payment-confirm" disabled={!paymentMethodChosen || checkoutBusy || paymentTotal <= 0 || paymentMethod === "Split" && !splitPaymentIsComplete} onClick={payPosBill}>{paymentMethodChosen ? posPayLabel : "Confirm payment"}</button></footer>
+        </section>
+      </div>}
+      {variantPickerProduct && <div className="product-modal-backdrop" onClick={closeVariantPicker}><div className="product-modal-card pos-variant-modal" role="dialog" aria-modal="true" aria-labelledby="pos-variant-title" onClick={(event) => event.stopPropagation()}><button className="product-modal-close" type="button" onClick={closeVariantPicker} aria-label="Close variant selector">×</button><p className="eyebrow">SELECT VARIANT</p><h3 id="pos-variant-title">{variantPickerProduct.name}</h3><p className="field-help">This barcode belongs to a product with multiple stock options. Choose the exact in-stock option with a sale price before adding it to the POS bill.</p><div className="pos-variant-option-grid">{variantPickerOptions.length ? variantPickerOptions.map((selection) => { const hasSalePrice = hasPosSalePrice(selection); const unavailableReason = selection.stock <= 0 ? "Out of stock" : !hasSalePrice ? "Set sale price in Admin" : ""; return <article className="pos-variant-option" key={selection.key}><span className="pos-variant-option-image">{selection.image ? <img src={selection.image} alt="" /> : <i>✦</i>}</span><div><strong>{selection.variantName || (selection.size ? `Size ${selection.size}` : variantPickerProduct.name)}</strong><small>{unavailableReason || `${selection.stock} in stock`} · {selection.price}</small></div><button className="module-primary" type="button" disabled={Boolean(unavailableReason)} onClick={() => addSelection(selection, variantPickerProduct)}>{unavailableReason ? "Unavailable" : "Add"}</button></article>; }) : <p className="variant-empty">No variants are configured for this product.</p>}</div></div></div>}
     </section>
   );
+}
+
+function PurchaseEntryProductWorkspace({ onNotify }: { onNotify: (message: string) => void }) {
+  const [addingProduct, setAddingProduct] = useState(false);
+  useEffect(() => {
+    if (!addingProduct) return;
+    const previousFocus = document.activeElement;
+    const frame = window.requestAnimationFrame(() => document.querySelector<HTMLElement>('[aria-labelledby="add-product-title"] button')?.focus());
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === "Escape") setAddingProduct(false); };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("keydown", closeOnEscape);
+      if (previousFocus instanceof HTMLElement) previousFocus.focus({ preventScroll: true });
+    };
+  }, [addingProduct]);
+  return <>
+    <PurchaseEntryWorkspace onNotify={onNotify} onAddProduct={() => setAddingProduct(true)} />
+    {addingProduct && <ProductLibraryWorkspace onNotify={onNotify} productDialogOnly onProductDialogClose={() => setAddingProduct(false)} />}
+  </>;
 }
 
 function ProductLibraryWorkspace({
@@ -9782,11 +12322,25 @@ function ProductLibraryWorkspace({
   productScannerRequest = 0,
   scannerOnly = false,
   purchaseEntryMode = false,
+  productDialogOnly = false,
+  damageOnly = false,
+  onProductDialogClose,
+  searchQuery,
+  onSearchChange,
+  damageProductSku = "",
+  onDamageRequestHandled,
 }: {
   onNotify: (message: string) => void;
   productScannerRequest?: number;
   scannerOnly?: boolean;
   purchaseEntryMode?: boolean;
+  productDialogOnly?: boolean;
+  damageOnly?: boolean;
+  onProductDialogClose?: () => void;
+  searchQuery?: string;
+  onSearchChange?: (value: string) => void;
+  damageProductSku?: string;
+  onDamageRequestHandled?: () => void;
 }) {
   const [products, setProducts] = useState(adminProducts);
   const [suppliers, setSuppliers] = useState<SupplierRecord[]>([]);
@@ -9795,14 +12349,29 @@ function ProductLibraryWorkspace({
   const [selectedProduct, setSelectedProduct] = useState<AdminProduct | null>(
     null,
   );
-  const [isAdding, setIsAdding] = useState(false);
+  const [isAdding, setIsAdding] = useState(productDialogOnly);
+  const [productDialogReady, setProductDialogReady] = useState(!productDialogOnly);
+  const [productDialogError, setProductDialogError] = useState("");
   const [isEditing, setIsEditing] = useState(false);
   const [damageFormOpen, setDamageFormOpen] = useState(false);
   const [damageSaving, setDamageSaving] = useState(false);
   const [damageQuantity, setDamageQuantity] = useState("1");
   const [damageReason, setDamageReason] = useState("");
   const [damageVariantKey, setDamageVariantKey] = useState("");
-  const [productSearch, setProductSearch] = useState("");
+  const [damageFieldErrors, setDamageFieldErrors] = useState<Partial<Record<DamageField, string>>>({});
+  const [damageSubmitError, setDamageSubmitError] = useState("");
+  const [damageRetryPending, setDamageRetryPending] = useState(false);
+  const damageFormRef = useRef<HTMLFormElement>(null);
+  const damageSaveLock = useRef(false);
+  const damagePendingSave = useRef<null | {
+    product: AdminProduct;
+    task: ReturnType<typeof createDamageSaveTask>;
+    commit: () => void;
+  }>(null);
+  const handledDamageSkuRef = useRef("");
+  const [localProductSearch, setLocalProductSearch] = useState("");
+  const productSearch = searchQuery ?? localProductSearch;
+  const setProductSearch = onSearchChange ?? setLocalProductSearch;
   const [productCategoryFilter, setProductCategoryFilter] = useState("all");
   const [productVariantFilter, setProductVariantFilter] = useState("all");
   const [productSupplierFilter, setProductSupplierFilter] = useState("all");
@@ -9825,8 +12394,13 @@ function ProductLibraryWorkspace({
     hsnCode: "",
     billName: "",
     supplierName: "",
+    description: "",
+    unit: "Pieces",
+    returnEligible: true,
+    customerVisible: true,
     markup: "50",
     gstRate: "",
+    priceMode: "automatic" as ProductPriceMode,
     costWithGst: "₹",
     sizes: "",
     sizeStock: {} as Record<string, number | "">,
@@ -9858,10 +12432,17 @@ function ProductLibraryWorkspace({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const newProductImageInputRef = useRef<HTMLInputElement>(null);
   const newProductHoverImageInputRef = useRef<HTMLInputElement>(null);
+  const newProductNameInputRef = useRef<HTMLInputElement>(null);
+  const newProductHsnInputRef = useRef<HTMLInputElement>(null);
+  const newProductBarcodeInputRef = useRef<HTMLInputElement>(null);
   const editProductImageInputRef = useRef<HTMLInputElement>(null);
   const editProductHoverImageInputRef = useRef<HTMLInputElement>(null);
+  const editProductNameInputRef = useRef<HTMLInputElement>(null);
+  const editProductHsnInputRef = useRef<HTMLInputElement>(null);
+  const editProductBarcodeInputRef = useRef<HTMLInputElement>(null);
   const newVariantImageInputRefs = useRef<Record<number, HTMLInputElement | null>>({});
   const editVariantImageInputRefs = useRef<Record<number, HTMLInputElement | null>>({});
+  const [productFormError, setProductFormError] = useState<{ field: ProductFormErrorField; message: string } | null>(null);
   const [newProduct, setNewProduct] = useState({
     name: "",
     category: "Earrings",
@@ -9873,14 +12454,26 @@ function ProductLibraryWorkspace({
     hsnCode: "",
     billName: "",
     supplierName: "",
+    description: "",
+    unit: "Pieces",
+    returnEligible: true,
+    customerVisible: false,
     markup: "50",
     gstRate: "",
+    priceMode: "manual" as ProductPriceMode,
     costWithGst: "₹",
     sizes: "",
     sizeStock: {} as Record<string, number | "">,
     variants: [] as ProductVariant[],
     variantType: "normal" as ProductVariantType,
   });
+  const focusRequiredProductField = (field: ProductFormErrorField, message: string, input: HTMLInputElement | null) => {
+    setProductFormError({ field, message });
+    window.requestAnimationFrame(() => {
+      input?.scrollIntoView({ block: "center", behavior: "smooth" });
+      input?.focus();
+    });
+  };
   useEffect(() => {
     if (productScannerRequest > 0) setScannerOpen(true);
   }, [productScannerRequest]);
@@ -9894,26 +12487,20 @@ function ProductLibraryWorkspace({
     let active = true;
     const loadSuppliers = async () => {
       const remote = await fetchStoreSetting("suppliers");
-      const stored = remote.value || window.localStorage.getItem(localSuppliersKey);
+      const stored = remote.value || browserLocalStorage.getItem(localSuppliersKey);
       const parsedSuppliers = parseSupplierRecords(stored);
       const ensured = ensurePreferredSupplier(parsedSuppliers);
       const next = ensured.suppliers;
       if (!active) return;
       setSuppliers(next);
-      const defaultSupplierName = next.find((supplier) => supplier.isDefault)?.name || "";
-      if (defaultSupplierName) {
-        setNewProduct((current) => current.supplierName ? current : { ...current, supplierName: defaultSupplierName });
-      }
       if (remote.value || ensured.changed) {
         if (ensured.changed) await saveStoreSetting("suppliers", JSON.stringify(next));
         persistSuppliers(next);
       }
     };
     const syncSuppliers = () => {
-      const next = ensurePreferredSupplier(parseSupplierRecords(window.localStorage.getItem(localSuppliersKey))).suppliers;
+      const next = ensurePreferredSupplier(parseSupplierRecords(browserLocalStorage.getItem(localSuppliersKey))).suppliers;
       setSuppliers(next);
-      const defaultSupplierName = next.find((supplier) => supplier.isDefault)?.name || "";
-      if (defaultSupplierName) setNewProduct((current) => current.supplierName ? current : { ...current, supplierName: defaultSupplierName });
     };
     void loadSuppliers();
     window.addEventListener("fanzzy-suppliers-updated", syncSuppliers);
@@ -9927,7 +12514,7 @@ function ProductLibraryWorkspace({
   useEffect(() => {
     let active = true;
     const readLocalCategories = () => {
-      const stored = window.localStorage.getItem("fanzzy-categories");
+      const stored = browserLocalStorage.getItem("fanzzy-categories");
       if (!stored) return;
       try {
         const parsed = JSON.parse(stored) as Array<{ name?: string; pieces?: number; image?: string; section?: CategorySection }>;
@@ -9944,7 +12531,7 @@ function ProductLibraryWorkspace({
           );
         }
       } catch {
-        window.localStorage.removeItem("fanzzy-categories");
+        browserLocalStorage.removeItem("fanzzy-categories");
       }
     };
     const loadCategories = async () => {
@@ -9972,7 +12559,7 @@ function ProductLibraryWorkspace({
         }
       }
       if (!remote.error && remote.data) {
-        const stored = window.localStorage.getItem("fanzzy-categories");
+        const stored = browserLocalStorage.getItem("fanzzy-categories");
         let localCategories: Array<{ name: string; pieces: number; image?: string; section?: CategorySection }> = [];
         if (stored) {
           try {
@@ -9988,7 +12575,7 @@ function ProductLibraryWorkspace({
                 }));
             }
           } catch {
-            window.localStorage.removeItem("fanzzy-categories");
+            browserLocalStorage.removeItem("fanzzy-categories");
           }
         }
         const knownCategories = mergeCatalogCategories(sharedCategories, localCategories);
@@ -10035,7 +12622,7 @@ function ProductLibraryWorkspace({
     let active = true;
     const loadDamages = async () => {
       const remote = await fetchStoreSetting("productDamages");
-      const stored = remote.value || window.localStorage.getItem(localProductDamagesKey);
+      const stored = remote.value || browserLocalStorage.getItem(localProductDamagesKey);
       if (!stored) return;
       try {
         const parsed = JSON.parse(stored) as ProductDamageMap;
@@ -10049,7 +12636,7 @@ function ProductLibraryWorkspace({
     };
     void loadDamages();
     const syncDamages = () => {
-      const stored = window.localStorage.getItem(localProductDamagesKey);
+      const stored = browserLocalStorage.getItem(localProductDamagesKey);
       if (!stored) return;
       try {
         const parsed = JSON.parse(stored) as ProductDamageMap;
@@ -10082,6 +12669,9 @@ function ProductLibraryWorkspace({
         sizeStockRemote,
         imageAdjustmentsRemote,
         promotionalOffersRemote,
+        productDetailsRemote,
+        weightedCostsRemote,
+        purchaseEntriesRemote,
       ] = await Promise.all([
         fetchCatalogProducts(),
         fetchStoreSetting("productBarcodes"),
@@ -10095,8 +12685,16 @@ function ProductLibraryWorkspace({
         fetchStoreSetting("productSizeStock"),
         fetchStoreSetting("productImageAdjustments"),
         fetchStoreSetting("promotionalOffers"),
+        fetchStoreSetting(productDetailsSettingKey),
+        fetchStoreSetting(weightedAverageCostsSettingKey),
+        fetchStoreSetting("purchaseEntries"),
       ]);
-      const storedPromotionalOffers = promotionalOffersRemote.value || window.localStorage.getItem(promotionStorageKey);
+      // Product creation only requires the shared catalogue. The remaining
+      // reads are optional metadata and must not leave a local product form
+      // permanently disabled when an older database has not stored one yet.
+      const productSetupError = Boolean(remote.error);
+      if (active && productDialogOnly && productSetupError) setProductDialogError("Could not load product setup. Close and reopen this form to try again.");
+      const storedPromotionalOffers = promotionalOffersRemote.value || browserLocalStorage.getItem(promotionStorageKey);
       if (storedPromotionalOffers) {
         try {
           const parsed = JSON.parse(storedPromotionalOffers) as unknown[];
@@ -10109,12 +12707,21 @@ function ProductLibraryWorkspace({
       let hsnCodeMap: Record<string, string> = {};
       let billNameMap: Record<string, string> = {};
       let supplierNameMap: Record<string, string> = {};
-      let pricingMap: Record<string, { gstRate?: number; markup?: number }> = {};
+      let pricingMap: Record<string, ProductPricingRule> = {};
       let variantsMap: Record<string, ProductVariant[]> = {};
       let variantTypeMap: Record<string, ProductVariantType> = {};
       let sizesMap: Record<string, string[]> = {};
       let sizeStockMap: Record<string, Record<string, number>> = {};
       let imageAdjustmentsMap: Record<string, ProductImageAdjustments> = {};
+      const productDetailsMap = parseProductDetails(
+        productDetailsRemote.value || browserLocalStorage.getItem(localProductDetailsKey),
+      );
+      const weightedCostsMap = parseWeightedAverageCosts(
+        weightedCostsRemote.value || browserLocalStorage.getItem(localWeightedAverageCostsKey),
+      );
+      const purchaseSupplierNameMap = supplierAssignmentsFromPurchases(
+        purchaseEntriesRemote.value || browserLocalStorage.getItem(localPurchaseEntriesKey),
+      );
       if (barcodeRemote.value) {
         try {
           const parsed = JSON.parse(barcodeRemote.value) as Record<string, unknown>;
@@ -10165,7 +12772,7 @@ function ProductLibraryWorkspace({
       }
       if (pricingRemote.value) {
         try {
-          const parsed = JSON.parse(pricingRemote.value) as Record<string, { gstRate?: number; markup?: number }>;
+          const parsed = JSON.parse(pricingRemote.value) as Record<string, ProductPricingRule>;
           if (parsed && typeof parsed === "object") pricingMap = parsed;
         } catch {
           pricingMap = {};
@@ -10219,7 +12826,7 @@ function ProductLibraryWorkspace({
       }
       const localVariantsMap: Record<string, ProductVariant[]> = {};
       const localSizesMap: Record<string, string[]> = {};
-      const storedVariantCache = window.localStorage.getItem(localProductVariantsKey);
+      const storedVariantCache = browserLocalStorage.getItem(localProductVariantsKey);
       if (storedVariantCache) {
         try {
           const parsed = JSON.parse(storedVariantCache) as Record<string, ProductVariant[]>;
@@ -10232,7 +12839,7 @@ function ProductLibraryWorkspace({
           // Ignore malformed local variant cache.
         }
       }
-      const storedCatalog = window.localStorage.getItem("fanzzy-products");
+      const storedCatalog = browserLocalStorage.getItem(dataCacheKey("fanzzy-products"));
       if (storedCatalog) {
         try {
           const parsed = JSON.parse(storedCatalog) as Array<{ sku?: string; variants?: ProductVariant[]; sizes?: string[] }>;
@@ -10259,7 +12866,9 @@ function ProductLibraryWorkspace({
           const sizeStock = Object.keys(savedSizeStock).length
             ? savedSizeStock
             : Object.fromEntries(variants.filter((variant) => variant.size && variant.stock !== undefined).map((variant) => [variant.size!, variant.stock!]));
-          const supplierName = supplierNameMap[product.sku] || "";
+          const supplierName = supplierNameMap[product.sku] || purchaseSupplierNameMap[product.sku] || "";
+          const productDetails = productDetailsMap[product.sku] || {};
+          const weightedCost = weightedCostsMap[product.sku];
           const gstRate = pricingMap[product.sku]?.gstRate || 0;
           const savedMarkup = pricingMap[product.sku]?.markup;
           const markup = savedMarkup ?? Number(calculateMarkupFromSellingPrice(`₹${(product.cost ?? 0).toLocaleString("en-IN")}`, String(gstRate), String(product.price)));
@@ -10274,6 +12883,7 @@ function ProductLibraryWorkspace({
           category: product.category,
           stock: product.stock,
           status: product.status,
+          customerVisible: product.customerVisible !== false,
           image: product.image || adminPlaceholderImage,
           hoverImage:
             product.hoverImage || product.image || adminPlaceholderImage,
@@ -10281,8 +12891,14 @@ function ProductLibraryWorkspace({
           hsnCode: hsnCodeMap[product.sku] || "",
           billName: billNameMap[product.sku] || "",
           supplierName,
+          description: productDetails.description || "",
+          unit: productDetails.unit || "Pieces",
+          returnEligible: productDetails.returnEligible !== false,
+          weightedAverageCost: weightedCost?.cost,
+          weightedAverageQuantity: weightedCost?.quantity,
           gstRate,
           markup: normalizedMarkup,
+           priceMode: pricingMap[product.sku]?.priceMode === "automatic" ? "automatic" : "manual",
           costWithGst: pricing.costWithGst,
            sizes,
            sizeStock,
@@ -10302,10 +12918,11 @@ function ProductLibraryWorkspace({
         // into it, otherwise a product deleted on one device can be resurrected
         // by an older localStorage snapshot on another device.
         setProducts(mapped);
+        if (productDialogOnly && !productSetupError) setProductDialogReady(true);
         persistCatalog(mapped);
         return;
       }
-      const stored = window.localStorage.getItem("fanzzy-products");
+      const stored = browserLocalStorage.getItem(dataCacheKey("fanzzy-products"));
       if (!stored) return;
       try {
         const parsed = JSON.parse(stored) as Array<
@@ -10331,7 +12948,9 @@ function ProductLibraryWorkspace({
                 const localVariants = product.variants?.length ? product.variants : variantsMap[sku]?.length ? variantsMap[sku] : localVariantsMap[sku] || [];
                 const localSizes = product.sizes?.length ? product.sizes : sizesMap[sku]?.length ? sizesMap[sku] : localSizesMap[sku] || Array.from(new Set(localVariants.map((variant) => variant.size).filter((size): size is string => Boolean(size))));
                 const localSizeStock = product.sizeStock || sizeStockMap[sku] || Object.fromEntries(localVariants.filter((variant) => variant.size && variant.stock !== undefined).map((variant) => [variant.size!, variant.stock!]));
-                const supplierName = product.supplierName || supplierNameMap[sku] || "";
+                const supplierName = product.supplierName || supplierNameMap[sku] || purchaseSupplierNameMap[sku] || "";
+                const productDetails = productDetailsMap[sku] || {};
+                const weightedCost = weightedCostsMap[sku];
                 const gstRate = product.gstRate ?? pricingMap[sku]?.gstRate ?? 0;
                 const savedMarkup = product.markup ?? pricingMap[sku]?.markup;
                 const markup = savedMarkup ?? Number(calculateMarkupFromSellingPrice(String(rawCost ?? "₹0"), String(gstRate), String(rawPrice ?? "₹0")));
@@ -10349,6 +12968,7 @@ function ProductLibraryWorkspace({
                   category: product.category || "Uncategorised",
                   stock: product.stock ?? 0,
                   status: product.status ?? "Published",
+                  customerVisible: product.customerVisible !== false,
                   image: product.image || adminPlaceholderImage,
                   hoverImage:
                     product.hoverImage ||
@@ -10358,8 +12978,14 @@ function ProductLibraryWorkspace({
                   hsnCode: product.hsnCode || hsnCodeMap[sku] || "",
                   billName: product.billName || billNameMap[sku] || "",
                   supplierName,
+                  description: product.description || productDetails.description || "",
+                  unit: product.unit || productDetails.unit || "Pieces",
+                  returnEligible: product.returnEligible ?? productDetails.returnEligible ?? true,
+                  weightedAverageCost: product.weightedAverageCost ?? weightedCost?.cost,
+                  weightedAverageQuantity: product.weightedAverageQuantity ?? weightedCost?.quantity,
                   gstRate,
                   markup: normalizedMarkup,
+                  priceMode: product.priceMode ?? pricingMap[sku]?.priceMode ?? "manual",
                   costWithGst: pricing.costWithGst,
            sizes: localSizes,
            sizeStock: localSizeStock,
@@ -10374,12 +13000,20 @@ function ProductLibraryWorkspace({
           persistCatalog(mapped);
         }
       } catch {
-        window.localStorage.removeItem("fanzzy-products");
+        browserLocalStorage.removeItem(dataCacheKey("fanzzy-products"));
       }
     };
     void loadProducts();
+    const refreshProducts = () => { void loadProducts(); };
+    const refreshProductsFromStorage = (event: StorageEvent) => {
+      if (!event.key || event.key === dataCacheKey("fanzzy-products") || event.key === localProductVariantsKey) refreshProducts();
+    };
+    const unsubscribeFromCatalogProducts = subscribeToCatalogProducts(refreshProducts);
+    window.addEventListener("storage", refreshProductsFromStorage);
     return () => {
       active = false;
+      unsubscribeFromCatalogProducts();
+      window.removeEventListener("storage", refreshProductsFromStorage);
     };
   }, []);
   const resolveProductCategory = useMemo(() => createProductCategoryResolver(catalogCategories), [catalogCategories]);
@@ -10403,34 +13037,45 @@ function ProductLibraryWorkspace({
       setProductCategoryFilter(matchingCategory);
     }
   }, [categoryOptions, productCategoryFilter]);
+  const productMatchesBaseFilters = useCallback((product: AdminProduct) => {
+    const query = productSearch.trim().toLowerCase();
+    const variants = product.variants || [];
+    const matchesSearch = !query || [
+      product.name,
+      product.sku,
+      product.barcode,
+      product.category,
+      ...(product.sizes || []),
+      ...variants.map((variant) => variant.name),
+    ].some((value) => String(value || "").toLowerCase().includes(query));
+    const matchesCategory = productCategoryFilter === "all"
+      || resolveProductCategory(product.category).toLowerCase() === productCategoryFilter.trim().toLowerCase();
+    const matchesVariant = productVariantFilter === "all"
+      || (productVariantFilter === "with-variants" && productHasVariantsForFilter(product));
+    return matchesSearch && matchesCategory && matchesVariant;
+  }, [productCategoryFilter, productSearch, productVariantFilter, resolveProductCategory]);
   const productSuppliers = useMemo(
-    () => Array.from(new Set([
-      ...suppliers.map((supplier) => supplier.name),
-      ...products.map((product) => product.supplierName || ""),
-    ].map((name) => name.trim()).filter(Boolean))).sort((a, b) => a.localeCompare(b)),
+    () => supplierOptionsForProducts(products.filter(productMatchesBaseFilters)),
+    [productMatchesBaseFilters, products],
+  );
+  const supplierFormOptions = useMemo(
+    () => supplierOptionsForProducts([
+      ...products,
+      ...suppliers.map((supplier) => ({ supplierName: supplier.name })),
+    ]),
     [products, suppliers],
   );
-  const filteredProducts = useMemo(() => {
-    const query = productSearch.trim().toLowerCase();
-    return products.filter((product) => {
-      const variants = product.variants || [];
-      const matchesSearch = !query || [
-        product.name,
-        product.sku,
-        product.barcode,
-        product.category,
-        ...(product.sizes || []),
-        ...variants.map((variant) => variant.name),
-      ].some((value) => String(value || "").toLowerCase().includes(query));
-      const matchesCategory = productCategoryFilter === "all"
-        || resolveProductCategory(product.category).toLowerCase() === productCategoryFilter.trim().toLowerCase();
-      const matchesVariant = productVariantFilter === "all"
-        || (productVariantFilter === "with-variants" && variants.length > 0);
-      const matchesSupplier = productSupplierFilter === "all"
-        || product.supplierName?.trim().toLowerCase() === productSupplierFilter.trim().toLowerCase();
-      return matchesSearch && matchesCategory && matchesVariant && matchesSupplier;
-    });
-  }, [resolveProductCategory, productCategoryFilter, productSearch, productSupplierFilter, productVariantFilter, products]);
+  useEffect(() => {
+    if (productSupplierFilter === "all") return;
+    if (!productSuppliers.some((supplier) => supplierFilterKey(supplier) === supplierFilterKey(productSupplierFilter))) {
+      setProductSupplierFilter("all");
+    }
+  }, [productSupplierFilter, productSuppliers]);
+  const filteredProducts = useMemo(
+    () => products.filter((product) => productMatchesBaseFilters(product)
+      && matchesProductSupplierFilter(product, productSupplierFilter)),
+    [productMatchesBaseFilters, productSupplierFilter, products],
+  );
   const selectedBarcodeProductCount = Object.keys(selectedBarcodeCopies).length;
   const selectedBarcodeLabelCount = Object.values(selectedBarcodeCopies).reduce((sum, copies) => sum + copies, 0);
   const allVisibleBarcodesSelected = filteredProducts.length > 0
@@ -10474,35 +13119,71 @@ function ProductLibraryWorkspace({
           : {}),
       };
       if (field === "cost" || field === "gstRate" || field === "markup" || field === "category") {
-        const roundSellingPrice = productCategorySection(next.category, catalogCategories) !== "luxury" && Number(next.markup) === thrissurMarginPercentage;
-        const pricing = calculatePricing(next.cost, next.gstRate, next.markup, roundSellingPrice);
+        const pricing = calculatePricing(next.cost, next.gstRate, next.markup, true);
         next.costWithGst = pricing.costWithGst;
-        if (parseMoney(next.cost) > 0) next.price = pricing.price;
+        if (next.priceMode === "automatic" && parseMoney(next.cost) > 0) next.price = pricing.price;
       }
-      if (field === "price") next.markup = calculateMarkupFromSellingPrice(next.cost, next.gstRate, next.price);
       return next;
     });
-  const openDamageForm = (product: AdminProduct) => {
+  const openDamageForm = useCallback((product: AdminProduct) => {
+    if (damageSaveLock.current) return;
+    if (damagePendingSave.current) {
+      setSelectedProduct(damagePendingSave.current.product);
+      setDamageFormOpen(true);
+      return;
+    }
     setSelectedProduct(product);
     setIsAdding(false);
     setIsEditing(false);
     setDamageQuantity("1");
     setDamageReason("");
     setDamageVariantKey("");
+    setDamageFieldErrors({});
+    setDamageSubmitError("");
+    setDamageRetryPending(false);
     setDamageFormOpen(true);
-  };
+  }, []);
+  useEffect(() => {
+    if (!damageProductSku || handledDamageSkuRef.current === damageProductSku) return;
+    const product = products.find((item) => item.sku === damageProductSku);
+    if (!product) return;
+    handledDamageSkuRef.current = damageProductSku;
+    openDamageForm(product);
+    onDamageRequestHandled?.();
+  }, [damageProductSku, onDamageRequestHandled, openDamageForm, products]);
   const saveDamage = async () => {
-    if (!selectedProduct || damageSaving) return;
+    if (!selectedProduct || damageSaveLock.current) return;
+    const showFieldError = (field: DamageField, message: string) => {
+      setDamageFieldErrors((errors) => ({ ...errors, [field]: message }));
+      requestAnimationFrame(() => {
+        const input = damageFormRef.current?.querySelector<HTMLElement>(`[name="${field}"]`);
+        input?.focus({ preventScroll: true });
+        input?.scrollIntoView({ block: "center", behavior: "smooth" });
+      });
+    };
+    setDamageSubmitError("");
+    if (damagePendingSave.current) {
+      damageSaveLock.current = true;
+      setDamageSaving(true);
+      try {
+        await damagePendingSave.current.task.save();
+        damagePendingSave.current.commit();
+        damagePendingSave.current = null;
+        setDamageRetryPending(false);
+      } catch (error) {
+        setDamageSubmitError(error instanceof Error ? error.message : "Could not save damage. Retry this adjustment.");
+      } finally {
+        damageSaveLock.current = false;
+        setDamageSaving(false);
+      }
+      return;
+    }
+    const { quantity, reason, errors } = validateDamageFields(damageQuantity, damageReason);
+    setDamageFieldErrors(errors);
+    const firstError = Object.entries(errors)[0] as [DamageField, string] | undefined;
+    if (firstError) return showFieldError(...firstError);
+    damageSaveLock.current = true;
     setDamageSaving(true);
-    const quantity = Math.floor(Number(damageQuantity));
-    if (!Number.isFinite(quantity) || quantity < 1) {
-      setDamageSaving(false);
-      return onNotify("Enter a valid damaged quantity");
-    }
-    if (!damageReason.trim()) {
-      setDamageSaving(false);
-      return onNotify("Add a reason for the damaged stock");
-    }
 
     try {
       const variants = (selectedProduct.variants || []).map((variant) => ({ ...variant }));
@@ -10512,7 +13193,7 @@ function ProductLibraryWorkspace({
       if (damageVariantKey.startsWith("variant:")) {
         const index = Number(damageVariantKey.split(":")[1]);
         const variant = variants[index];
-        if (!variant) return onNotify("Select a valid variant or size");
+        if (!variant) return showFieldError("variant", "Select a valid variant or size.");
         const label = selectedProduct.variantType === "size"
           ? (variant.size || variant.name || `Size ${index + 1}`)
           : (variant.name || `Option ${index + 1}`);
@@ -10520,18 +13201,18 @@ function ProductLibraryWorkspace({
           ? Number(variant.stock ?? sizeStock[label] ?? 0)
           : Number(variant.stock || 0);
         stockScope = label;
-        if (quantity > availableStock) return onNotify(`Only ${availableStock} units available for ${label}`);
+        if (quantity > availableStock) return showFieldError("quantity", `Only ${availableStock} units available for ${label}.`);
         variant.stock = availableStock - quantity;
         if (selectedProduct.variantType === "size") sizeStock[label] = availableStock - quantity;
       } else if (damageVariantKey.startsWith("size:")) {
         const size = damageVariantKey.slice(5);
         availableStock = Number(sizeStock[size] || 0);
         stockScope = `Size ${size}`;
-        if (quantity > availableStock) return onNotify(`Only ${availableStock} units available for Size ${size}`);
+        if (quantity > availableStock) return showFieldError("quantity", `Only ${availableStock} units available for Size ${size}.`);
         sizeStock[size] = availableStock - quantity;
       } else {
-        if (damageOptions.length) return onNotify("Select the variant or size that was damaged");
-        if (quantity > availableStock) return onNotify(`Only ${availableStock} units available`);
+        if (damageOptions.length) return showFieldError("variant", "Select the variant or size that was damaged.");
+        if (quantity > availableStock) return showFieldError("quantity", `Only ${availableStock} units available.`);
       }
       const liveStock = variants.length
         ? variants.reduce((total, variant) => total + Math.max(0, Number(variant.stock) || 0), 0)
@@ -10543,7 +13224,7 @@ function ProductLibraryWorkspace({
         stock: liveStock,
         sizeStock,
         variants,
-        status: liveStock > 0 ? "Published" : "Draft",
+        status: liveStock > 0 ? selectedProduct.status : "Draft",
       };
       const nextProducts = products.map((product) => product.sku === selectedProduct.sku ? updated : product);
       const nextRecord: ProductDamageRecord = {
@@ -10551,7 +13232,7 @@ function ProductLibraryWorkspace({
         sku: selectedProduct.sku,
         productName: selectedProduct.name,
         quantity,
-        reason: damageReason.trim(),
+        reason,
         stockScope,
         createdAt: new Date().toISOString(),
       };
@@ -10559,29 +13240,36 @@ function ProductLibraryWorkspace({
         ...productDamages,
         [selectedProduct.sku]: [...(productDamages[selectedProduct.sku] || []), nextRecord],
       };
-      let remoteProductError: Error | null = null;
-      let settingErrors: Array<Error | null | void> = [];
-      try {
-        remoteProductError = await saveCatalogProduct(toCatalogProduct(updated));
-        settingErrors = await Promise.all([
-          saveProductSizes(nextProducts),
-          saveProductSizeStock(nextProducts),
-          saveProductVariants(nextProducts),
-          saveProductVariantTypes(nextProducts),
-          saveStoreSetting("productDamages", JSON.stringify(nextDamages)),
-        ]);
-      } catch (error) {
-        settingErrors = [error instanceof Error ? error : new Error(String(error))];
-      }
-      setProducts(nextProducts);
-      setSelectedProduct(updated);
-      setProductDamages(nextDamages);
-      persistCatalog(nextProducts);
-      persistProductDamages(nextDamages);
-      setDamageFormOpen(false);
-      const remoteError = remoteProductError || settingErrors.find((error): error is Error => error instanceof Error);
-      onNotify(remoteError ? "Damage recorded locally; Supabase needs its tables" : `${quantity} damaged unit${quantity === 1 ? "" : "s"} recorded`);
+      const pending = {
+        product: selectedProduct,
+        task: createDamageSaveTask([
+          { label: "product stock", save: () => saveCatalogProduct(toCatalogProduct(updated)) },
+          { label: "product sizes", save: () => saveProductSizes(nextProducts) },
+          { label: "size stock", save: () => saveProductSizeStock(nextProducts) },
+          { label: "variant stock", save: () => saveProductVariants(nextProducts) },
+          { label: "variant types", save: () => saveProductVariantTypes(nextProducts) },
+          { label: "damage history", save: () => saveStoreSetting("productDamages", JSON.stringify(nextDamages)) },
+        ]),
+        commit: () => {
+          setProducts(nextProducts);
+          setSelectedProduct(updated);
+          setProductDamages(nextDamages);
+          persistCatalog(nextProducts);
+          persistProductDamages(nextDamages);
+          setDamageFormOpen(false);
+          onNotify(`${quantity} damaged unit${quantity === 1 ? "" : "s"} recorded`);
+        },
+      };
+      damagePendingSave.current = pending;
+      setDamageRetryPending(true);
+      await pending.task.save();
+      pending.commit();
+      damagePendingSave.current = null;
+      setDamageRetryPending(false);
+    } catch (error) {
+      setDamageSubmitError(error instanceof Error ? error.message : "Could not save damage. Please retry.");
     } finally {
+      damageSaveLock.current = false;
       setDamageSaving(false);
     }
   };
@@ -10590,8 +13278,8 @@ function ProductLibraryWorkspace({
     const sizeStock = Object.fromEntries(sizes.map((size) => [size, current.sizeStock[size] ?? ""]));
     return { ...current, sizes: value, sizeStock };
   });
-  const defaultSupplierName = suppliers.find((supplier) => supplier.isDefault)?.name || "";
-  const openAddProduct = (scannedFile?: File, scannedPreview?: string) => {
+  const openAddProduct = useCallback((scannedFile?: File, scannedPreview?: string) => {
+    setProductFormError(null);
     setNewProduct({
       name: "",
       category: "Earrings",
@@ -10602,9 +13290,14 @@ function ProductLibraryWorkspace({
       barcode: "",
       hsnCode: "",
       billName: "",
-      supplierName: defaultSupplierName,
+      supplierName: "",
+      description: "",
+      unit: "Pieces",
+      returnEligible: true,
+      customerVisible: false,
       markup: "50",
       gstRate: "",
+      priceMode: "automatic",
       costWithGst: "₹",
       sizes: "",
       sizeStock: {},
@@ -10623,8 +13316,13 @@ function ProductLibraryWorkspace({
     setSelectedProduct(null);
     setIsEditing(false);
     setIsAdding(true);
-  };
+  }, []);
+  const dismissAddProduct = useCallback(() => {
+    setIsAdding(false);
+    onProductDialogClose?.();
+  }, [onProductDialogClose]);
   const closeProductDetails = () => {
+    setProductFormError(null);
     setSelectedProduct(null);
     setIsEditing(false);
   };
@@ -10633,8 +13331,8 @@ function ProductLibraryWorkspace({
     if (!product.barcode?.trim()) return onNotify("This product does not have a barcode yet");
     setPrintingBarcodeSku(product.sku);
     try {
-      await printProductBarcode({ productName: product.name, sku: product.sku, barcode: product.barcode, price: product.price, copies: 1 });
-      onNotify(`${product.name} barcode print options opened`);
+      const result = await printProductBarcode({ productName: product.name, sku: product.sku, barcode: product.barcode, price: product.price, copies: 1 });
+      onNotify(result.preview === "inline" ? `${product.name} barcode labels ready to print or download` : `${product.name} barcode print preview opened`);
     } catch (error) {
       onNotify(error instanceof Error ? error.message : "Could not print the barcode label");
     } finally {
@@ -10665,7 +13363,7 @@ function ProductLibraryWorkspace({
     setPrintingMultipleBarcodes(true);
     try {
       const result = await printProductBarcodes(jobs);
-      onNotify(`${result.printedLabels} barcode label${result.printedLabels === 1 ? "" : "s"} for ${result.printedProducts} product${result.printedProducts === 1 ? "" : "s"} opened in print preview`);
+      onNotify(`${result.printedLabels} barcode label${result.printedLabels === 1 ? "" : "s"} ready to print${result.preview === "inline" ? " or download" : ""}`);
       setSelectedBarcodeCopies({});
     } catch (error) {
       onNotify(error instanceof Error ? error.message : "Could not print the selected barcode labels");
@@ -10674,17 +13372,17 @@ function ProductLibraryWorkspace({
     }
   };
   const saveProduct = async () => {
-    if (!newProduct.name.trim()) return onNotify("Add a product name");
-    if (!newProduct.supplierName.trim()) return onNotify("Select a supplier bill before saving the product");
+    if (!newProduct.name.trim()) return focusRequiredProductField("new-name", "Product name is required.", newProductNameInputRef.current);
+    if (!newProduct.hsnCode.trim()) return focusRequiredProductField("new-hsn", "HSN code is required.", newProductHsnInputRef.current);
     const productSku =
       newProduct.sku.trim() ||
       createSku(newProduct.name, newProduct.category, products);
     const requestedBarcode = newProduct.barcode.trim();
     if (requestedBarcode && !isFiveDigitBarcode(requestedBarcode)) {
-      return onNotify("Barcode must be exactly five digits, or leave it blank to generate one automatically.");
+      return focusRequiredProductField("new-barcode", "Barcode must be exactly five digits, or leave it blank to generate one automatically.", newProductBarcodeInputRef.current);
     }
     if (requestedBarcode && products.some((product) => product.barcode?.trim() === requestedBarcode)) {
-      return onNotify("That barcode is already assigned to another product");
+      return focusRequiredProductField("new-barcode", "That barcode is already assigned to another product.", newProductBarcodeInputRef.current);
     }
     const usedBarcodes = new Set(products.map((product) => product.barcode?.trim()).filter((barcode): barcode is string => Boolean(barcode)));
     const productBarcode = requestedBarcode || createProductBarcode(productSku, usedBarcodes);
@@ -10722,44 +13420,57 @@ function ProductLibraryWorkspace({
     const newProductSizes = newProduct.variantType === "size" && newProduct.variants.length
       ? newProduct.variants.map((variant) => (variant.size || variant.name).trim()).filter(Boolean)
       : parseProductSizes(newProduct.sizes);
-    const newProductSizeStock = newProduct.variantType === "size" && newProduct.variants.length
-      ? Object.fromEntries(newProduct.variants.filter((variant) => (variant.size || variant.name).trim()).map((variant) => [(variant.size || variant.name).trim(), variant.stock === undefined ? "" : variant.stock])) as Record<string, number | "">
-      : newProduct.sizeStock;
+    // Creation defines the catalogue only. Ignore stale form quantities so
+    // stock can be introduced once, through a confirmed purchase receipt.
+    const newProductSizeStock = Object.fromEntries(newProductSizes.map((size) => [size, 0]));
+    const newProductVariants = newProduct.variants.map((variant) => ({ ...variant, stock: 0 }));
     const supplierName = newProduct.supplierName.trim();
     const productPricing = calculatePricing(
       newProduct.cost,
       newProduct.gstRate,
       newProduct.markup,
-      productCategorySection(newProduct.category, catalogCategories) !== "luxury" && Number(newProduct.markup) === thrissurMarginPercentage,
+      true,
     );
+    const productPrice = newProduct.priceMode === "automatic"
+      ? normalizeWholeSellingPrice(productPricing.price)
+      : normalizeWholeSellingPrice(newProduct.price);
     const product: AdminProduct = {
       name: newProduct.name.trim(),
       sku: productSku,
       createdAt: new Date().toISOString(),
       category: newProduct.category,
-      stock: Number(newProduct.stock) || 0,
-      price: normalizeWholeSellingPrice(newProduct.price.trim() || "₹0"),
+      stock: 0,
+      price: productPrice,
       cost: newProduct.cost.trim() || "₹0",
-       status: hasSellableStock(newProduct.stock, newProduct.variantType, newProductSizes, newProductSizeStock, newProduct.variants) ? "Published" : "Draft",
+      status: "Draft",
       image: productImage,
       hoverImage: productHoverImage,
       barcode: productBarcode,
       hsnCode: newProduct.hsnCode.trim(),
       billName: newProduct.billName.trim(),
       supplierName,
+      description: newProduct.description.trim(),
+      unit: newProduct.unit,
+      returnEligible: newProduct.returnEligible,
+      customerVisible: newProduct.customerVisible,
       gstRate: Number(newProduct.gstRate) || 0,
       markup: Number(newProduct.markup) || 0,
+      priceMode: newProduct.priceMode,
       costWithGst: productPricing.costWithGst,
        sizes: newProductSizes,
        sizeStock: normalizeSizeStock(newProductSizeStock),
       variantType: newProduct.variantType,
       variants: newVariantAdjustmentsEnabled
-        ? newProduct.variants
-        : newProduct.variants.map((variant) => ({ ...variant, adjustments: defaultImageAdjustments })),
+        ? newProductVariants
+        : newProductVariants.map((variant) => ({ ...variant, adjustments: defaultImageAdjustments })),
       imageAdjustments: newImageAdjustmentsEnabled ? newImageAdjustments : defaultImageAdjustments,
       hoverImageAdjustments: newHoverAdjustmentsEnabled ? newHoverAdjustments : defaultImageAdjustments,
     };
     const remoteError = await saveCatalogProduct(toCatalogProduct(product));
+    if (remoteError && isSupabaseReady) {
+      onNotify(`Could not save ${product.name}: ${remoteError.message.replace(/[.!?]+$/, "")}. The product was not added; your entries are still in the form.`);
+      return;
+    }
     void rememberProductInitialQuantity(product.sku, product.createdAt || new Date().toISOString(), product.stock);
     const nextProducts = [...products, product];
     setProducts(nextProducts);
@@ -10772,6 +13483,7 @@ function ProductLibraryWorkspace({
       saveProductBillNames(nextProducts),
       saveProductSupplierNames(nextProducts),
       saveProductPricing(nextProducts),
+      saveProductDetails(nextProducts),
       saveProductSizes(nextProducts),
       saveProductSizeStock(nextProducts),
       saveProductVariants(nextProducts),
@@ -10789,8 +13501,13 @@ function ProductLibraryWorkspace({
       hsnCode: "",
       billName: "",
       supplierName: "",
+      description: "",
+      unit: "Pieces",
+      returnEligible: true,
+      customerVisible: false,
       markup: "50",
       gstRate: "",
+      priceMode: "manual",
       costWithGst: "₹",
       sizes: "",
       sizeStock: {},
@@ -10816,6 +13533,10 @@ function ProductLibraryWorkspace({
           ? "Product added; image saved locally until storage is connected"
           : `${product.name} added to the catalog`,
     );
+    if (productDialogOnly) {
+      window.dispatchEvent(new Event("fanzzy-products-updated"));
+      onProductDialogClose?.();
+    }
   };
   const uploadProductImage = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -10950,12 +13671,10 @@ function ProductLibraryWorkspace({
     setEditValues((current) => {
       const next = { ...current, [field]: value };
       if (field === "cost" || field === "gstRate" || field === "markup" || field === "category") {
-        const roundSellingPrice = productCategorySection(next.category, catalogCategories) !== "luxury" && Number(next.markup) === thrissurMarginPercentage;
-        const pricing = calculatePricing(next.cost, next.gstRate, next.markup, roundSellingPrice);
+        const pricing = calculatePricing(next.cost, next.gstRate, next.markup, true);
         next.costWithGst = pricing.costWithGst;
-        if (parseMoney(next.cost) > 0) next.price = pricing.price;
+        if (next.priceMode === "automatic" && parseMoney(next.cost) > 0) next.price = pricing.price;
       }
-      if (field === "price") next.markup = calculateMarkupFromSellingPrice(next.cost, next.gstRate, next.price);
       return next;
     });
   const updateEditSizes = (value: string) => setEditValues((current) => {
@@ -10964,18 +13683,20 @@ function ProductLibraryWorkspace({
     return { ...current, sizes: value, sizeStock };
   });
   const startEditing = (product: AdminProduct) => {
+    setProductFormError(null);
     setSelectedProduct(product);
     setIsAdding(false);
     setIsEditing(true);
     const supplierName = product.supplierName || "";
-    const savedMarkup = Number.isFinite(Number(product.markup)) ? Number(product.markup) : Number(calculateMarkupFromSellingPrice(product.cost, String(product.gstRate || 0), product.price));
+    const effectiveCost = product.weightedAverageCost !== undefined ? formatMoney(product.weightedAverageCost) : product.cost;
+    const savedMarkup = Number.isFinite(Number(product.markup)) ? Number(product.markup) : Number(calculateMarkupFromSellingPrice(effectiveCost, String(product.gstRate || 0), product.price));
     const markup = Number.isFinite(savedMarkup) ? savedMarkup : 0;
-    const pricing = calculatePricing(product.cost, String(product.gstRate || 0), String(markup));
+    const pricing = calculatePricing(effectiveCost, String(product.gstRate || 0), String(markup), true);
     setEditValues({
       name: product.name,
       category: product.category,
-      price: product.price,
-      cost: product.cost,
+      price: product.priceMode === "automatic" && parseMoney(effectiveCost) > 0 ? pricing.price : product.price,
+      cost: effectiveCost,
       stock: String(product.stock),
       sku: product.sku,
       image: product.image,
@@ -10984,8 +13705,13 @@ function ProductLibraryWorkspace({
       hsnCode: product.hsnCode || "",
       billName: product.billName || "",
       supplierName,
+      description: product.description || "",
+      unit: product.unit || "Pieces",
+      returnEligible: product.returnEligible !== false,
+      customerVisible: product.customerVisible !== false,
       markup: String(markup),
       gstRate: String(product.gstRate || 0),
+      priceMode: product.priceMode || "manual",
       costWithGst: pricing.costWithGst,
       sizes: product.sizes?.join(", ") || "",
       sizeStock: product.sizeStock || {},
@@ -11005,15 +13731,16 @@ function ProductLibraryWorkspace({
     setEditHoverFile(null);
   };
   const saveEdit = async () => {
-    if (!selectedProduct || !editValues.name.trim())
-      return onNotify("Product name is required");
+    if (!selectedProduct) return;
+    if (!editValues.name.trim()) return focusRequiredProductField("edit-name", "Product name is required.", editProductNameInputRef.current);
+    if (!editValues.hsnCode.trim()) return focusRequiredProductField("edit-hsn", "HSN code is required.", editProductHsnInputRef.current);
     const editedSku = editValues.sku.trim() || selectedProduct.sku;
     const requestedBarcode = editValues.barcode.trim();
     if (requestedBarcode && !isFiveDigitBarcode(requestedBarcode)) {
-      return onNotify("Barcode must be exactly five digits, or leave it blank to generate one automatically.");
+      return focusRequiredProductField("edit-barcode", "Barcode must be exactly five digits, or leave it blank to generate one automatically.", editProductBarcodeInputRef.current);
     }
     if (requestedBarcode && products.some((product) => product.sku !== selectedProduct.sku && product.barcode?.trim() === requestedBarcode)) {
-      return onNotify("That barcode is already assigned to another product");
+      return focusRequiredProductField("edit-barcode", "That barcode is already assigned to another product.", editProductBarcodeInputRef.current);
     }
     const usedBarcodes = new Set(products
       .filter((product) => product.sku !== selectedProduct.sku)
@@ -11054,24 +13781,40 @@ function ProductLibraryWorkspace({
       ? Object.fromEntries(editValues.variants.filter((variant) => (variant.size || variant.name).trim()).map((variant) => [(variant.size || variant.name).trim(), variant.stock === undefined ? "" : variant.stock])) as Record<string, number | "">
       : editValues.sizeStock;
     const supplierName = editValues.supplierName.trim();
-    const productPricing = calculatePricing(editValues.cost, editValues.gstRate, editValues.markup);
+    const productPricing = calculatePricing(editValues.cost, editValues.gstRate, editValues.markup, true);
+    const productPrice = editValues.priceMode === "automatic"
+      ? normalizeWholeSellingPrice(productPricing.price)
+      : normalizeWholeSellingPrice(editValues.price || selectedProduct.price);
+    const editedProductStock = getReportStockSummary({ stock: Number(editValues.stock) || 0, variantType: editValues.variantType, sizes: editProductSizes, sizeStock: Object.fromEntries(Object.entries(editProductSizeStock).map(([size, stock]) => [size, Number(stock) || 0])), variants: editValues.variants }).stock;
+    const productHasSellableStock = hasSellableStock(
+      editValues.stock,
+      editValues.variantType,
+      editProductSizes,
+      editProductSizeStock,
+      editValues.variants,
+    );
     const updated: AdminProduct = {
       ...selectedProduct,
       name: editValues.name.trim(),
       category: editValues.category,
-      price: normalizeWholeSellingPrice(editValues.price.trim() || "₹0"),
+      price: productPrice,
       cost: editValues.cost.trim() || "₹0",
-      stock: Number(editValues.stock) || 0,
+      stock: editedProductStock,
       sku: editedSku,
-       status: hasSellableStock(editValues.stock, editValues.variantType, editProductSizes, editProductSizeStock, editValues.variants) ? "Published" : "Draft",
+      status: productHasSellableStock && parseMoney(productPrice) > 0 ? "Published" : "Draft",
       image,
       hoverImage,
       barcode: productBarcode,
       hsnCode: editValues.hsnCode.trim(),
       billName: editValues.billName.trim(),
       supplierName,
+      description: editValues.description.trim(),
+      unit: editValues.unit,
+      returnEligible: editValues.returnEligible,
+      customerVisible: editValues.customerVisible,
       gstRate: Number(editValues.gstRate) || 0,
       markup: Number(editValues.markup) || 0,
+      priceMode: editValues.priceMode,
       costWithGst: productPricing.costWithGst,
        sizes: editProductSizes,
        sizeStock: normalizeSizeStock(editProductSizeStock),
@@ -11096,6 +13839,7 @@ function ProductLibraryWorkspace({
       saveProductBillNames(nextProducts),
       saveProductSupplierNames(nextProducts),
       saveProductPricing(nextProducts),
+      saveProductDetails(nextProducts),
       saveProductSizes(nextProducts),
       saveProductSizeStock(nextProducts),
       saveProductVariants(nextProducts),
@@ -11110,6 +13854,27 @@ function ProductLibraryWorkspace({
         : `${updated.name} updated`,
     );
   };
+  const setCustomerVisibility = async (product: AdminProduct, customerVisible: boolean) => {
+    const updated = { ...product, customerVisible };
+    const remoteError = await updateCatalogProductVisibility(product.sku, customerVisible);
+    if (remoteError && isSupabaseReady) {
+      onNotify(`Could not change visibility for ${product.name}: ${remoteError.message}`);
+      return;
+    }
+    const nextProducts = products.map((item) => item.sku === product.sku ? updated : item);
+    setProducts(nextProducts);
+    if (selectedProduct?.sku === product.sku) setSelectedProduct(updated);
+    // The catalog cache and event make the storefront refresh immediately in
+    // this window and in other open local tabs. No inventory field is changed.
+    persistCatalog(nextProducts);
+    onNotify(
+      remoteError
+        ? `${product.name} is ${customerVisible ? "enabled" : "disabled"} locally; shared catalog needs attention`
+        : `${product.name} is now ${customerVisible ? "visible" : "hidden"} to customers`,
+    );
+  };
+  const toggleCustomerVisibility = (product: AdminProduct) =>
+    setCustomerVisibility(product, product.customerVisible === false);
   const deleteProduct = async (product: AdminProduct) => {
     if (!window.confirm(`Delete ${product.name}?`)) return;
     const remoteError = await removeCatalogProduct(product.sku);
@@ -11121,6 +13886,7 @@ function ProductLibraryWorkspace({
       void saveProductBillNames(next);
       void saveProductSupplierNames(next);
       void saveProductPricing(next);
+      void saveProductDetails(next);
       void saveProductSizes(next);
       void saveProductSizeStock(next);
       void saveProductVariants(next);
@@ -11159,69 +13925,77 @@ function ProductLibraryWorkspace({
     const billNameColumn = findColumn(["bill name", "invoice name", "billing name"]);
     const supplierNameColumn = findColumn(["supplier bill", "supplier name", "supplier", "vendor name"]);
     const sizesColumn = findColumn(["sizes", "size", "available sizes"]);
-    const importedRows = rows
-      .map((row, index): AdminProduct | null => {
-        const name = nameColumn >= 0 ? row[nameColumn]?.trim() : "";
-        if (!name) return null;
-        const stock =
-          Number.parseInt(
-            stockColumn >= 0 ? (row[stockColumn] ?? "0") : "0",
-            10,
-          ) || 0;
-        return {
-          name,
-          sku:
-            skuColumn >= 0 && row[skuColumn]?.trim()
-              ? row[skuColumn].trim()
-              : `FZ-IMP-${String(index + 1).padStart(2, "0")}`,
-          category:
-            categoryColumn >= 0 && row[categoryColumn]?.trim()
-              ? row[categoryColumn].trim()
-              : "Uncategorised",
-          price:
-            priceColumn >= 0 && row[priceColumn]?.trim()
-              ? row[priceColumn].trim()
-              : "₹0",
-          cost:
-            costColumn >= 0 && row[costColumn]?.trim()
-              ? row[costColumn].trim()
-              : "₹0",
-          stock,
-          barcode: barcodeColumn >= 0 ? row[barcodeColumn]?.trim() || "" : "",
-          hsnCode: hsnCodeColumn >= 0 ? row[hsnCodeColumn]?.trim() || "" : "",
-          billName: billNameColumn >= 0 ? row[billNameColumn]?.trim() || "" : "",
-          supplierName: supplierNameColumn >= 0 ? row[supplierNameColumn]?.trim() || "" : "",
-          sizes: sizesColumn >= 0 ? parseProductSizes(row[sizesColumn]?.trim() || "") : [],
-          status: stock > 0 ? "Published" : "Draft",
-          image: adminPlaceholderImage,
-        };
-      })
-      .filter((product): product is AdminProduct => product !== null);
+    const usedSkus = new Set(products.map((product) => product.sku.trim().toUpperCase()));
+    const usedBarcodes = new Set(products.map((product) => product.barcode?.trim()).filter((barcode): barcode is string => Boolean(barcode)));
+    let skippedRows = 0;
+    const importedRows = rows.reduce<AdminProduct[]>((validRows, row, index) => {
+      const name = nameColumn >= 0 ? row[nameColumn]?.trim() : "";
+      const sku = skuColumn >= 0 && row[skuColumn]?.trim()
+        ? row[skuColumn].trim()
+        : `FZ-IMP-${String(index + 1).padStart(2, "0")}`;
+      const barcode = barcodeColumn >= 0 ? row[barcodeColumn]?.trim() || "" : "";
+      const skuKey = sku.toUpperCase();
+      if (!name || usedSkus.has(skuKey) || (barcode && (!isFiveDigitBarcode(barcode) || usedBarcodes.has(barcode)))) {
+        skippedRows += 1;
+        return validRows;
+      }
+      const parsedStock = Number.parseInt(stockColumn >= 0 ? (row[stockColumn] ?? "0") : "0", 10);
+      const stock = Number.isFinite(parsedStock) ? Math.max(0, parsedStock) : 0;
+      const price = normalizeWholeSellingPrice(priceColumn >= 0 ? row[priceColumn]?.trim() || "₹0" : "₹0");
+      usedSkus.add(skuKey);
+      if (barcode) usedBarcodes.add(barcode);
+      validRows.push({
+        name,
+        sku,
+        category: categoryColumn >= 0 && row[categoryColumn]?.trim()
+          ? row[categoryColumn].trim()
+          : "Uncategorised",
+        price,
+        cost: normalizeWholeSellingPrice(costColumn >= 0 ? row[costColumn]?.trim() || "₹0" : "₹0"),
+        stock,
+        barcode,
+        hsnCode: hsnCodeColumn >= 0 ? row[hsnCodeColumn]?.trim() || "" : "",
+        billName: billNameColumn >= 0 ? row[billNameColumn]?.trim() || "" : "",
+        supplierName: supplierNameColumn >= 0 ? row[supplierNameColumn]?.trim() || "" : "",
+        sizes: sizesColumn >= 0 ? parseProductSizes(row[sizesColumn]?.trim() || "") : [],
+        status: stock > 0 && parseMoney(price) > 0 ? "Published" : "Draft",
+        priceMode: "manual",
+        customerVisible: true,
+        image: adminPlaceholderImage,
+      });
+      return validRows;
+    }, []);
     const imported = ensureProductBarcodes([...products, ...importedRows]).products.slice(products.length);
-    if (!imported.length) onNotify("No valid product rows found in CSV");
+    if (!imported.length) onNotify("No valid product rows found in CSV. Check required names, unique SKUs, and five-digit barcodes.");
     else {
       const remoteErrors = await Promise.all(
         imported.map((product) =>
           saveCatalogProduct(toCatalogProduct(product)),
         ),
       );
-      setProducts((current) => {
-        const next = [...current, ...imported];
-        persistCatalog(next);
-        void saveProductBarcodes(next);
-        void saveProductHsnCodes(next);
-        void saveProductBillNames(next);
-        void saveProductSupplierNames(next);
-        void saveProductPricing(next);
-        void saveProductSizes(next);
-        void saveProductVariants(next);
-        void saveProductImageAdjustments(next);
-        return next;
-      });
+      const next = [...products, ...imported];
+      setProducts(next);
+      persistCatalog(next);
+      await Promise.all([
+        saveProductBarcodes(next),
+        saveProductHsnCodes(next),
+        saveProductBillNames(next),
+        saveProductSupplierNames(next),
+        saveProductPricing(next),
+        saveProductDetails(next),
+        saveProductSizes(next),
+        saveProductSizeStock(next),
+        saveProductVariants(next),
+        saveProductVariantTypes(next),
+        saveProductImageAdjustments(next),
+      ]);
+      void Promise.all(imported.map((product) =>
+        rememberProductInitialQuantity(product.sku, product.createdAt || new Date().toISOString(), product.stock),
+      ));
       onNotify(
         remoteErrors.some(Boolean)
           ? "Imported locally; Supabase needs its tables"
-          : `${imported.length} product${imported.length === 1 ? "" : "s"} imported`,
+          : `${imported.length} product${imported.length === 1 ? "" : "s"} imported${skippedRows ? `; ${skippedRows} invalid or duplicate row${skippedRows === 1 ? " was" : "s were"} skipped` : ""}`,
       );
     }
     event.target.value = "";
@@ -11267,6 +14041,7 @@ function ProductLibraryWorkspace({
       setIsEditing(false);
       onNotify(`${product.name} opened`);
     } else if (action === "edit") startEditing(product);
+    else if (action === "visibility") void toggleCustomerVisibility(product);
     else if (action === "delete") void deleteProduct(product);
     else if (action === "print") void printBarcode(product);
   };
@@ -11275,6 +14050,405 @@ function ProductLibraryWorkspace({
     [],
   );
   const scannerPanel = <ProductImageScanner products={products} promotionOffers={promotionOffers} onClose={() => setScannerOpen(false)} onView={(product) => { setScannerOpen(false); setSelectedProduct(product); setIsAdding(false); setIsEditing(false); }} onEdit={(product) => { setScannerOpen(false); startEditing(product); }} onUpdateStock={(product) => { setScannerOpen(false); startEditing(product); }} onAddNew={(file, preview) => { setScannerOpen(false); openAddProduct(file, preview); }} />;
+  const addProductDialog = isAdding ? (
+        <div
+          className="product-modal-backdrop"
+          onClick={dismissAddProduct}
+        >
+          <div
+            className="product-form-card product-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="add-product-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              className="product-modal-close"
+              aria-label="Close add product form"
+              onClick={dismissAddProduct}
+            >
+              ×
+            </button>
+            <p className="eyebrow">{purchaseEntryMode ? "NEW PURCHASE ENTRY" : "NEW PRODUCT"}</p>
+            <h3 id="add-product-title">{purchaseEntryMode ? "Create purchase entry" : "Add a product"}</h3>
+            {productDialogError && <p className="product-form-error" role="alert">{productDialogError}</p>}
+            {productFormError && <p className="product-form-error" id="product-form-error" role="alert">{productFormError.message}</p>}
+            <div className="product-image-upload">
+              <ImageAdjustmentPreview src={newProductImage} alt="Product preview" adjustments={newImageAdjustments} enabled={newImageAdjustmentsEnabled} onClick={() => newProductImageInputRef.current?.click()} onChange={setNewImageAdjustments} />
+              <label>
+                <strong>Upload product image</strong>
+                <small>JPG, PNG or WEBP · click to choose</small>
+                <input
+                  ref={newProductImageInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={uploadProductImage}
+                />
+              </label>
+              <PhotoAdjustmentToggle enabled={newImageAdjustmentsEnabled} onChange={setNewImageAdjustmentsEnabled} />
+              {newImageAdjustmentsEnabled && <ImageAdjustmentControls adjustments={newImageAdjustments} onChange={setNewImageAdjustments} />}
+            </div>
+            <div className="product-image-upload hover-image-upload">
+              <ImageAdjustmentPreview src={newProductHoverImage} alt="Product hover preview" adjustments={newHoverAdjustments} enabled={newHoverAdjustmentsEnabled} onClick={() => newProductHoverImageInputRef.current?.click()} onChange={setNewHoverAdjustments} />
+              <label>
+                <strong>Upload hover image</strong>
+                <small>Shown when customers point at this product</small>
+                <input
+                  ref={newProductHoverImageInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={uploadProductHoverImage}
+                />
+              </label>
+              <PhotoAdjustmentToggle enabled={newHoverAdjustmentsEnabled} onChange={setNewHoverAdjustmentsEnabled} />
+              {newHoverAdjustmentsEnabled && <ImageAdjustmentControls adjustments={newHoverAdjustments} onChange={setNewHoverAdjustments} />}
+            </div>
+            <div className="variant-type-selector form-wide">
+              <label>
+                Stock tracking method
+                <select aria-label="Stock tracking method" value={newProduct.variantType} onChange={(event) => setNewProduct((current) => ({ ...current, variantType: event.target.value as ProductVariantType }))}>
+                  <option value="normal">VARIANT STOCK — colour / model wise</option>
+                  <option value="size">SIZE STOCK — add size variants</option>
+                </select>
+                <small className="field-help" id="new-product-stock-help">Stock starts at 0. Add stock by confirming a Purchase Entry.</small>
+              </label>
+            </div>
+            <div className="variant-editor">
+              <div className="variant-editor-heading">
+                <div>
+                    <p className="eyebrow">{newProduct.variantType === "size" ? "SIZE VARIANTS" : "COLOUR / SERIES / MODEL VARIANTS"}</p>
+                 <small>{newProduct.variantType === "size" ? "Define each size here. Receive its stock through Purchase Entry." : "Give each colour or model a name. Receive its stock through Purchase Entry."}</small>
+                </div>
+                <div className="variant-editor-actions">
+                  <VariantAdjustmentToggle enabled={newVariantAdjustmentsEnabled} onChange={setNewVariantAdjustmentsEnabled} />
+                  <button
+                    className="module-secondary variant-add"
+                    type="button"
+                    onClick={() =>
+                      setNewProduct((current) => ({
+                        ...current,
+                        stock: current.variants.length ? current.stock : "",
+                        variants: [...current.variants, { name: "", size: current.variantType === "size" ? "" : undefined, image: "", adjustments: defaultImageAdjustments }],
+                      }))
+                    }
+                  >
+                      {newProduct.variantType === "size" ? "+ Add size variant" : "+ Add variant"}
+                  </button>
+                </div>
+              </div>
+              {newProduct.variants.length ? (
+                <div className="variant-editor-list">
+                  {newProduct.variants.map((variant, index) => (
+                    <div className={`variant-editor-row ${newProduct.variantType === "size" ? "size-variant-row" : ""}`} key={`new-variant-${index}`}>
+                       <div className="variant-row-header"><strong>{newProduct.variantType === "size" ? `Size ${index + 1}` : `Variant ${index + 1}`}</strong><button
+                         className="variant-remove"
+                         type="button"
+                         onClick={() => setNewProduct((current) => ({
+                           ...current,
+                           variants: current.variants.filter((_, variantIndex) => variantIndex !== index),
+                         }))}
+                         aria-label={`Remove ${newProduct.variantType === "size" ? "size" : "variant"} ${index + 1}`}
+                       >Remove</button></div>
+                       <div className="variant-row-fields">
+                      {newProduct.variantType === "size" && (
+                        <label className="variant-size-field">
+                          Size
+                          <input
+                            value={variant.size ?? variant.name ?? ""}
+                            onChange={(event) => setNewProduct((current) => ({
+                              ...current,
+                              variants: current.variants.map((item, variantIndex) => variantIndex === index ? { ...item, size: event.target.value } : item),
+                            }))}
+                            placeholder="e.g. 6, M or 18 cm"
+                            aria-label={`Size ${index + 1}`}
+                          />
+                        </label>
+                      )}
+                      <label className="variant-name-field">
+                        {newProduct.variantType === "size" ? "Style / colour (optional)" : "Variant name"}
+                        <input
+                          value={variant.name}
+                          onChange={(event) => updateNewVariant(index, "name", event.target.value)}
+                          placeholder={newProduct.variantType === "size" ? "e.g. Classic / Rose gold" : "e.g. Rose gold / Model 2"}
+                          aria-label={newProduct.variantType === "size" ? `Style or colour for size ${index + 1}` : `Variant ${index + 1} name`}
+                        />
+                      </label>
+                      <label className="variant-stock-field">
+                         {newProduct.variantType === "size" ? "Size stock" : "Variant stock"}
+                        <input
+                          type="number"
+                          min="0"
+                          value={0}
+                          readOnly
+                          aria-describedby="new-product-stock-help"
+                          onWheel={(event) => event.currentTarget.blur()}
+                          placeholder="0"
+                          aria-label={`${newProduct.variantType === "size" ? "Size" : "Variant"} ${index + 1} stock`}
+                        />
+                      </label>
+                       </div>
+                       <div className="variant-row-media"><span className="variant-media-label">Variant image · optional</span>
+                       <ImageAdjustmentPreview className="variant-adjust-preview" src={variant.image} alt="Variant preview" adjustments={variant.adjustments || defaultImageAdjustments} enabled={newVariantAdjustmentsEnabled} onClick={() => newVariantImageInputRefs.current[index]?.click()} onChange={(adjustments) => updateNewVariantAdjustments(index, adjustments)} />
+                      <label className="variant-upload">
+                         {variant.image ? "Change image" : "Choose image"}
+                        <input
+                          ref={(element) => { newVariantImageInputRefs.current[index] = element; }}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={(event) => {
+                            const file = event.target.files?.[0];
+                            if (file) void uploadVariantImage("new", index, file);
+                          }}
+                        />
+                      </label>
+                       </div>
+                      {newVariantAdjustmentsEnabled && <ImageAdjustmentControls
+                        adjustments={variant.adjustments || defaultImageAdjustments}
+                        onChange={(adjustments) => updateNewVariantAdjustments(index, adjustments)}
+                      />}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="variant-empty">No variants added yet.</p>
+              )}
+            </div>
+            <div className="product-form-grid">
+              <label>
+                Product name
+                <input
+                  ref={newProductNameInputRef}
+                  value={newProduct.name}
+                  onChange={(event) => { setProductFormError(null); updateField("name", event.target.value); }}
+                  placeholder="e.g. Celeste Hoops"
+                  required
+                  aria-invalid={productFormError?.field === "new-name" || undefined}
+                  aria-describedby={productFormError?.field === "new-name" ? "product-form-error" : undefined}
+                />
+              </label>
+              <label>
+                Bill name
+                <input
+                  value={newProduct.billName}
+                  onChange={(event) => updateField("billName", event.target.value)}
+                  placeholder="Name to show on the customer bill"
+                />
+              </label>
+              <label>
+                Supplier bill
+                <select value={newProduct.supplierName} onChange={(event) => updateField("supplierName", event.target.value)}>
+                  <option value="">Not selected</option>
+                  {supplierFormOptions.map((supplier) => <option key={supplierFilterKey(supplier)} value={supplier}>{supplier}</option>)}
+                </select>
+                <small className="field-help">Used by the supplier filter and vendor-bill reports.</small>
+              </label>
+              <label className="form-wide">
+                Product description
+                <textarea value={newProduct.description} onChange={(event) => updateField("description", event.target.value)} placeholder="Describe the product for customers" rows={3} />
+              </label>
+              <label>
+                SKU
+                <input
+                  value={newProduct.sku}
+                  onChange={(event) => updateField("sku", event.target.value)}
+                  placeholder="FZ-CEL-05"
+                />
+              </label>
+              <label>
+                Barcode
+                <input
+                  ref={newProductBarcodeInputRef}
+                  value={newProduct.barcode}
+                  onChange={(event) => { setProductFormError(null); updateField("barcode", event.target.value); }}
+                  placeholder="5 digits, or blank for automatic"
+                  inputMode="numeric"
+                  maxLength={5}
+                  pattern="[0-9]{5}"
+                  aria-invalid={productFormError?.field === "new-barcode" || undefined}
+                  aria-describedby={productFormError?.field === "new-barcode" ? "product-form-error" : undefined}
+                />
+                <small className="field-help">Enter exactly five digits or leave blank to generate a unique five-digit barcode.</small>
+              </label>
+              <label>
+                HSN code <span aria-hidden="true">*</span>
+                <input
+                  ref={newProductHsnInputRef}
+                  value={newProduct.hsnCode}
+                  onChange={(event) => { setProductFormError(null); updateField("hsnCode", event.target.value); }}
+                  placeholder="e.g. 7117"
+                  inputMode="numeric"
+                  required
+                  aria-invalid={productFormError?.field === "new-hsn" || undefined}
+                  aria-describedby={productFormError?.field === "new-hsn" ? "product-form-error" : undefined}
+                />
+              </label>
+              <label>
+                Category
+                <select
+                  value={resolveProductCategory(newProduct.category)}
+                  onChange={(event) =>
+                    updateField("category", event.target.value)
+                  }
+                >
+                  {Array.from(new Set([resolveProductCategory(newProduct.category), ...categoryOptions].filter(Boolean))).map((category) => (
+                    <option key={category} value={category}>{category}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Unit of measurement
+                <select value={newProduct.unit} onChange={(event) => updateField("unit", event.target.value)}>
+                  <option value="Pieces">Pieces</option>
+                  <option value="Pair">Pair</option>
+                  <option value="Set">Set</option>
+                  <option value="Box">Box</option>
+                </select>
+              </label>
+              <label>
+                Weighted average cost
+                <input value="Available after stock confirmation" readOnly aria-label="Weighted average cost" />
+              </label>
+              <label>
+                Return eligibility
+                <select value={newProduct.returnEligible ? "eligible" : "not-eligible"} onChange={(event) => setNewProduct((current) => ({ ...current, returnEligible: event.target.value === "eligible" }))}>
+                  <option value="eligible">Eligible for return</option>
+                  <option value="not-eligible">Not eligible for return</option>
+                </select>
+              </label>
+              <label>
+                Customer visibility
+                <select value={newProduct.customerVisible ? "enabled" : "disabled"} onChange={(event) => setNewProduct((current) => ({ ...current, customerVisible: event.target.value === "enabled" }))}>
+                  <option value="disabled">Disabled — keep hidden</option>
+                  <option value="enabled">Enabled — show to customers</option>
+                </select>
+                <small className="field-help">New products start hidden. This does not change stock.</small>
+              </label>
+              <label style={{ display: newProduct.variantType === "size" && !newProduct.variants.length ? undefined : "none" }}>
+                Available sizes
+                <input
+                  value={newProduct.sizes}
+                  onChange={(event) => updateNewSizes(event.target.value)}
+                  placeholder="e.g. 6, 7, 8"
+                />
+                <small className="field-help">Separate multiple sizes with commas.</small>
+              </label>
+              {newProduct.variantType === "size" && !newProduct.variants.length && parseProductSizes(newProduct.sizes).length > 0 && <div className="size-stock-editor form-wide"><span className="field-label">Stock by size</span><div>{parseProductSizes(newProduct.sizes).map((size) => <label key={size}>{size}<input type="number" min="0" step="1" value={0} readOnly aria-describedby="new-product-stock-help" placeholder="0" onWheel={(event) => event.currentTarget.blur()} /></label>)}</div></div>}
+                <label>
+                  GST %
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={newProduct.gstRate}
+                    onChange={(event) => updateField("gstRate", event.target.value)}
+                    onWheel={(event) => event.currentTarget.blur()}
+                    placeholder="e.g. 5"
+                    inputMode="decimal"
+                  />
+                </label>
+                <label>
+                  Markup %
+                  <span className="percentage-input">
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={newProduct.markup}
+                      onChange={(event) => updateField("markup", event.target.value)}
+                      onWheel={(event) => event.currentTarget.blur()}
+                      placeholder="e.g. 25"
+                      inputMode="decimal"
+                      disabled={newProduct.priceMode === "manual"}
+                      aria-describedby="new-product-markup-help"
+                    />
+                    <b>%</b>
+                  </span>
+                  <small id="new-product-markup-help" className="field-help">
+                    {newProduct.priceMode === "manual" ? "Used only for automatic pricing." : "Applied after GST to calculate the selling price."}
+                  </small>
+                </label>
+                <label>
+                  Price mode
+                  <select
+                    value={newProduct.priceMode}
+                    onChange={(event) => setNewProduct((current) => {
+                      const priceMode = event.target.value as ProductPriceMode;
+                      const pricing = calculatePricing(current.cost, current.gstRate, current.markup, true);
+                      return {
+                        ...current,
+                        priceMode,
+                        price: priceMode === "automatic" ? pricing.price : current.price,
+                      };
+                    })}
+                  >
+                    <option value="manual">Manual selling price</option>
+                    <option value="automatic">Automatic from weighted cost</option>
+                  </select>
+                </label>
+                <label>
+                  {newProduct.priceMode === "automatic" ? "Selling price (calculated)" : "Selling price"}
+                  <input
+                    value={newProduct.priceMode === "automatic" && newProduct.price === "₹" ? "Available after stock confirmation" : newProduct.price === "₹" ? "" : newProduct.price}
+                    onChange={(event) => updateField("price", event.target.value)}
+                    readOnly={newProduct.priceMode === "automatic"}
+                    inputMode="decimal"
+                    placeholder={newProduct.priceMode === "automatic" ? "Available after stock confirmation" : "e.g. 250"}
+                    aria-label={newProduct.priceMode === "automatic" ? "Calculated selling price" : "Selling price"}
+                  />
+                  <small className="field-help">{newProduct.priceMode === "automatic" ? "Weighted cost + GST + markup." : "Set a selling price until weighted cost is available."}</small>
+                </label>
+            </div>
+            <div className="product-detail-actions">
+              <button className="module-primary" onClick={saveProduct} disabled={productDialogOnly && !productDialogReady}>
+                {productDialogOnly && !productDialogReady ? productDialogError ? "Product setup unavailable" : "Loading product form…" : purchaseEntryMode ? "Save purchase entry" : "Save product"}
+              </button>
+              <button
+                className="module-secondary"
+                onClick={dismissAddProduct}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+  ) : null;
+  const damageDialog = damageFormOpen && selectedProduct ? (
+    <div className="product-modal-backdrop damage-modal-backdrop" onClick={() => { if (!damageSaveLock.current && !damagePendingSave.current) setDamageFormOpen(false); }}>
+      <form ref={damageFormRef} noValidate role="dialog" aria-modal="true" aria-labelledby="damage-form-title" className="product-detail-card damage-detail-modal" onClick={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); void saveDamage(); }}>
+        <div className="product-detail-copy">
+          <p className="eyebrow">INVENTORY ADJUSTMENT</p>
+          <h3 id="damage-form-title">Record damaged stock</h3>
+          <p className="product-detail-meta">{selectedProduct.name} · {selectedProduct.sku}</p>
+          <p className="field-help">Damaged stock is removed from the live storefront inventory immediately.</p>
+          <div className="product-form-grid damage-form-grid">
+            {damageOptions.length > 0 && <label>Damaged variant / size
+              <select name="variant" value={damageVariantKey} disabled={damageSaving || damageRetryPending} aria-invalid={Boolean(damageFieldErrors.variant)} aria-describedby={damageFieldErrors.variant ? "damage-variant-error" : undefined} onChange={(event) => { setDamageVariantKey(event.target.value); setDamageFieldErrors((errors) => ({ ...errors, variant: undefined, quantity: undefined })); }}>
+                <option value="">Select an option</option>
+                {damageOptions.map((option) => <option key={option.key} value={option.key} disabled={option.stock < 1}>{option.label} · {option.stock} available</option>)}
+              </select>
+              {damageFieldErrors.variant && <span className="damage-field-error" id="damage-variant-error">{damageFieldErrors.variant}</span>}
+            </label>}
+            <label>Damaged quantity
+              <input name="quantity" type="number" min="1" step="1" value={damageQuantity} disabled={damageSaving || damageRetryPending} aria-invalid={Boolean(damageFieldErrors.quantity)} aria-describedby={damageFieldErrors.quantity ? "damage-quantity-error" : undefined} onChange={(event) => { setDamageQuantity(event.target.value); setDamageFieldErrors((errors) => ({ ...errors, quantity: undefined })); }} onWheel={(event) => event.currentTarget.blur()} />
+              {damageFieldErrors.quantity && <span className="damage-field-error" id="damage-quantity-error">{damageFieldErrors.quantity}</span>}
+            </label>
+            <label className="form-wide">Reason
+              <input name="reason" value={damageReason} disabled={damageSaving || damageRetryPending} aria-invalid={Boolean(damageFieldErrors.reason)} aria-describedby={damageFieldErrors.reason ? "damage-reason-error" : undefined} onChange={(event) => { setDamageReason(event.target.value); setDamageFieldErrors((errors) => ({ ...errors, reason: undefined })); }} placeholder="e.g. Broken, scratched, or missing stone" />
+              {damageFieldErrors.reason && <span className="damage-field-error" id="damage-reason-error">{damageFieldErrors.reason}</span>}
+            </label>
+          </div>
+          <div className="damage-available-note"><span>Live stock now</span><strong>{selectedLiveStock} units</strong></div>
+          {damageSubmitError && <div className="damage-submit-error" role="alert"><strong>Damage save is incomplete</strong><p>{damageSubmitError}</p><p>Your entries are kept. Retry to finish saving; do not record this damage again.</p></div>}
+          <div className="product-detail-actions">
+            <button type="submit" className="module-primary" disabled={damageSaving}>{damageSaving ? "Saving damage…" : damageRetryPending ? "Retry Save damage" : "Save damage"}</button>
+            <button type="button" className="module-secondary" disabled={damageSaving} onClick={() => setDamageFormOpen(false)}>{damageRetryPending ? "Close" : "Cancel"}</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  ) : null;
+  if (productDialogOnly) return addProductDialog;
+  if (damageOnly) return damageDialog;
   if (scannerOnly) {
     return (
       <section className="panel module-workspace">
@@ -11283,7 +14457,7 @@ function ProductLibraryWorkspace({
     );
   }
   return (
-    <section className="panel module-workspace">
+    <section className="panel module-workspace products-workspace">
       <div className="module-workspace-head">
         <div>
           <p className="eyebrow">CATALOG</p>
@@ -11326,323 +14500,7 @@ function ProductLibraryWorkspace({
           </button>
         </div>
       </div>
-      {isAdding && (
-        <div
-          className="product-modal-backdrop"
-          onClick={() => setIsAdding(false)}
-        >
-          <div
-            className="product-form-card product-modal-card"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="add-product-title"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <button
-              className="product-modal-close"
-              aria-label="Close add product form"
-              onClick={() => setIsAdding(false)}
-            >
-              ×
-            </button>
-            <p className="eyebrow">NEW PRODUCT</p>
-            <h3 id="add-product-title">Add a product</h3>
-            <div className="product-image-upload">
-              <ImageAdjustmentPreview src={newProductImage} alt="Product preview" adjustments={newImageAdjustments} enabled={newImageAdjustmentsEnabled} onClick={() => newProductImageInputRef.current?.click()} onChange={setNewImageAdjustments} />
-              <label>
-                <strong>Upload product image</strong>
-                <small>JPG, PNG or WEBP · click to choose</small>
-                <input
-                  ref={newProductImageInputRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  onChange={uploadProductImage}
-                />
-              </label>
-              <PhotoAdjustmentToggle enabled={newImageAdjustmentsEnabled} onChange={setNewImageAdjustmentsEnabled} />
-              {newImageAdjustmentsEnabled && <ImageAdjustmentControls adjustments={newImageAdjustments} onChange={setNewImageAdjustments} />}
-            </div>
-            <div className="product-image-upload hover-image-upload">
-              <ImageAdjustmentPreview src={newProductHoverImage} alt="Product hover preview" adjustments={newHoverAdjustments} enabled={newHoverAdjustmentsEnabled} onClick={() => newProductHoverImageInputRef.current?.click()} onChange={setNewHoverAdjustments} />
-              <label>
-                <strong>Upload hover image</strong>
-                <small>Shown when customers point at this product</small>
-                <input
-                  ref={newProductHoverImageInputRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  onChange={uploadProductHoverImage}
-                />
-              </label>
-              <PhotoAdjustmentToggle enabled={newHoverAdjustmentsEnabled} onChange={setNewHoverAdjustmentsEnabled} />
-              {newHoverAdjustmentsEnabled && <ImageAdjustmentControls adjustments={newHoverAdjustments} onChange={setNewHoverAdjustments} />}
-            </div>
-            <div className="variant-type-selector form-wide">
-              <label>
-                Stock tracking method
-                <select aria-label="Stock tracking method" value={newProduct.variantType} onChange={(event) => setNewProduct((current) => ({ ...current, variantType: event.target.value as ProductVariantType }))}>
-                  <option value="normal">VARIANT STOCK — colour / model wise</option>
-                  <option value="size">SIZE STOCK — add size variants</option>
-                </select>
-                <small className="field-help">Normal variants reduce the selected variant stock. Size variants reduce the selected size stock.</small>
-              </label>
-            </div>
-            <div className="variant-editor">
-              <div className="variant-editor-heading">
-                <div>
-                    <p className="eyebrow">{newProduct.variantType === "size" ? "SIZE VARIANTS" : "COLOUR / SERIES / MODEL VARIANTS"}</p>
-                    <small>{newProduct.variantType === "size" ? "Add each size as a variant with its own image and size stock." : "Add a separate customer-selectable image for each variant. Drag its preview to adjust the position."}</small>
-                </div>
-                <div className="variant-editor-actions">
-                  <VariantAdjustmentToggle enabled={newVariantAdjustmentsEnabled} onChange={setNewVariantAdjustmentsEnabled} />
-                  <button
-                    className="module-secondary variant-add"
-                    type="button"
-                    onClick={() =>
-                      setNewProduct((current) => ({
-                        ...current,
-                        stock: current.variants.length ? current.stock : "",
-                        variants: [...current.variants, { name: "", size: current.variantType === "size" ? "" : undefined, image: "", adjustments: defaultImageAdjustments }],
-                      }))
-                    }
-                  >
-                      {newProduct.variantType === "size" ? "+ Add size variant" : "+ Add variant"}
-                  </button>
-                </div>
-              </div>
-              {newProduct.variants.length ? (
-                <div className="variant-editor-list">
-                  {newProduct.variants.map((variant, index) => (
-                    <div className={`variant-editor-row ${newProduct.variantType === "size" ? "size-variant-row" : ""}`} key={`new-variant-${index}`}>
-                      <label className="variant-name-field">
-                        Variant name
-                        <input
-                          value={variant.name}
-                          onChange={(event) => updateNewVariant(index, "name", event.target.value)}
-                          placeholder={newProduct.variantType === "size" ? "e.g. Classic" : "e.g. Rose gold / Model 2"}
-                          aria-label={`Variant ${index + 1} name`}
-                        />
-                      </label>
-                      {newProduct.variantType === "size" && (
-                        <label className="variant-size-field">
-                          Size
-                          <input
-                            value={variant.size ?? ""}
-                            onChange={(event) => setNewProduct((current) => ({
-                              ...current,
-                              variants: current.variants.map((item, variantIndex) => variantIndex === index ? { ...item, size: event.target.value } : item),
-                            }))}
-                            placeholder="e.g. 6"
-                            aria-label={`Size ${index + 1}`}
-                          />
-                        </label>
-                      )}
-                      <label className="variant-stock-field">
-                         {newProduct.variantType === "size" ? "Size stock" : "Variant stock"}
-                        <input
-                          type="number"
-                          min="0"
-                          value={variant.stock ?? ""}
-                          onChange={(event) => setNewProduct((current) => ({
-                            ...current,
-                            variants: current.variants.map((item, variantIndex) => variantIndex === index ? { ...item, stock: event.target.value === "" ? undefined : Math.max(0, Number(event.target.value) || 0) } : item),
-                          }))}
-                          onWheel={(event) => event.currentTarget.blur()}
-                          placeholder="0"
-                          aria-label={`${newProduct.variantType === "size" ? "Size" : "Variant"} ${index + 1} stock`}
-                        />
-                      </label>
-                      <ImageAdjustmentPreview className="variant-adjust-preview" src={variant.image} alt="Variant preview" adjustments={variant.adjustments || defaultImageAdjustments} enabled={newVariantAdjustmentsEnabled} onClick={() => newVariantImageInputRefs.current[index]?.click()} onChange={(adjustments) => updateNewVariantAdjustments(index, adjustments)} />
-                      <label className="variant-upload">
-                        Upload image
-                        <input
-                          ref={(element) => { newVariantImageInputRefs.current[index] = element; }}
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp"
-                          onChange={(event) => {
-                            const file = event.target.files?.[0];
-                            if (file) void uploadVariantImage("new", index, file);
-                          }}
-                        />
-                      </label>
-                      <button
-                        className="variant-remove"
-                        type="button"
-                        onClick={() =>
-                          setNewProduct((current) => ({
-                            ...current,
-                            variants: current.variants.filter((_, variantIndex) => variantIndex !== index),
-                          }))
-                        }
-                        aria-label={`Remove variant ${index + 1}`}
-                      >
-                        ×
-                      </button>
-                      {newVariantAdjustmentsEnabled && <ImageAdjustmentControls
-                        adjustments={variant.adjustments || defaultImageAdjustments}
-                        onChange={(adjustments) => updateNewVariantAdjustments(index, adjustments)}
-                      />}
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="variant-empty">No variants added yet.</p>
-              )}
-            </div>
-            <div className="product-form-grid">
-              <label>
-                Product name
-                <input
-                  value={newProduct.name}
-                  onChange={(event) => updateField("name", event.target.value)}
-                  placeholder="e.g. Celeste Hoops"
-                />
-              </label>
-              <label>
-                Bill name
-                <input
-                  value={newProduct.billName}
-                  onChange={(event) => updateField("billName", event.target.value)}
-                  placeholder="Name to show on the customer bill"
-                />
-              </label>
-              <label>
-                Supplier bill
-                <select value={newProduct.supplierName} onChange={(event) => updateField("supplierName", event.target.value)}>
-                  <option value="">Select supplier bill</option>
-                  {Array.from(new Set([newProduct.supplierName, ...suppliers.map((supplier) => supplier.name)].filter(Boolean))).map((name) => <option key={name} value={name}>{name}</option>)}
-                </select>
-                {!suppliers.length && <small className="field-help">Create supplier bills from the Suppliers sidebar first.</small>}
-              </label>
-              <label>
-                SKU
-                <input
-                  value={newProduct.sku}
-                  onChange={(event) => updateField("sku", event.target.value)}
-                  placeholder="FZ-CEL-05"
-                />
-              </label>
-              <label>
-                Barcode
-                <input
-                  value={newProduct.barcode}
-                  onChange={(event) => updateField("barcode", event.target.value)}
-                  placeholder="5 digits, or blank for automatic"
-                  inputMode="numeric"
-                  maxLength={5}
-                  pattern="[0-9]{5}"
-                />
-                <small className="field-help">Enter exactly five digits or leave blank to generate a unique five-digit barcode.</small>
-              </label>
-              <label>
-                HSN code
-                <input
-                  value={newProduct.hsnCode}
-                  onChange={(event) => updateField("hsnCode", event.target.value)}
-                  placeholder="e.g. 7117"
-                  inputMode="numeric"
-                />
-              </label>
-              <label>
-                Category
-                <select
-                  value={resolveProductCategory(newProduct.category)}
-                  onChange={(event) =>
-                    updateField("category", event.target.value)
-                  }
-                >
-                  {Array.from(new Set([resolveProductCategory(newProduct.category), ...categoryOptions].filter(Boolean))).map((category) => (
-                    <option key={category} value={category}>{category}</option>
-                  ))}
-                </select>
-              </label>
-              <label style={{ display: newProduct.variantType === "size" && !newProduct.variants.length ? undefined : "none" }}>
-                Available sizes
-                <input
-                  value={newProduct.sizes}
-                  onChange={(event) => updateNewSizes(event.target.value)}
-                  placeholder="e.g. 6, 7, 8"
-                />
-                <small className="field-help">Separate multiple sizes with commas.</small>
-              </label>
-              {newProduct.variantType === "size" && !newProduct.variants.length && parseProductSizes(newProduct.sizes).length > 0 && <div className="size-stock-editor form-wide"><span className="field-label">Stock by size</span><div>{parseProductSizes(newProduct.sizes).map((size) => <label key={size}>{size}<input type="number" min="0" step="1" value={newProduct.sizeStock[size] ?? ""} onChange={(event) => setNewProduct((current) => ({ ...current, sizeStock: { ...current.sizeStock, [size]: event.target.value === "" ? "" : Number(event.target.value) } }))} placeholder="Quantity" onWheel={(event) => event.currentTarget.blur()} /></label>)}</div></div>}
-                <label>
-                  Cost price
-                  <input
-                    value={newProduct.cost}
-                    onChange={(event) => updateField("cost", event.target.value)}
-                    placeholder="₹0"
-                    inputMode="decimal"
-                  />
-                </label>
-                <label>
-                  GST %
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={newProduct.gstRate}
-                    onChange={(event) => updateField("gstRate", event.target.value)}
-                    onWheel={(event) => event.currentTarget.blur()}
-                    placeholder="e.g. 5"
-                    inputMode="decimal"
-                  />
-                </label>
-                <label>
-                  Cost incl. GST
-                  <input value={newProduct.costWithGst} readOnly aria-label="Cost including GST" />
-                </label>
-                <label>
-                  Markup %
-                  <span className="percentage-input">
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.01"
-                      value={newProduct.markup}
-                      onChange={(event) => updateField("markup", event.target.value)}
-                      onWheel={(event) => event.currentTarget.blur()}
-                      placeholder="e.g. 25"
-                      inputMode="decimal"
-                    />
-                    <b>%</b>
-                  </span>
-                </label>
-                <label>
-                  Selling price
-                  <input
-                    value={newProduct.price}
-                    onChange={(event) => updateField("price", event.target.value)}
-                    placeholder="Calculated from cost + markup"
-                  />
-                </label>
-                    {!((newProduct.variantType === "normal" || newProduct.variantType === "size") && newProduct.variants.length) && <label className={newProduct.variants.length ? "product-stock-disabled" : ""}>
-                  Stock {newProduct.variants.length ? <small>Use variant stock below</small> : null}
-                <input
-                  type="number"
-                  min="0"
-                  value={newProduct.stock}
-                  onChange={(event) => updateField("stock", event.target.value)}
-                  onWheel={(event) => event.currentTarget.blur()}
-                  placeholder="0"
-                  disabled={newProduct.variants.length > 0}
-                />
-              </label>}
-            </div>
-            <div className="product-detail-actions">
-              <button className="module-primary" onClick={saveProduct}>
-                Save product
-              </button>
-              <button
-                className="module-secondary"
-                onClick={() => setIsAdding(false)}
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {addProductDialog}
       <div className="module-summary">
         <span>
           <i className="status-light" />
@@ -11652,7 +14510,7 @@ function ProductLibraryWorkspace({
       </div>
       <div className="product-library-filters" role="search" aria-label="Filter products">
         <label className="product-library-search">
-          <span aria-hidden="true">⌕</span>
+          <Search size={18} aria-hidden="true" />
           <input
             value={productSearch}
             onChange={(event) => setProductSearch(event.target.value)}
@@ -11678,6 +14536,7 @@ function ProductLibraryWorkspace({
           <span>Supplier bill</span>
           <select value={productSupplierFilter} onChange={(event) => setProductSupplierFilter(event.target.value)} aria-label="Filter by supplier bill">
             <option value="all">All supplier bills</option>
+            {!productSuppliers.length && <option value="" disabled>No supplier bills match these filters</option>}
             {productSuppliers.map((supplier) => <option key={supplier} value={supplier}>{supplier}</option>)}
           </select>
         </label>
@@ -11740,7 +14599,7 @@ function ProductLibraryWorkspace({
         {filteredProducts.length === 0 && (
           <div className="product-library-empty">
             <strong>No products match these filters</strong>
-            <span>Try another search, category, or variant.</span>
+            <span>Try another search, category, variant, or supplier bill.</span>
           </div>
         )}
       </div>
@@ -11748,6 +14607,7 @@ function ProductLibraryWorkspace({
         <div className="product-form-card">
           <p className="eyebrow">EDIT PRODUCT</p>
           <h3>Edit {selectedProduct.name}</h3>
+          {productFormError && <p className="product-form-error" id="product-form-error" role="alert">{productFormError.message}</p>}
           <div className="product-image-upload">
             <ImageAdjustmentPreview src={editValues.image || selectedProduct.image} alt="Product main image preview" adjustments={editImageAdjustments} enabled={editImageAdjustmentsEnabled} onClick={() => editProductImageInputRef.current?.click()} onChange={setEditImageAdjustments} />
             <label>
@@ -11785,14 +14645,14 @@ function ProductLibraryWorkspace({
                   <option value="normal">VARIANT STOCK — colour / model wise</option>
                   <option value="size">SIZE STOCK — add size variants</option>
                 </select>
-                <small className="field-help">Normal variants reduce the selected variant stock. Size variants reduce the selected size stock.</small>
+                <small className="field-help">For colours or models, enter stock for each option. For sizes, enter stock for each size.</small>
               </label>
             </div>
             <div className="variant-editor">
             <div className="variant-editor-heading">
               <div>
                 <p className="eyebrow">{editValues.variantType === "size" ? "SIZE VARIANTS" : "COLOUR / SERIES / MODEL VARIANTS"}</p>
-                <small>{editValues.variantType === "size" ? "Add each size as a variant with its own image and size stock." : "Add a separate customer-selectable image for each variant. Drag its preview to adjust the position."}</small>
+                 <small>{editValues.variantType === "size" ? "Give each size its own stock. Add an image if it looks different." : "Give each colour or model a name and its own stock. Add an image if it looks different."}</small>
               </div>
               <div className="variant-editor-actions">
                 <VariantAdjustmentToggle enabled={editVariantAdjustmentsEnabled} onChange={setEditVariantAdjustmentsEnabled} />
@@ -11815,29 +14675,39 @@ function ProductLibraryWorkspace({
               <div className="variant-editor-list">
                   {editValues.variants.map((variant, index) => (
                     <div className={`variant-editor-row ${editValues.variantType === "size" ? "size-variant-row" : ""}`} key={`edit-variant-${index}`}>
-                    <label className="variant-name-field">
-                      Variant name
-                      <input
-                        value={variant.name}
-                        onChange={(event) => updateEditVariant(index, "name", event.target.value)}
-                        placeholder={editValues.variantType === "size" ? "e.g. Classic" : "e.g. Rose gold / Model 2"}
-                        aria-label={`Variant ${index + 1} name`}
-                      />
-                    </label>
+                     <div className="variant-row-header"><strong>{editValues.variantType === "size" ? `Size ${index + 1}` : `Variant ${index + 1}`}</strong><button
+                       className="variant-remove"
+                       type="button"
+                       onClick={() => setEditValues((current) => ({
+                         ...current,
+                         variants: current.variants.filter((_, variantIndex) => variantIndex !== index),
+                       }))}
+                       aria-label={`Remove ${editValues.variantType === "size" ? "size" : "variant"} ${index + 1}`}
+                     >Remove</button></div>
+                     <div className="variant-row-fields">
                     {editValues.variantType === "size" && (
                       <label className="variant-size-field">
                         Size
                         <input
-                          value={variant.size ?? ""}
+                          value={variant.size ?? variant.name ?? ""}
                           onChange={(event) => setEditValues((current) => ({
                             ...current,
                             variants: current.variants.map((item, variantIndex) => variantIndex === index ? { ...item, size: event.target.value } : item),
                           }))}
-                          placeholder="e.g. 6"
+                          placeholder="e.g. 6, M or 18 cm"
                           aria-label={`Size ${index + 1}`}
                         />
                       </label>
                     )}
+                    <label className="variant-name-field">
+                      {editValues.variantType === "size" ? "Style / colour (optional)" : "Variant name"}
+                      <input
+                        value={variant.name}
+                        onChange={(event) => updateEditVariant(index, "name", event.target.value)}
+                        placeholder={editValues.variantType === "size" ? "e.g. Classic / Rose gold" : "e.g. Rose gold / Model 2"}
+                        aria-label={editValues.variantType === "size" ? `Style or colour for size ${index + 1}` : `Variant ${index + 1} name`}
+                      />
+                    </label>
                       <label className="variant-stock-field">
                        {editValues.variantType === "size" ? "Size stock" : "Variant stock"}
                       <input
@@ -11853,9 +14723,11 @@ function ProductLibraryWorkspace({
                         aria-label={`${editValues.variantType === "size" ? "Size" : "Variant"} ${index + 1} stock`}
                       />
                     </label>
-                    <ImageAdjustmentPreview className="variant-adjust-preview" src={variant.image} alt="Variant preview" adjustments={variant.adjustments || defaultImageAdjustments} enabled={editVariantAdjustmentsEnabled} onClick={() => editVariantImageInputRefs.current[index]?.click()} onChange={(adjustments) => updateEditVariantAdjustments(index, adjustments)} />
+                     </div>
+                     <div className="variant-row-media"><span className="variant-media-label">Variant image · optional</span>
+                     <ImageAdjustmentPreview className="variant-adjust-preview" src={variant.image} alt="Variant preview" adjustments={variant.adjustments || defaultImageAdjustments} enabled={editVariantAdjustmentsEnabled} onClick={() => editVariantImageInputRefs.current[index]?.click()} onChange={(adjustments) => updateEditVariantAdjustments(index, adjustments)} />
                     <label className="variant-upload">
-                      Upload image
+                       {variant.image ? "Change image" : "Choose image"}
                       <input
                         ref={(element) => { editVariantImageInputRefs.current[index] = element; }}
                         type="file"
@@ -11866,19 +14738,7 @@ function ProductLibraryWorkspace({
                         }}
                       />
                     </label>
-                    <button
-                      className="variant-remove"
-                      type="button"
-                      onClick={() =>
-                        setEditValues((current) => ({
-                          ...current,
-                          variants: current.variants.filter((_, variantIndex) => variantIndex !== index),
-                        }))
-                      }
-                      aria-label={`Remove variant ${index + 1}`}
-                    >
-                      ×
-                    </button>
+                     </div>
                     {editVariantAdjustmentsEnabled && <ImageAdjustmentControls
                       adjustments={variant.adjustments || defaultImageAdjustments}
                       onChange={(adjustments) => updateEditVariantAdjustments(index, adjustments)}
@@ -11894,13 +14754,17 @@ function ProductLibraryWorkspace({
             <label>
               Product name
               <input
+                ref={editProductNameInputRef}
                 value={editValues.name}
                 onChange={(event) =>
-                  setEditValues((current) => ({
+                  { setProductFormError(null); setEditValues((current) => ({
                     ...current,
                     name: event.target.value,
-                  }))
+                  })); }
                 }
+                required
+                aria-invalid={productFormError?.field === "edit-name" || undefined}
+                aria-describedby={productFormError?.field === "edit-name" ? "product-form-error" : undefined}
               />
             </label>
             <label>
@@ -11916,12 +14780,17 @@ function ProductLibraryWorkspace({
                 placeholder="Name to show on the customer bill"
               />
             </label>
-            <label>
-              Supplier bill
-              <select value={editValues.supplierName} onChange={(event) => updateEditField("supplierName", event.target.value)}>
-                <option value="">Select supplier bill</option>
-                {Array.from(new Set([editValues.supplierName, ...suppliers.map((supplier) => supplier.name)].filter(Boolean))).map((name) => <option key={name} value={name}>{name}</option>)}
-              </select>
+              <label>
+                Supplier bill
+                <select value={editValues.supplierName} onChange={(event) => updateEditField("supplierName", event.target.value)}>
+                  <option value="">Not selected</option>
+                  {supplierFormOptions.map((supplier) => <option key={supplierFilterKey(supplier)} value={supplier}>{supplier}</option>)}
+                </select>
+                <small className="field-help">Used by the supplier filter and vendor-bill reports.</small>
+              </label>
+            <label className="form-wide">
+              Product description
+              <textarea value={editValues.description} onChange={(event) => updateEditField("description", event.target.value)} placeholder="Describe the product for customers" rows={3} />
             </label>
             <label>
               SKU
@@ -11938,32 +14807,39 @@ function ProductLibraryWorkspace({
               <label>
                 Barcode
                 <input
+                ref={editProductBarcodeInputRef}
                 value={editValues.barcode}
                 onChange={(event) =>
-                  setEditValues((current) => ({
+                  { setProductFormError(null); setEditValues((current) => ({
                     ...current,
                     barcode: event.target.value,
-                  }))
+                  })); }
                 }
                 placeholder="5 digits, or blank for automatic"
                   inputMode="numeric"
                   maxLength={5}
                   pattern="[0-9]{5}"
+                  aria-invalid={productFormError?.field === "edit-barcode" || undefined}
+                  aria-describedby={productFormError?.field === "edit-barcode" ? "product-form-error" : undefined}
                 />
                 <small className="field-help">Enter exactly five digits or leave blank to generate a unique five-digit barcode.</small>
               </label>
               <label>
-                HSN code
+                HSN code <span aria-hidden="true">*</span>
                 <input
+                  ref={editProductHsnInputRef}
                   value={editValues.hsnCode}
                   onChange={(event) =>
-                    setEditValues((current) => ({
+                    { setProductFormError(null); setEditValues((current) => ({
                       ...current,
                       hsnCode: event.target.value,
-                    }))
+                    })); }
                   }
                   placeholder="e.g. 7117"
                   inputMode="numeric"
+                  required
+                  aria-invalid={productFormError?.field === "edit-hsn" || undefined}
+                  aria-describedby={productFormError?.field === "edit-hsn" ? "product-form-error" : undefined}
                 />
               </label>
             <label>
@@ -11982,6 +14858,35 @@ function ProductLibraryWorkspace({
                 ))}
               </select>
             </label>
+            <label>
+              Unit of measurement
+              <select value={editValues.unit} onChange={(event) => updateEditField("unit", event.target.value)}>
+                <option value="Pieces">Pieces</option>
+                <option value="Pair">Pair</option>
+                <option value="Set">Set</option>
+                <option value="Box">Box</option>
+              </select>
+            </label>
+            <label>
+              Weighted average cost
+              <input value={selectedProduct?.weightedAverageCost !== undefined ? formatAdminCurrency(selectedProduct.weightedAverageCost) : selectedProduct && parseMoney(selectedProduct.cost) > 0 ? selectedProduct.cost : "Unavailable until stock is confirmed"} readOnly aria-label="Weighted average cost" />
+              <small className="field-help">Calculated from confirmed supplier purchase entries.</small>
+            </label>
+            <label>
+              Return eligibility
+              <select value={editValues.returnEligible ? "eligible" : "not-eligible"} onChange={(event) => setEditValues((current) => ({ ...current, returnEligible: event.target.value === "eligible" }))}>
+                <option value="eligible">Eligible for return</option>
+                <option value="not-eligible">Not eligible for return</option>
+              </select>
+            </label>
+            <label>
+              Customer visibility
+              <select value={editValues.customerVisible ? "enabled" : "disabled"} onChange={(event) => setEditValues((current) => ({ ...current, customerVisible: event.target.value === "enabled" }))}>
+                <option value="disabled">Disabled — hidden from customers</option>
+                <option value="enabled">Enabled — visible to customers</option>
+              </select>
+              <small className="field-help">Customer visibility is independent from inventory.</small>
+            </label>
             <label style={{ display: editValues.variantType === "size" && !editValues.variants.length ? undefined : "none" }}>
               Available sizes
               <input
@@ -11992,15 +14897,6 @@ function ProductLibraryWorkspace({
               <small className="field-help">Separate multiple sizes with commas.</small>
             </label>
             {editValues.variantType === "size" && !editValues.variants.length && parseProductSizes(editValues.sizes).length > 0 && <div className="size-stock-editor form-wide"><span className="field-label">Stock by size</span><div>{parseProductSizes(editValues.sizes).map((size) => <label key={size}>{size}<input type="number" min="0" step="1" value={editValues.sizeStock[size] ?? ""} onChange={(event) => setEditValues((current) => ({ ...current, sizeStock: { ...current.sizeStock, [size]: event.target.value === "" ? "" : Number(event.target.value) } }))} placeholder="Quantity" onWheel={(event) => event.currentTarget.blur()} /></label>)}</div></div>}
-                <label>
-                  Cost price
-                  <input
-                    value={editValues.cost}
-                    onChange={(event) => updateEditField("cost", event.target.value)}
-                    placeholder="₹0"
-                    inputMode="decimal"
-                  />
-                </label>
                 <label>
                   GST %
                   <input
@@ -12015,10 +14911,6 @@ function ProductLibraryWorkspace({
                   />
                 </label>
                 <label>
-                  Cost incl. GST
-                  <input value={editValues.costWithGst} readOnly aria-label="Cost including GST" />
-                </label>
-                <label>
                   Markup %
                   <span className="percentage-input">
                     <input
@@ -12030,34 +14922,45 @@ function ProductLibraryWorkspace({
                       onWheel={(event) => event.currentTarget.blur()}
                       placeholder="e.g. 25"
                       inputMode="decimal"
+                      disabled={editValues.priceMode === "manual"}
+                      aria-describedby="edit-product-markup-help"
                     />
                     <b>%</b>
                   </span>
+                  <small id="edit-product-markup-help" className="field-help">
+                    {editValues.priceMode === "manual" ? "Used only for automatic pricing." : "Applied after GST to calculate the selling price."}
+                  </small>
                 </label>
                 <label>
-                  Selling price
-                  <input
-                    value={editValues.price}
-                    onChange={(event) => updateEditField("price", event.target.value)}
-                    placeholder="Calculated from cost + markup"
-                  />
+                  Price mode
+                  <select
+                    value={editValues.priceMode}
+                    onChange={(event) => setEditValues((current) => {
+                      const priceMode = event.target.value as ProductPriceMode;
+                      const pricing = calculatePricing(current.cost, current.gstRate, current.markup, true);
+                      return {
+                        ...current,
+                        priceMode,
+                        price: priceMode === "automatic" ? pricing.price : current.price,
+                      };
+                    })}
+                  >
+                    <option value="manual">Manual selling price</option>
+                    <option value="automatic">Automatic from weighted cost</option>
+                  </select>
                 </label>
-                {!((editValues.variantType === "normal" || editValues.variantType === "size") && editValues.variants.length) && <label className={editValues.variants.length ? "product-stock-disabled" : ""}>
-                  Stock {editValues.variants.length ? <small>Use variant stock below</small> : null}
-              <input
-                type="number"
-                min="0"
-                value={editValues.stock}
-                onChange={(event) =>
-                  setEditValues((current) => ({
-                    ...current,
-                    stock: event.target.value,
-                  }))
-                }
-                disabled={editValues.variants.length > 0}
-                onWheel={(event) => event.currentTarget.blur()}
-              />
-            </label>}
+                <label>
+                  {editValues.priceMode === "automatic" ? "Selling price (calculated)" : "Selling price"}
+                  <input
+                    value={editValues.priceMode === "automatic" && editValues.price === "₹" ? "Available after stock confirmation" : editValues.price === "₹" ? "" : editValues.price}
+                    onChange={(event) => updateEditField("price", event.target.value)}
+                    readOnly={editValues.priceMode === "automatic"}
+                    inputMode="decimal"
+                    placeholder={editValues.priceMode === "automatic" ? "Available after stock confirmation" : "e.g. 250"}
+                    aria-label={editValues.priceMode === "automatic" ? "Calculated selling price" : "Selling price"}
+                  />
+                  <small className="field-help">{editValues.priceMode === "automatic" ? "Weighted cost + GST + markup." : "Set a selling price until weighted cost is available."}</small>
+                </label>
           </div>
           <div className="product-detail-actions">
             <button className="module-primary" onClick={saveEdit}>
@@ -12073,7 +14976,7 @@ function ProductLibraryWorkspace({
         </div>
       )}
       {selectedProduct && !isEditing && !damageFormOpen && (
-        <div className="product-detail-card">
+        <div className="product-detail-card product-library-detail-card">
           <div className="product-detail-image">
             {selectedProduct.image ? <img src={selectedProduct.image} alt="" /> : <span className="admin-order-item-placeholder" aria-hidden="true">✦</span>}
           </div>
@@ -12089,8 +14992,8 @@ function ProductLibraryWorkspace({
                 <strong>{selectedProduct.price}</strong>
               </span>
               <span>
-                <small>Cost price</small>
-                <strong>{selectedProduct.cost}</strong>
+                <small>Weighted average cost</small>
+                <strong>{selectedProduct.weightedAverageCost !== undefined ? formatMoney(selectedProduct.weightedAverageCost) : parseMoney(selectedProduct.cost) > 0 ? selectedProduct.cost : "Unavailable"}</strong>
               </span>
               <span>
                 <small>Inventory</small>
@@ -12098,6 +15001,7 @@ function ProductLibraryWorkspace({
                   {selectedLiveStock} units
                 </strong>
               </span>
+              {damageOptions.length > 0 && <span className="product-detail-variant-stock"><small>Stock by variant</small><strong>{damageOptions.map((option) => `${option.label}: ${Math.max(0, option.stock)}`).join(" · ")}</strong></span>}
               <span>
                 <small>Damaged stock</small>
                 <strong>{(productDamages[selectedProduct.sku] || []).reduce((total, record) => total + record.quantity, 0)} units</strong>
@@ -12105,6 +15009,10 @@ function ProductLibraryWorkspace({
               <span>
                 <small>Status</small>
                 <strong>{selectedProduct.status}</strong>
+              </span>
+              <span>
+                <small>Customer visibility</small>
+                <strong>{selectedProduct.customerVisible !== false ? "Enabled" : "Disabled"}</strong>
               </span>
               <span>
                 <small>Barcode</small>
@@ -12152,6 +15060,12 @@ function ProductLibraryWorkspace({
                 Edit product
               </button>
               <button
+                className="module-secondary"
+                onClick={() => void toggleCustomerVisibility(selectedProduct)}
+              >
+                {selectedProduct.customerVisible !== false ? "Disable customer visibility" : "Enable customer visibility"}
+              </button>
+              <button
                 className="module-secondary barcode-print-detail-action"
                 onClick={() => void printBarcode(selectedProduct)}
                 disabled={printingBarcodeSku !== null || printingMultipleBarcodes}
@@ -12169,49 +15083,7 @@ function ProductLibraryWorkspace({
           </div>
         </div>
       )}
-      {damageFormOpen && selectedProduct && (
-        <div className="product-modal-backdrop damage-modal-backdrop" onClick={() => setDamageFormOpen(false)}>
-          <div className="product-detail-card damage-detail-modal" onClick={(event) => event.stopPropagation()}>
-            <div className="product-detail-copy">
-              <p className="eyebrow">INVENTORY ADJUSTMENT</p>
-              <h3>Record damaged stock</h3>
-              <p className="product-detail-meta">{selectedProduct.name} · {selectedProduct.sku}</p>
-              <p className="field-help">Damaged stock is removed from the live storefront inventory immediately.</p>
-              <div className="product-form-grid damage-form-grid">
-                {damageOptions.length > 0 && (
-                  <label>
-                    Damaged variant / size
-                    <select value={damageVariantKey} onChange={(event) => setDamageVariantKey(event.target.value)}>
-                      <option value="">Select an option</option>
-                      {damageOptions.map((option) => (
-                        <option key={option.key} value={option.key} disabled={option.stock < 1}>
-                          {option.label} · {option.stock} available
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                <label>
-                  Damaged quantity
-                  <input type="number" min="1" step="1" value={damageQuantity} onChange={(event) => setDamageQuantity(event.target.value)} onWheel={(event) => event.currentTarget.blur()} />
-                </label>
-                <label className="form-wide">
-                  Reason
-                  <input value={damageReason} onChange={(event) => setDamageReason(event.target.value)} placeholder="e.g. Broken, scratched, or missing stone" />
-                </label>
-              </div>
-              <div className="damage-available-note">
-                <span>Live stock now</span>
-                <strong>{selectedLiveStock} units</strong>
-              </div>
-              <div className="product-detail-actions">
-                <button className="module-primary" disabled={damageSaving} onClick={() => void saveDamage()}>{damageSaving ? "Saving damage…" : "Save damage"}</button>
-                <button className="module-secondary" onClick={() => setDamageFormOpen(false)}>Cancel</button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {damageDialog}
     </section>
   );
 }

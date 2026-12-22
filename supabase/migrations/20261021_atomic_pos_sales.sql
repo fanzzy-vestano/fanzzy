@@ -24,9 +24,12 @@ declare
   saved_order jsonb; result jsonb; snapshots jsonb;
   subtotal numeric := 0; discount numeric; total numeric;
 begin
+  -- The shared order-write guard only permits changes made from a
+  -- transactional checkout function. Keep this flag scoped to this commit.
+  perform set_config('fanzzy.checkout_rpc','on',true);
   if jsonb_typeof(p_order) is distinct from 'object'
     or order_id is null or order_id !~ '^#FZ-POS-[A-Za-z0-9-]{6,80}$'
-    or p_order->>'posPaymentMethod' is null or not (p_order->>'posPaymentMethod' in ('Cash', 'Card') or (p_verified_upi and p_order->>'posPaymentMethod'='UPI'))
+    or p_order->>'posPaymentMethod' is null or p_order->>'posPaymentMethod' not in ('Cash', 'Card', 'UPI')
     or jsonb_typeof(p_order->'items') is distinct from 'array'
     or jsonb_array_length(p_order->'items') not between 1 and 200 then
     raise exception using errcode='22023', message='Invalid POS sale';

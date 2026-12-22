@@ -2,6 +2,7 @@
 
 # dependencies
 /node_modules
+**/node_modules/
 /.pnpm-store/
 /.pnp
 .pnp.*
@@ -34,6 +35,17 @@ yarn-error.log*
 .env*
 /.local-test/
 /.local-real-preview/
+/.local-writable-sandbox/
+/.local-writable-sandbox-background.json
+/.local-browser-qa/
+/.local-*/
+/.vite-*/
+/*.log
+*.tsbuildinfo
+*.sqlite
+*.sqlite3
+*.dump
+/supabase/.temp/
 local-*.log
 /supabase/supabase/
 

@@ -11,6 +11,81 @@
   transform-origin: center;
 }
 
+/* Keep the search footprint fixed when its clear button appears. */
+.site-header .navbar-search {
+  box-sizing: border-box;
+}
+
+@media (min-width: 761px) {
+  .site-header .navbar-search {
+    position: relative;
+  }
+}
+
+.site-header .navbar-search input {
+  box-sizing: border-box;
+  flex: 1 1 0;
+  min-width: 0;
+  padding-right: 40px;
+  width: 0;
+}
+
+.site-header .navbar-search .navbar-search-clear {
+  align-items: center;
+  display: inline-flex;
+  height: 44px;
+  justify-content: center;
+  min-height: 44px;
+  min-width: 40px;
+  padding: 0;
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 40px;
+}
+
+/* Keep the checkout frame and title still while only its form scrolls. */
+.checkout-backdrop {
+  box-sizing: border-box;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+.checkout-modal {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 48px);
+  overflow: hidden;
+}
+
+.checkout-modal .drawer-header {
+  flex: 0 0 auto;
+  position: relative;
+  top: auto;
+}
+
+.checkout-scroll-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.checkout-scroll-content:focus-visible {
+  outline: 2px solid rgba(85, 26, 45, .25);
+  outline-offset: 3px;
+}
+
+@media (max-width: 640px) {
+  .checkout-modal {
+    max-height: calc(100dvh - 24px);
+  }
+}
+
 .footer-brand .brand-logo {
   height: 132px;
   width: 132px;
@@ -61,6 +136,11 @@
 .vendor-strip-section {
   background: var(--cream);
   padding-top: 0;
+}
+
+.landing-collections-section {
+  background: #f7ede3;
+  padding: 76px 5vw 108px;
 }
 
 .vendor-strip-heading {
@@ -160,6 +240,10 @@
 }
 
 @media (max-width: 760px) {
+  .landing-collections-section {
+    padding: 58px 20px 75px;
+  }
+
   .vendor-strip-heading {
     align-items: start;
     flex-direction: column;

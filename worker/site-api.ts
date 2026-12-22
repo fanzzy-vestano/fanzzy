@@ -3,6 +3,12 @@ import * as customerOrdersRoute from "../app/api/orders/route";
 import * as websitePendingRoute from "../app/api/orders/pending/route";
 import * as customerOffersRoute from "../app/api/offers/route";
 import * as adminOrdersRoute from "../app/api/admin/orders/route";
+import * as posSalesRoute from "../app/api/admin/pos-sales/route";
+import * as posRefundsRoute from "../app/api/admin/pos-refunds/route";
+import * as posCheckoutRoute from "../app/api/admin/pos-checkout/route";
+import * as purchaseOrdersRoute from "../app/api/admin/purchase-orders/route";
+import * as purchaseOrderRoute from "../app/api/admin/purchase-orders/[id]/route";
+import * as purchaseOrderReceiptRoute from "../app/api/admin/purchase-orders/[id]/receipts/route";
 import * as paymentOrderRoute from "../app/api/razorpay/order/route";
 import * as paymentVerifyRoute from "../app/api/razorpay/verify/route";
 import * as paymentWebhookRoute from "../app/api/razorpay/webhook/route";
@@ -200,6 +206,15 @@ const routeRequest = async (request: Request, env: WorkerEnv): Promise<Response>
   if (path === "/orders/pending") return methodHandler(request, websitePendingRoute);
   if (path === "/offers") return methodHandler(request, customerOffersRoute);
   if (path === "/admin/orders") return adminRoute(request, env, adminOrdersRoute);
+  if (path === "/admin/pos-sales") return adminRoute(request, env, posSalesRoute);
+  if (path === "/admin/pos-refunds") return adminRoute(request, env, posRefundsRoute);
+  if (path === "/admin/pos-checkout") return adminRoute(request, env, posCheckoutRoute);
+  if (path === "/admin/purchase-orders") return adminRoute(request, env, purchaseOrdersRoute);
+  if (segments[0] === "admin" && segments[1] === "purchase-orders") {
+    const context = { params: Promise.resolve({ id: segments[2] }) };
+    if (segments.length === 3) return adminRoute(request, env, purchaseOrderRoute, context);
+    if (segments.length === 4 && segments[3] === "receipts") return adminRoute(request, env, purchaseOrderReceiptRoute, context);
+  }
   if (path === "/orders/confirm-cod") return methodHandler(request, confirmCodRoute);
   if (path === "/orders/mobile/pending") return methodHandler(request, mobilePendingOrderRoute);
   if (path === "/orders/track") return methodHandler(request, orderTrackingRoute);
