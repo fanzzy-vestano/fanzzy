@@ -1,5 +1,5 @@
 name: Deploy approved pushed code
-run-name: Deploy Fanzzy 7809bdf only
+run-name: Deploy Fanzzy a775091 with approved dependency fix
 
 on:
   push:
@@ -28,10 +28,10 @@ jobs:
       - name: Check out only the approved pushed revision
         uses: actions/checkout@v5
         with:
-          ref: 7809bdf8a46b8342f21c051ad4ebf802f509247e
+          ref: a775091d51567c014ee5a98ef3c892f8ee3219ca
           persist-credentials: false
       - name: Confirm the exact source revision
-        run: test "$(git rev-parse HEAD)" = "7809bdf8a46b8342f21c051ad4ebf802f509247e"
+        run: test "$(git rev-parse HEAD)" = "a775091d51567c014ee5a98ef3c892f8ee3219ca"
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -42,7 +42,7 @@ jobs:
           node-version: 24
           cache: pnpm
       - name: Install the locked dependencies
-        run: pnpm install --frozen-lockfile --prod=false --public-hoist-pattern=qrcode-generator
+        run: pnpm install --frozen-lockfile --prod=false
       - name: Confirm the existing QR dependency without changing source
         run: |
           node --input-type=module -e "import { readFileSync } from 'node:fs'; const dependency=JSON.parse(readFileSync('node_modules/qrcode-generator/package.json','utf8')); if (dependency.version !== '2.0.4') throw new Error('Unexpected QR dependency version');"
@@ -63,7 +63,7 @@ jobs:
           const files = readdirSync('docs', { recursive: true });
           const forbidden = files.filter(file => file.split('/').some(part => part.startsWith('.env') || part.startsWith('.local') || part.startsWith('snapshot')) || ['.sql', '.csv', '.sqlite', '.sqlite3', '.db', '.dump', '.backup', '.tar', '.tar.gz', '.zip'].some(extension => file.endsWith(extension)));
           if (forbidden.length) throw new Error('Runtime data found in the static artifact');
-          writeFileSync('docs/_release.json', JSON.stringify({ source_commit: '7809bdf8a46b8342f21c051ad4ebf802f509247e', local_data_imported: false, database_migrations_run: false }));
+          writeFileSync('docs/_release.json', JSON.stringify({ source_commit: 'a775091d51567c014ee5a98ef3c892f8ee3219ca', base_source_commit: '7809bdf8a46b8342f21c051ad4ebf802f509247e', local_data_imported: false, database_migrations_run: false }));
           NODE
       - name: Configure the existing GitHub Pages site
         uses: actions/configure-pages@v5
