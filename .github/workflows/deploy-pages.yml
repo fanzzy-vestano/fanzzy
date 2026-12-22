@@ -1,4 +1,4 @@
-name: Deploy Fanzzy Pages
+name: Verify Fanzzy Pages
 
 on:
   push:
@@ -7,11 +7,9 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: "fanzzy-pages"
+  group: fanzzy-pages-verify-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -41,23 +39,3 @@ jobs:
         run: pnpm build:pages
       - name: Verify rendered pages
         run: pnpm test:rendered
-      - name: Configure GitHub Pages
-        if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/codex/sms-only-otp'
-        uses: actions/configure-pages@v5
-      - name: Upload the verified application
-        if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/codex/sms-only-otp'
-        uses: actions/upload-pages-artifact@v4
-        with:
-          path: docs
-
-  deploy:
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/codex/sms-only-otp'
-    needs: verify
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
