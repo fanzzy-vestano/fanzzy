@@ -1,4 +1,4 @@
-name: Deploy Fanzzy Pages
+name: Verify Fanzzy Pages
 
 on:
   push:
@@ -10,28 +10,16 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: "fanzzy-pages"
+  group: fanzzy-pages-verify-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  verify:
     runs-on: ubuntu-latest
     steps:
       - name: Check out the published site
         uses: actions/checkout@v4
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-      - name: Upload the verified static site
-        uses: actions/upload-pages-artifact@v4
-        with:
-          path: docs
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+      - name: Verify the committed site entry points
+        run: test -s docs/index.html && test -s docs/admin/index.html && test -s docs/404.html
