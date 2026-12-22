@@ -1,5 +1,5 @@
 name: Deploy approved Fanzzy release
-run-name: Deploy Fanzzy 1721f86 (manual)
+run-name: Deploy Fanzzy 5a957da (manual)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_SHA: 1721f86b3419f957f92f731b441299567fb24ce4
+  RELEASE_SHA: 5a957dab55321456a826442b9700629de5be4215
   GITHUB_PAGES: "true"
   WRANGLER_SEND_METRICS: "false"
   WRANGLER_WRITE_LOGS: "false"
