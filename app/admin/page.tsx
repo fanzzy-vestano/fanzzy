@@ -20,6 +20,7 @@ import {
 import { commitAtomicPosSale } from "../../lib/pos-sale-client";
 import { isValidIndianMobileNumber, isValidPhoneNumber, normalizeIndianMobileNumber, sanitizePhoneInput } from "../../lib/indian-mobile-number";
 import DelhiveryPickupSelect from "./DelhiveryPickupSelect";
+import PosSaleCompleteDialog from "./PosSaleCompleteDialog";
 import OffersDashboard from "./OffersManager";
 import { evaluateSalesPromotions, type SalesPromotion } from "../../lib/sales-promotions";
 import { loadSalesPromotions } from "../../lib/sales-promotions-store";
@@ -2347,7 +2348,7 @@ function AdminDashboard() {
       }}>
         <div className="admin-brand">
           <a href={`${siteBasePath}/`} className="admin-brand-link" aria-label="Fanzzy control room, view storefront">
-            <span className="admin-brand-mark" aria-hidden="true"><img src={siteAsset("fanzzy-mark.png")} alt="" /></span>
+            <span className="admin-brand-mark" aria-hidden="true"><img src={`${siteAsset("fanzzy-mark.png")}?v=5c30513b67c2`} alt="" /></span>
             <span><strong>Fanzzy</strong><small>Admin Portal</small></span>
           </a>
           <button
@@ -10798,6 +10799,7 @@ export function PosWorkspace({
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const checkoutBusyRef = useRef(false);
   const [lastSale, setLastSale] = useState<OrderRecord | null>(null);
+  const [saleCompleteOpen, setSaleCompleteOpen] = useState(false);
   const [heldBills, setHeldBills] = useState<PosHeldBill[]>([]);
   const [draftsOpen, setDraftsOpen] = useState(false);
   const [viewedDraft, setViewedDraft] = useState<PosHeldBill | null>(null);
@@ -11993,6 +11995,7 @@ export function PosWorkspace({
       setLastProduct(null);
       setPosExchangeReceipt(null);
       setLastSale(completedOrder);
+      setSaleCompleteOpen(true);
       onNotify(`${completedOrder.id} sale completed`);
     } catch (saleError) {
       setError(saleError instanceof Error ? saleError.message : "Could not complete this POS sale.");
@@ -12010,8 +12013,10 @@ export function PosWorkspace({
       const opened = await printOrderBill(order);
       if (opened) onNotify(`Print dialog opened for ${order.id}.`, 5_000);
       else onNotify("Could not open the print dialog. Allow popups and try again.");
+      return opened;
     } catch {
       onNotify("Could not open the print dialog. Allow popups and try again.");
+      return false;
     }
   };
   const viewedPosSaleItems = (viewedPosSale?.items || []).filter((item) => !item.cancelled);
@@ -12178,7 +12183,7 @@ export function PosWorkspace({
           <div className="pos-totals"><label><span>Subtotal</span><strong>{formatPosPaymentCurrency(subtotal)}</strong></label><label><span>Discount</span><span className="pos-discount-input">₹<input value={discountValue} onChange={(event) => setDiscountValue(normalizeManualPosDiscount(event.target.value))} inputMode="decimal" placeholder="0" aria-label="POS discount" /></span></label>{appliedPosCoupon && <label><span>Coupon applied</span><strong>−{formatPosPaymentCurrency(discount)}</strong></label>}{appliedPosPromotion && <label><span>Offer applied</span><strong>−{formatPosPaymentCurrency(discount)}</strong></label>}<label><span>Tax</span><strong>Included</strong></label><label className="pos-grand-total"><span>Grand total</span><strong>{formatPosPaymentCurrency(total)}</strong></label><small>All prices include applicable taxes. At least {formatPosPaymentCurrency(minimumPosPayment || 1)} must remain payable.</small></div>
           <div className="pos-bill-actions"><button type="button" onClick={holdSale} disabled={readOnlyPos || !cartLines.length || checkoutBusy}>Hold bill</button><button type="button" onClick={openDrafts}>Drafts{heldBills.length ? ` · ${heldBills.length}` : ""}</button><button type="button" disabled={readOnlyPos} onClick={openRefundDialog}>Return / exchange</button><button type="button" onClick={openSaleHistory}>Sale history</button></div>
           {readOnlyPos ? <><button className="pos-pay-button" type="button" aria-haspopup="dialog" aria-expanded={localBillPreviewOpen} disabled={!cartLines.length} onClick={() => setLocalBillPreviewOpen(true)}>Preview bill · {formatPosPaymentCurrency(total)}</button><p className="pos-preview-note" role="status">Temporary preview only. Nothing is saved and no order or payment is created.</p></> : <button className="pos-pay-button" type="button" aria-haspopup="dialog" aria-expanded={paymentPanelOpen} aria-controls="pos-payment-dialog" disabled={!cartLines.length || checkoutBusy || paymentTotal <= 0} onClick={openPaymentPanel}>Continue to payment · {formatPosPaymentCurrency(total)}</button>}
-          {lastSale && <div className="pos-sale-complete"><span>✓</span><div><strong>Sale completed</strong><small>{lastSale.id} · {lastSale.total}</small></div><button type="button" onClick={() => void reprintPosSale(lastSale)}>Print receipt</button></div>}
+          {lastSale && <div className="pos-sale-complete"><span>✓</span><div><strong>Sale completed</strong><small>{lastSale.id} · {lastSale.total}</small></div><button type="button" onClick={() => void reprintPosSale(lastSale)}>Print bill</button></div>}
         </aside>
       </div>
       {readOnlyPos && cartUnits > 0 && !localBillPreviewOpen && !localCartBarDismissed && <aside className="pos-local-cart-bar" aria-label="Temporary bill"><div role="status"><strong>{cartUnits} item{cartUnits === 1 ? "" : "s"} in bill</strong><span>{formatPosPaymentCurrency(total)}</span></div><button type="button" onClick={() => setLocalBillPreviewOpen(true)}>View bill</button><button className="pos-local-cart-close" type="button" aria-label="Dismiss bill bar" title="Dismiss bill bar" onClick={() => setLocalCartBarDismissed(true)}>×</button></aside>}
@@ -12267,6 +12272,7 @@ export function PosWorkspace({
           <footer><button type="button" onClick={closeRefundDialog} disabled={refundSaving}>Cancel</button><button type="button" className="pos-refund-save" onClick={() => void saveRefundDetails()} disabled={Boolean(refundActionDisabledReason)}>{refundSaving ? "Recording…" : refundMode === "Replacement" ? "Record replacement" : refundMode === "Exchange" ? "Start exchange" : refundDamaged ? "Record damaged return" : "Record return & refund"}</button></footer>
         </section>
       </div>}
+      {saleCompleteOpen && lastSale && <PosSaleCompleteDialog order={lastSale} onPrint={() => reprintPosSale(lastSale)} onClose={() => { setSaleCompleteOpen(false); window.requestAnimationFrame(() => inputRef.current?.focus()); }} />}
       {paymentPanelOpen && <div className="pos-payment-modal-backdrop" onClick={() => returnToBill()}>
         <section className="pos-payment-modal" id="pos-payment-dialog" role="dialog" aria-modal="true" aria-labelledby="pos-payment-title" aria-describedby="pos-payment-description" onClick={(event) => event.stopPropagation()}>
           <header className="pos-payment-modal-head">

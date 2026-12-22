@@ -97,6 +97,7 @@ function posHarness({ readOnly = false, invalidCustomer = false, fail = false, g
     parseMoney: value => Number(String(value).replace(/[^\d.]/g, '')), formatPosPaymentCurrency: value => `₹${value}`,
     commitAtomicPosSale: async order => { state.calls.push(order); await gate; if (fail) throw Error('Synthetic save failed'); return { order, orders: [order], products: [{ sku: product.sku, stock: 3, status: 'Published' }] }; },
     setError: value => { state.error = value; }, setCheckoutBusy: value => { state.busy = value; }, setLastSale: value => { state.sale = value; },
+    setSaleCompleteOpen: noop,
     window: { dispatchEvent: noop, requestAnimationFrame: callback => callback() }, inputRef: { current: { focus: noop } },
     browserLocalStorage: { setItem: () => false }, dataCacheKey: value => value, prepareBrowserStorage: async () => {},
     readPosSales: () => [], persistPosSales: async () => {}, setPosSales: noop, setProducts: noop, persistCatalog: noop,

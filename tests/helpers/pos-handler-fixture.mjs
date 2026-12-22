@@ -2,7 +2,7 @@ import { sourceHandler } from "./source-handler.mjs";
 import { loadBrowserStorage } from "./browser-storage-fixture.mjs";
 
 export function posHandlerFixture({ method = "Cash", fullStorage = false, gate = Promise.resolve(), fail = false, overrides = {} } = {}) {
-  const state = { calls: [], saved: [], events: [], sale: null, error: "", busy: false, panel: true, cart: null };
+  const state = { calls: [], saved: [], events: [], sale: null, error: "", busy: false, panel: true, cart: null, saleCompleteOpen: false };
   const noop = () => {};
   const product = { sku: "TEST-RING", name: "Test ring", price: "₹55", stock: 10, status: "Published" };
   const window = {
@@ -28,6 +28,7 @@ export function posHandlerFixture({ method = "Cash", fullStorage = false, gate =
     },
     setError: value => { state.error = value; }, setCheckoutBusy: value => { state.busy = value; },
     setLastSale: value => { state.sale = value; }, setPaymentPanelOpen: value => { state.panel = value; },
+    setSaleCompleteOpen: value => { state.saleCompleteOpen = value; },
     setCart: value => { state.cart = value; }, setProducts: noop, persistCatalog: noop,
     readPosSales: () => [], persistPosSales: async () => {}, setPosSales: noop,
     setDiscountValue: noop, setPosCouponCode: noop, setSplitCashAmount: noop, setSplitUpiAmount: noop,
