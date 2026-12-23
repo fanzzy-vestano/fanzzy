@@ -1,5 +1,5 @@
 name: Deploy approved Fanzzy release
-run-name: Deploy Fanzzy 058acfe (manual)
+run-name: Deploy Fanzzy d9767d8 (manual)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_SHA: 058acfe08b6b58c02c1c03cc2cac6b4ab069822a
+  RELEASE_SHA: d9767d84209831238e862142761ebbbe76f5b858
   GITHUB_PAGES: "true"
   WRANGLER_SEND_METRICS: "false"
   WRANGLER_WRITE_LOGS: "false"
@@ -64,7 +64,7 @@ jobs:
           const files = readdirSync('docs', { recursive: true });
           const forbidden = files.filter(file => file.split('/').some(part => part.startsWith('.env') || part.startsWith('.local') || part.startsWith('snapshot')) || ['.sql', '.csv', '.sqlite', '.sqlite3', '.db', '.dump', '.backup', '.tar', '.tar.gz', '.zip'].some(extension => file.endsWith(extension)));
           if (forbidden.length) throw new Error('Runtime data found in the static artifact');
-          writeFileSync('docs/_release.json', JSON.stringify({ source_commit: process.env.RELEASE_SHA, base_source_commit: 'b2d28d97bfe5086a42cdd5f65f5c22ddaa23c382', local_data_imported: false, database_migrations_run: false }));
+          writeFileSync('docs/_release.json', JSON.stringify({ source_commit: process.env.RELEASE_SHA, base_source_commit: '058acfe08b6b58c02c1c03cc2cac6b4ab069822a', local_data_imported: false, database_migrations_run: false }));
           NODE
       - name: Configure the existing GitHub Pages site
         uses: actions/configure-pages@v5
