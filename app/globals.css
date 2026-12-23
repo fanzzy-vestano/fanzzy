@@ -180,9 +180,10 @@ img { display: block; width: 100%; }
 
 @media (max-width: 760px) {
   .site-header .wordmark .brand-logo {
-    height: 56px;
-    transform: scale(1.18);
-    width: 56px;
+    height: 48px;
+    max-width: 48px;
+    transform: none;
+    width: 48px;
   }
 
   .site-header .wordmark .navbar-brand-name {
@@ -205,6 +206,7 @@ img { display: block; width: 100%; }
 
   .site-header .wordmark .brand-logo {
     height: 50px;
+    max-width: 50px;
     width: 50px;
   }
 

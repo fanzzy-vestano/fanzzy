@@ -1,14 +1,20 @@
 .wordmark .brand-logo {
   display: block;
   flex-shrink: 0;
-  height: 84px;
+  height: 56px;
+  max-width: 56px;
   object-fit: contain;
-  width: 84px;
+  width: 56px;
+}
+
+.site-header .wordmark {
+  gap: 8px;
+  padding: 3px 0;
 }
 
 .site-header .brand-logo {
-  transform: scale(1.4);
-  transform-origin: center;
+  margin: 0;
+  transform: none;
 }
 
 .footer-brand .brand-logo {
@@ -44,8 +50,9 @@
 
 @media (max-width: 760px) {
   .wordmark .brand-logo {
-    height: 68px;
-    width: 68px;
+    height: 48px;
+    max-width: 48px;
+    width: 48px;
   }
 
   .footer-brand .brand-logo {
