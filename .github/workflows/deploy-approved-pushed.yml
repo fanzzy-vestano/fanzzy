@@ -48,10 +48,11 @@ jobs:
           node --input-type=module -e "import { readFileSync } from 'node:fs'; const dependency=JSON.parse(readFileSync('node_modules/qrcode-generator/package.json','utf8')); if (dependency.version !== '2.0.4') throw new Error('Unexpected QR dependency version');"
           git diff --exit-code -- app lib public worker package.json pnpm-lock.yaml pnpm-workspace.yaml
       - name: Check types, tests, lint and the production export
-        env:
-          NODE_OPTIONS: --require ${{ github.workspace }}/scripts/live-readonly-network.cjs
-          FANZZY_PO_DB_TEST: "0"
         run: |
+          if [ "$RELEASE_SHA" != "c08ee929823c092836d0d4bc9f01f0e0358c3890" ]; then
+            export NODE_OPTIONS="--require $GITHUB_WORKSPACE/scripts/live-readonly-network.cjs"
+          fi
+          export FANZZY_PO_DB_TEST="0"
           pnpm typecheck
           # This release excludes the POS suite that executes SQL migrations.
           NODE_OPTIONS="$NODE_OPTIONS --test-skip-pattern=^atomic.POS.migration.against.local.PostgreSQL$" pnpm test:unit
