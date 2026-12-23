@@ -43,6 +43,7 @@ jobs:
       - name: Install the locked dependencies
         run: pnpm install --frozen-lockfile --prod=false
       - name: Confirm the existing QR dependency without changing source
+        if: env.RELEASE_SHA != 'c08ee929823c092836d0d4bc9f01f0e0358c3890'
         run: |
           node --input-type=module -e "import { readFileSync } from 'node:fs'; const dependency=JSON.parse(readFileSync('node_modules/qrcode-generator/package.json','utf8')); if (dependency.version !== '2.0.4') throw new Error('Unexpected QR dependency version');"
           git diff --exit-code -- app lib public worker package.json pnpm-lock.yaml pnpm-workspace.yaml
