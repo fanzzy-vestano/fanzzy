@@ -86,6 +86,9 @@ import {
 
 type CustomerAuthUser = { id: string; phone: string };
 
+// Keep existing requests and admin handling, but pause customer self-service requests.
+const customerReturnRequestUiEnabled = false;
+
 type CheckoutErrors = {
   name?: string;
   phone?: string;
@@ -7863,7 +7866,7 @@ export default function Home() {
                                 : `Request ID ${refundRequest.id}`}
                             </small>
                           </div>
-                        ) : (
+                        ) : customerReturnRequestUiEnabled ? (
                           <div>
                             <button
                               className="module-secondary"
@@ -7882,7 +7885,7 @@ export default function Home() {
                               Exchange
                             </button>
                           </div>
-                        )}
+                        ) : null}
                       </div>
                     )}
                     {order.fulfillmentMethod !== "pickup" &&
@@ -7969,7 +7972,7 @@ export default function Home() {
         </div>
       )}
 
-      {returnSelectionOrder && (
+      {customerReturnRequestUiEnabled && returnSelectionOrder && (
         <div
           className="drawer-backdrop customer-cancel-confirmation-backdrop"
           onClick={() => {
