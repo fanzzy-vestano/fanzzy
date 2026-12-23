@@ -1355,6 +1355,28 @@
  background: #fffaf6;
 }
 
+.admin-redesign .manual-stock-entry { border: 1px solid var(--admin-line); border-radius: 12px; background: #fff6ef; margin-top: 18px; padding: 18px; scroll-margin-top: 24px; }
+.admin-redesign .manual-stock-entry-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.admin-redesign .manual-stock-entry-head h4 { color: var(--wine); font-family: var(--serif); font-size: 23px; font-weight: 500; margin: 4px 0; }
+.admin-redesign .manual-stock-entry-head p:last-child { color: var(--admin-muted); font-size: 12px; margin: 4px 0 12px; }
+.admin-redesign .manual-stock-summary { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--admin-line); padding: 12px 0; }
+.admin-redesign .manual-stock-buckets { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin: 14px 0; }
+.admin-redesign .manual-stock-buckets label { display: flex; align-items: center; gap: 8px; border: 1px solid var(--admin-line); border-radius: 8px; background: #fffaf6; padding: 10px; }
+.admin-redesign .manual-stock-buckets label.is-selected { border-color: var(--wine); }
+.admin-redesign .manual-stock-buckets label span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.admin-redesign .manual-stock-buckets label strong { white-space: nowrap; }
+.admin-redesign .manual-stock-buckets input { accent-color: var(--wine); }
+.admin-redesign .manual-stock-entry .product-form-grid { margin: 12px 0; }
+.admin-redesign .manual-stock-recent { color: var(--admin-muted); font-size: 12px; margin: 12px 0; }
+.admin-redesign .manual-stock-error { color: #a52629; font-size: 12px; margin: 12px 0; }
+.admin-redesign .manual-stock-entry > .module-primary { width: 100%; }
+
+@media (max-width: 640px) {
+ .admin-redesign .manual-stock-entry { padding: 14px; }
+ .admin-redesign .manual-stock-entry-head { align-items: stretch; flex-direction: column; }
+ .admin-redesign .manual-stock-buckets { grid-template-columns: 1fr; }
+}
+
 @media (max-width: 640px) {
  .admin-redesign .product-detail-card.product-library-detail-card {
   box-sizing: border-box;

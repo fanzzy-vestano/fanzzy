@@ -89,6 +89,8 @@ import PurchaseEntryWorkspace from "./PurchaseEntryWorkspace";
 import AccountsWorkspace from "./AccountsWorkspace";
 import PurchaseOrdersWorkspace from "./PurchaseOrdersWorkspace.client";
 import InventoryWorkspace from "./InventoryWorkspace";
+import ManualStockEntry, { type SavedStock } from "./ManualStockEntry";
+import { buildInventoryRows, inventoryProductBuckets } from "../../lib/inventory-ledger";
 
 const isLocalTestPreview = process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test";
 
@@ -1504,6 +1506,12 @@ type ProductLibraryRowProps = {
   barcodePrintDisabled: boolean;
   onAction: ProductLibraryRowActionHandler;
 };
+const isSizeTrackedProduct = (product: AdminProduct) => product.variantType === "size"
+  || (!product.variantType && Boolean(product.sizes?.length || product.variants?.some((variant) => variant.size) || Object.keys(product.sizeStock || {}).length));
+const stockOptionKey = (value: string) => value.trim().replace(/^size\s+/i, "").toLowerCase();
+const stockRowsForProduct = (product: AdminProduct) => buildInventoryRows([
+  inventoryProductBuckets(product, { [product.sku]: product.variants || [] }, { [product.sku]: product.sizeStock || {} }, { [product.sku]: isSizeTrackedProduct(product) ? "size" : "normal" }),
+], {});
 const ProductLibraryRow = memo(function ProductLibraryRow({
   product,
   index,
@@ -1516,6 +1524,9 @@ const ProductLibraryRow = memo(function ProductLibraryRow({
   onAction,
 }: ProductLibraryRowProps) {
   const barcode = product.barcode || createProductBarcode(product.sku, new Set());
+  const stockRows = stockRowsForProduct(product);
+  const stockCount = stockRows.reduce((sum, row) => sum + row.quantity, 0);
+  const variantCount = stockRows.filter((row) => Boolean(row.variantName)).length;
   return (
     <div className={`product-list-row${isSelected ? " selected" : ""}${multiBarcodeMode ? " barcode-multi-select" : ""}`}>
       {multiBarcodeMode && <div className="barcode-row-selector">
@@ -1550,6 +1561,7 @@ const ProductLibraryRow = memo(function ProductLibraryRow({
         <span className="product-row-copy">
           <strong>{product.name}</strong>
           <small>{product.category} · SKU {product.sku}</small>
+          <small>{stockCount} in stock · {variantCount} variant{variantCount === 1 ? "" : "s"}</small>
         </span>
         {multiBarcodeMode ? <span className="barcode-row-value">{barcode}</span> : <ProductBarcode value={barcode} />}
       </button>
@@ -12359,6 +12371,7 @@ function ProductLibraryWorkspace({
   const [productDialogReady, setProductDialogReady] = useState(!productDialogOnly);
   const [productDialogError, setProductDialogError] = useState("");
   const [isEditing, setIsEditing] = useState(false);
+  const [stockFormOpen, setStockFormOpen] = useState(false);
   const [damageFormOpen, setDamageFormOpen] = useState(false);
   const [damageSaving, setDamageSaving] = useState(false);
   const [damageQuantity, setDamageQuantity] = useState("1");
@@ -13086,35 +13099,48 @@ function ProductLibraryWorkspace({
   const selectedBarcodeLabelCount = Object.values(selectedBarcodeCopies).reduce((sum, copies) => sum + copies, 0);
   const allVisibleBarcodesSelected = filteredProducts.length > 0
     && filteredProducts.every((product) => Boolean(selectedBarcodeCopies[product.sku]));
+  const selectedStockRows = useMemo(() => selectedProduct ? stockRowsForProduct(selectedProduct) : [], [selectedProduct]);
   const damageOptions = useMemo(() => {
     if (!selectedProduct) return [];
     const variants = selectedProduct.variants || [];
     if (variants.length) {
       return variants.map((variant, index) => {
-        const label = selectedProduct.variantType === "size"
+        const label = isSizeTrackedProduct(selectedProduct)
           ? (variant.size || variant.name || `Size ${index + 1}`)
           : (variant.name || `Option ${index + 1}`);
-        const stock = selectedProduct.variantType === "size"
-          ? Number(variant.stock ?? selectedProduct.sizeStock?.[label] ?? 0)
-          : Number(variant.stock || 0);
+        const stock = selectedStockRows.find((row) => stockOptionKey(row.variantName) === stockOptionKey(label))?.quantity ?? 0;
         return { key: `variant:${index}`, label, stock, index };
       });
     }
-    if (selectedProduct.variantType === "size" && selectedProduct.sizes?.length) {
+    if (isSizeTrackedProduct(selectedProduct) && selectedProduct.sizes?.length) {
       return selectedProduct.sizes.map((size) => ({
         key: `size:${size}`,
         label: `Size ${size}`,
-        stock: Number(selectedProduct.sizeStock?.[size] || 0),
+        stock: selectedStockRows.find((row) => stockOptionKey(row.variantName) === stockOptionKey(size))?.quantity ?? 0,
         size,
       }));
     }
     return [];
-  }, [selectedProduct]);
+  }, [selectedProduct, selectedStockRows]);
   const selectedLiveStock = useMemo(() => {
     if (!selectedProduct) return 0;
-    if (damageOptions.length) return damageOptions.reduce((total, option) => total + Math.max(0, option.stock), 0);
-    return Math.max(0, Number(selectedProduct.stock) || 0);
-  }, [damageOptions, selectedProduct]);
+    return selectedStockRows.reduce((total, row) => total + row.quantity, 0);
+  }, [selectedProduct, selectedStockRows]);
+  const handleManualStockSaved = (sku: string, saved: SavedStock) => {
+    const updated = (product: AdminProduct) => {
+      if (product.sku !== sku) return product;
+      const variants = (product.variants || []).map((variant, index) => {
+        const label = isSizeTrackedProduct(product) ? variant.size || variant.name || `Size ${index + 1}` : variant.name || `Option ${index + 1}`;
+        const matched = Object.entries(saved.variantStocks).find(([name]) => stockOptionKey(name) === stockOptionKey(label || ""));
+        return { ...variant, stock: matched?.[1] ?? variant.stock };
+      });
+      return { ...product, stock: saved.stock, status: saved.status, variants, sizeStock: Object.keys(saved.sizeStock).length ? saved.sizeStock : product.sizeStock };
+    };
+    setProducts((current) => current.map(updated));
+    setSelectedProduct((current) => current ? updated(current) : current);
+    setStockFormOpen(false);
+    onNotify("Stock adjustment saved and verified");
+  };
   const updateField = (field: keyof typeof newProduct, value: string) =>
     setNewProduct((current) => {
       const next = {
@@ -13133,6 +13159,7 @@ function ProductLibraryWorkspace({
     });
   const openDamageForm = useCallback((product: AdminProduct) => {
     if (damageSaveLock.current) return;
+    setStockFormOpen(false);
     if (damagePendingSave.current) {
       setSelectedProduct(damagePendingSave.current.product);
       setDamageFormOpen(true);
@@ -13331,6 +13358,7 @@ function ProductLibraryWorkspace({
     setProductFormError(null);
     setSelectedProduct(null);
     setIsEditing(false);
+    setStockFormOpen(false);
   };
   const printBarcode = async (product: AdminProduct) => {
     if (printingBarcodeSku || printingMultipleBarcodes) return;
@@ -13690,6 +13718,7 @@ function ProductLibraryWorkspace({
   });
   const startEditing = (product: AdminProduct) => {
     setProductFormError(null);
+    setStockFormOpen(false);
     setSelectedProduct(product);
     setIsAdding(false);
     setIsEditing(true);
@@ -14045,6 +14074,7 @@ function ProductLibraryWorkspace({
       setSelectedProduct(product);
       setIsAdding(false);
       setIsEditing(false);
+      setStockFormOpen(false);
       onNotify(`${product.name} opened`);
     } else if (action === "edit") startEditing(product);
     else if (action === "visibility") void toggleCustomerVisibility(product);
@@ -15007,6 +15037,7 @@ function ProductLibraryWorkspace({
                   {selectedLiveStock} units
                 </strong>
               </span>
+              <span><small>Variants / sizes</small><strong>{selectedStockRows.filter((row) => Boolean(row.variantName)).length}</strong></span>
               {damageOptions.length > 0 && <span className="product-detail-variant-stock"><small>Stock by variant</small><strong>{damageOptions.map((option) => `${option.label}: ${Math.max(0, option.stock)}`).join(" · ")}</strong></span>}
               <span>
                 <small>Damaged stock</small>
@@ -15041,6 +15072,7 @@ function ProductLibraryWorkspace({
                 <strong>{selectedProduct.sizes?.length ? selectedProduct.sizes.join(", ") : "Not added"}</strong>
               </span>
             </div>
+            {!damageOnly && stockFormOpen && <ManualStockEntry sku={selectedProduct.sku} onSaved={(saved) => handleManualStockSaved(selectedProduct.sku, saved)} onCancel={() => setStockFormOpen(false)} />}
             {(productDamages[selectedProduct.sku] || []).length > 0 && (
               <div className="damage-history">
                 <p className="eyebrow">DAMAGE HISTORY</p>
@@ -15065,6 +15097,9 @@ function ProductLibraryWorkspace({
               >
                 Edit product
               </button>
+              {!damageOnly && <button className="module-secondary" type="button" onClick={() => setStockFormOpen((open) => !open)}>
+                {stockFormOpen ? "Close manual entry" : "Manual stock entry"}
+              </button>}
               <button
                 className="module-secondary"
                 onClick={() => void toggleCustomerVisibility(selectedProduct)}

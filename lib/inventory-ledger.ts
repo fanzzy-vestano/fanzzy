@@ -43,9 +43,86 @@ export type InventoryRow = {
 
 type Product = { sku: string; name: string; category: string; stock: number; image?: string; variants?: Array<{ name?: string; size?: string; stock?: number }> };
 export type WeightedCost = { cost: number; quantity: number; updatedAt?: string };
+export type StockVariant = { name?: string; size?: string; stock?: number; [key: string]: unknown };
+export type StockVariantMap = Record<string, StockVariant[]>;
+export type SizeStockMap = Record<string, Record<string, number>>;
+export type StockVariantTypeMap = Record<string, "normal" | "size">;
 
 const whole = (value: unknown) => Math.max(0, Math.floor(Number(value) || 0));
 export const inventoryKey = (sku: string, variantName = "") => `${sku}::${variantName}`;
+const normalizedOption = (value: string | undefined) => String(value || "").trim().replace(/^size\s+/i, "").toLowerCase();
+const normalizedSku = (value: string) => value.trim().replace(/[^a-z0-9]/gi, "").toLowerCase();
+const stockMapKey = <T,>(map: Record<string, T>, sku: string) =>
+  (Object.hasOwn(map, sku) ? sku : Object.keys(map).find((key) => normalizedSku(key) === normalizedSku(sku))) || sku;
+
+/** Show the same bucket that checkout uses for a size or variant. */
+export function inventoryProductBuckets(
+  product: Product,
+  variants: StockVariantMap,
+  sizeStock: SizeStockMap,
+  variantTypes: StockVariantTypeMap,
+): Product {
+  const variantKey = stockMapKey(variants, product.sku);
+  const savedVariants = variants[variantKey]?.length ? variants[variantKey] : product.variants || [];
+  const sizes = sizeStock[stockMapKey(sizeStock, product.sku)] || {};
+  const type = variantTypes[stockMapKey(variantTypes, product.sku)];
+  const isSize = type === "size" || (type !== "normal" && (savedVariants.some((variant) => Boolean(variant.size)) || Object.keys(sizes).length > 0));
+  if (!isSize) return { ...product, variants: savedVariants.map((variant, index) => ({ ...variant, name: variant.name || `Option ${index + 1}`, stock: variant.stock ?? 0 })) };
+  const bucketNames = [
+    ...savedVariants.map((variant) => String(variant.size || variant.name || "")).filter(Boolean),
+    ...Object.keys(sizes),
+  ].filter((name, index, all) => all.findIndex((candidate) => normalizedOption(candidate) === normalizedOption(name)) === index);
+  return {
+    ...product,
+    variants: bucketNames.map((name) => {
+      const variant = savedVariants.find((item) => normalizedOption(item.size || item.name) === normalizedOption(name));
+      const sizeKey = Object.keys(sizes).find((key) => normalizedOption(key) === normalizedOption(name));
+      return { ...variant, name, size: name, stock: sizeKey ? sizes[sizeKey] : variant?.stock ?? 0 };
+    }),
+  };
+}
+
+/** Compute a stock correction before any storage write; reject a missing bucket. */
+export function planInventoryAdjustment(input: {
+  product: Product;
+  variantName: string;
+  delta: number;
+  variants: StockVariantMap;
+  sizeStock: SizeStockMap;
+  variantTypes: StockVariantTypeMap;
+}) {
+  const { product, variantName, delta, variants, sizeStock, variantTypes } = input;
+  if (!Number.isInteger(delta) || !delta) throw new Error("Enter a non-zero whole-number adjustment quantity.");
+  const nextVariants = structuredClone(variants);
+  const nextSizeStock = structuredClone(sizeStock);
+  if (!variantName) {
+    const stock = Number(product.stock) + delta;
+    if (!Number.isFinite(stock) || stock < 0) throw new Error("This adjustment would make stock negative.");
+    return { stock, variants: nextVariants, sizeStock: nextSizeStock, variantChanged: false, sizeStockChanged: false };
+  }
+  const variantKey = stockMapKey(nextVariants, product.sku);
+  const sizeStockKey = stockMapKey(nextSizeStock, product.sku);
+  const bucket = nextVariants[variantKey] || structuredClone(product.variants || []);
+  const index = bucket.findIndex((variant, optionIndex) => normalizedOption(variant.size || variant.name || `Option ${optionIndex + 1}`) === normalizedOption(variantName));
+  const sizes = nextSizeStock[sizeStockKey] || {};
+  const sizeKey = Object.keys(sizes).find((key) => normalizedOption(key) === normalizedOption(variantName));
+  const type = variantTypes[stockMapKey(variantTypes, product.sku)];
+  const isSize = type === "size" || (type !== "normal" && (Boolean(sizeKey) || Boolean(bucket[index]?.size)));
+  if (index < 0 && (!isSize || !sizeKey)) throw new Error("The selected variant no longer exists. Refresh Inventory and select it again.");
+  const current = isSize && sizeKey ? Number(sizes[sizeKey]) : Number(bucket[index]?.stock ?? 0);
+  if (!Number.isFinite(current) || current + delta < 0) throw new Error("This adjustment would make the selected variant stock negative.");
+  const updated = current + delta;
+  if (index >= 0) {
+    bucket[index] = { ...bucket[index], stock: updated };
+    nextVariants[variantKey] = bucket;
+  }
+  const sizeStockChanged = isSize && (Boolean(sizeKey) || Object.keys(sizes).length > 0);
+  if (sizeStockChanged) nextSizeStock[sizeStockKey] = { ...sizes, [sizeKey || variantName]: updated };
+  const stock = isSize && Object.keys(nextSizeStock[sizeStockKey] || {}).length
+    ? Object.values(nextSizeStock[sizeStockKey]).reduce((total, value) => total + whole(value), 0)
+    : bucket.reduce((total, variant) => total + whole(variant.stock), 0);
+  return { stock, variants: nextVariants, sizeStock: nextSizeStock, variantChanged: index >= 0, sizeStockChanged };
+}
 
 export const stockStatus = (available: number, threshold: number): InventoryRow["status"] =>
   available <= 0 ? "Out of stock" : available <= Math.max(0, threshold) ? "Low stock" : "In stock";
