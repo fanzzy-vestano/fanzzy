@@ -373,7 +373,7 @@ export async function startLocalDatabase(env, options = {}) {
     return "http://localhost:3000";
   })();
   const allowedOrigins = new Set([new URL(env.NEXT_PUBLIC_SUPABASE_URL).origin, localAppOrigin]);
-  const publicSettings = ["announcement", "hero_image", "hero_slides", "hero_slide_duration", "delivery_charge", "pickup_hubs", "payment_methods", "collections", "agents", "category_catalog", "product_variants", "product_variant_type", "product_sizes", "product_size_stock", "product_image_adjustments", "promotional_offers", "marketing_records", "product_hsn_codes", "product_bill_names"];
+  const publicSettings = ["announcement", "hero_image", "hero_slides", "hero_slide_duration", "store_logo", "delivery_charge", "pickup_hubs", "payment_methods", "collections", "agents", "category_catalog", "product_variants", "product_variant_type", "product_sizes", "product_size_stock", "product_image_adjustments", "promotional_offers", "marketing_records", "product_hsn_codes", "product_bill_names"];
   if (!snapshotMode) publicSettings.push("orders", "refund_requests", "walk_in_returns", "local_test_refund_requests");
   const isAdmin = (request) => {
     const cookie = (request.headers.cookie || "").split(";").map((part) => part.trim()).find((part) => part.startsWith("fanzzy_admin_session="));

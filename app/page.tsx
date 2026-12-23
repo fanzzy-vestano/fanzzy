@@ -1010,6 +1010,7 @@ const scrollToPageAnchor = (
 };
 const blockedHeroImage = "photo-1599643478518-a784e5dc4c8f";
 const initialHeroSlides: string[] = [];
+const defaultStoreLogo = "/fanzzy-mark.png";
 const defaultHeroSlideDuration = 5.2;
 const defaultDeliveryCharge: DeliveryCharge = {
   enabled: false,
@@ -1850,10 +1851,15 @@ export default function Home() {
     null,
   );
   const [heroSlides, setHeroSlides] = useState(initialHeroSlides);
+  const [storeLogo, setStoreLogo] = useState(defaultStoreLogo);
   const [heroSlideIndex, setHeroSlideIndex] = useState(0);
   const [heroSlideDuration, setHeroSlideDuration] = useState(
     defaultHeroSlideDuration,
   );
+  useLayoutEffect(() => {
+    const cachedLogo = browserLocalStorage.getItem("fanzzy-store-logo")?.trim();
+    if (cachedLogo) setStoreLogo(cachedLogo);
+  }, []);
   const profileName = authUser?.phone || "Fanzzy customer";
   const openQuickProduct = useCallback(
     (
@@ -3756,6 +3762,29 @@ export default function Home() {
         "fanzzy-hero-slides-updated",
         runSyncHeroSlides,
       );
+    };
+  }, []);
+
+  useEffect(() => {
+    const syncStoreLogo = async () => {
+      const remote = (await fetchHomepageSettings()).storeLogo;
+      const saved = remote.error
+        ? browserLocalStorage.getItem("fanzzy-store-logo")
+        : remote.value;
+      const nextLogo = saved?.trim() || defaultStoreLogo;
+      setStoreLogo(nextLogo);
+      if (!remote.error) {
+        if (saved?.trim()) browserLocalStorage.setItem("fanzzy-store-logo", nextLogo);
+        else browserLocalStorage.removeItem("fanzzy-store-logo");
+      }
+    };
+    const runSyncStoreLogo = () => { void syncStoreLogo().catch(() => undefined); };
+    runSyncStoreLogo();
+    window.addEventListener("storage", runSyncStoreLogo);
+    window.addEventListener("fanzzy-store-logo-updated", runSyncStoreLogo);
+    return () => {
+      window.removeEventListener("storage", runSyncStoreLogo);
+      window.removeEventListener("fanzzy-store-logo-updated", runSyncStoreLogo);
     };
   }, []);
 
@@ -6060,10 +6089,11 @@ export default function Home() {
           onClick={(event) => scrollToPageAnchor(event, "top")}
         >
           <img
-            {...storefrontImageProps("/fanzzy-mark.png", "110px")}
+            {...storefrontImageProps(storeLogo, "110px")}
             decoding="async"
             alt="fanZZy"
             className="brand-logo"
+            onError={() => setStoreLogo(defaultStoreLogo)}
           />
           <span className="navbar-brand-name">fanZZy</span>
         </a>
@@ -6762,10 +6792,11 @@ export default function Home() {
             onClick={(event) => scrollToPageAnchor(event, "top")}
           >
             <img
-              {...storefrontImageProps("/fanzzy-mark.png", "110px")}
+              {...storefrontImageProps(storeLogo, "110px")}
               decoding="async"
               alt="Fanzzy"
               className="brand-logo"
+              onError={() => setStoreLogo(defaultStoreLogo)}
             />
           </a>
           <p>
@@ -7288,10 +7319,11 @@ export default function Home() {
           <div className="overlay-top">
             <span className="wordmark">
               <img
-                {...storefrontImageProps("/fanzzy-mark.png", "110px")}
+                {...storefrontImageProps(storeLogo, "110px")}
                 decoding="async"
                 alt="Fanzzy"
                 className="brand-logo"
+                onError={() => setStoreLogo(defaultStoreLogo)}
               />
             </span>
             <button onClick={closeSearch}>Close&nbsp; ×</button>

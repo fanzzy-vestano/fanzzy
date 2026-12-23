@@ -1988,6 +1988,12 @@ function AdminLoginGate() {
 
 function AdminDashboard() {
   const [active, setActive] = useState("Overview");
+  const defaultAdminLogo = `${siteAsset("fanzzy-mark.png")}?v=5c30513b67c2`;
+  const [adminStoreLogo, setAdminStoreLogo] = useState(defaultAdminLogo);
+  useLayoutEffect(() => {
+    const cachedLogo = browserLocalStorage.getItem("fanzzy-store-logo")?.trim();
+    if (cachedLogo) setAdminStoreLogo(cachedLogo);
+  }, []);
   const workspaceRef = useRef<HTMLElement>(null);
   const productPulseRef = useRef<HTMLElement>(null);
   const menuToggleRef = useRef<HTMLButtonElement>(null);
@@ -2001,6 +2007,24 @@ function AdminDashboard() {
   useLayoutEffect(() => {
     scrollWorkspaceToTop();
   }, [active, scrollWorkspaceToTop]);
+
+  useEffect(() => {
+    const syncAdminLogo = async () => {
+      const remote = await fetchStoreSetting("storeLogo");
+      const saved = remote.error
+        ? browserLocalStorage.getItem("fanzzy-store-logo")
+        : remote.value;
+      setAdminStoreLogo(saved?.trim() || defaultAdminLogo);
+    };
+    const runSyncAdminLogo = () => { void syncAdminLogo().catch(() => undefined); };
+    runSyncAdminLogo();
+    window.addEventListener("storage", runSyncAdminLogo);
+    window.addEventListener("fanzzy-store-logo-updated", runSyncAdminLogo);
+    return () => {
+      window.removeEventListener("storage", runSyncAdminLogo);
+      window.removeEventListener("fanzzy-store-logo-updated", runSyncAdminLogo);
+    };
+  }, [defaultAdminLogo]);
 
   const [liveDate, setLiveDate] = useState(() => new Date());
   const indiaHour = Number(new Intl.DateTimeFormat("en-IN", { hour: "2-digit", hourCycle: "h23", timeZone: "Asia/Kolkata" }).format(liveDate));
@@ -2360,7 +2384,7 @@ function AdminDashboard() {
       }}>
         <div className="admin-brand">
           <a href={`${siteBasePath}/`} className="admin-brand-link" aria-label="Fanzzy control room, view storefront">
-            <span className="admin-brand-mark" aria-hidden="true"><img src={`${siteAsset("fanzzy-mark.png")}?v=5c30513b67c2`} alt="" /></span>
+            <span className="admin-brand-mark" data-custom={adminStoreLogo !== defaultAdminLogo} aria-hidden="true"><img src={adminStoreLogo} alt="" onError={() => setAdminStoreLogo(defaultAdminLogo)} /></span>
             <span><strong>Fanzzy</strong><small>Admin Portal</small></span>
           </a>
           <button
@@ -9799,10 +9823,21 @@ function HomepageWorkspace({
   const [slideDuration, setSlideDuration] = useState(
     String(defaultHeroSlideDuration),
   );
+  const [storeLogo, setStoreLogo] = useState("");
+  const [pendingLogo, setPendingLogo] = useState("");
+  const [pendingLogoFile, setPendingLogoFile] = useState<File | null>(null);
 
   useEffect(() => {
     let active = true;
     const loadHeroImages = async () => {
+      const remoteLogo = await fetchStoreSetting("storeLogo");
+      const savedLogo = remoteLogo.error
+        ? browserLocalStorage.getItem("fanzzy-store-logo")
+        : remoteLogo.value;
+      if (active) {
+        setStoreLogo(savedLogo || "");
+        setPendingLogo(savedLogo || "");
+      }
       const remoteDuration = await fetchStoreSetting("heroSlideDuration");
       const storedDuration =
         remoteDuration.value ||
@@ -9881,6 +9916,40 @@ function HomepageWorkspace({
     onNotify(
       `Slide ${index + 1} image removed. Save changes to update the homepage.`,
     );
+  };
+
+  const uploadLogo = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    event.target.value = "";
+    setPendingLogoFile(file);
+    const reader = new FileReader();
+    reader.onload = () => setPendingLogo(String(reader.result || ""));
+    reader.readAsDataURL(file);
+  };
+
+  const saveLogo = async () => {
+    let nextLogo = pendingLogo;
+    if (pendingLogoFile) {
+      const upload = await uploadStoreImage(pendingLogoFile, "homepage");
+      if (upload.error || !upload.url) {
+        onNotify("Could not upload the store logo. Choose a PNG, JPG or WebP image and try again.");
+        return;
+      }
+      nextLogo = upload.url;
+    }
+    const logoError = await saveStoreSetting("storeLogo", nextLogo);
+    if (logoError) {
+      onNotify("Could not save the store logo. Please try again.");
+      return;
+    }
+    if (nextLogo) browserLocalStorage.setItem("fanzzy-store-logo", nextLogo);
+    else browserLocalStorage.removeItem("fanzzy-store-logo");
+    window.dispatchEvent(new Event("fanzzy-store-logo-updated"));
+    setStoreLogo(nextLogo);
+    setPendingLogo(nextLogo);
+    setPendingLogoFile(null);
+    onNotify(nextLogo ? "Store logo updated" : "Default Fanzzy logo restored");
   };
 
   const saveHeroImage = async () => {
@@ -9963,6 +10032,30 @@ function HomepageWorkspace({
           <button className="module-primary" onClick={saveHeroImage}>
             Save changes
           </button>
+        </div>
+      </div>
+      <div className="homepage-logo-editor">
+        <div>
+          <p className="eyebrow">BRANDING</p>
+          <h3>Store logo</h3>
+          <p>The logo beside fanZZy in the customer storefront header.</p>
+        </div>
+        <div className="homepage-logo-controls">
+          <div className="homepage-logo-preview">
+            <img src={pendingLogo || "/fanzzy-mark.png"} alt="Store logo preview" />
+          </div>
+          <div className="homepage-logo-actions">
+            <label className="hero-upload-button">
+              Choose logo
+              <input type="file" accept="image/png,image/jpeg,image/webp" onChange={uploadLogo} />
+            </label>
+            <button type="button" className="hero-remove-button" disabled={!pendingLogo && !pendingLogoFile} onClick={() => {
+              setPendingLogo("");
+              setPendingLogoFile(null);
+            }}>Use default logo</button>
+            <button type="button" className="module-primary" onClick={saveLogo} disabled={!pendingLogoFile && pendingLogo === storeLogo}>Save logo</button>
+            <small>{pendingLogoFile || pendingLogo !== storeLogo ? "Unsaved logo change" : pendingLogo ? "Current logo" : "Default Fanzzy logo"}</small>
+          </div>
         </div>
       </div>
       <div className="homepage-slider-editor">

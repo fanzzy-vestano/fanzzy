@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
-const publicSettings = new Set(['announcement', 'hero_image', 'hero_slides', 'hero_slide_duration', 'category_catalog', 'collections', 'product_variants', 'product_variant_type', 'product_sizes', 'product_size_stock', 'product_image_adjustments', 'product_hsn_codes', 'product_bill_names', 'delivery_charge', 'payment_methods', 'pickup_hubs', 'sales_promotions', 'promotional_offers']);
+const publicSettings = new Set(['announcement', 'hero_image', 'hero_slides', 'hero_slide_duration', 'store_logo', 'category_catalog', 'collections', 'product_variants', 'product_variant_type', 'product_sizes', 'product_size_stock', 'product_image_adjustments', 'product_hsn_codes', 'product_bill_names', 'delivery_charge', 'payment_methods', 'pickup_hubs', 'sales_promotions', 'promotional_offers']);
 const controls = new Set(['select', 'order', 'limit', 'offset']);
 const same = (a, b) => { const x = Buffer.from(String(a || '')), y = Buffer.from(String(b || '')); return x.length === y.length && timingSafeEqual(x, y); };
 const message = 'Offline snapshot is read-only. No records, orders, payments or prices can be changed.';

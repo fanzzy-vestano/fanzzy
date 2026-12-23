@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 const productionHost = "pdrcrkxeyqxqgpwfxqpu.supabase.co";
 const pageSize = 1000;
 const previewSettingKeys = [
-  "announcement", "hero_image", "hero_slides", "hero_slide_duration", "category_catalog",
+  "announcement", "hero_image", "hero_slides", "hero_slide_duration", "store_logo", "category_catalog",
   "collections", "product_variants", "product_variant_type", "product_sizes", "product_size_stock",
   "product_image_adjustments", "product_barcodes", "product_hsn_codes", "product_bill_names",
   "product_pricing", "orders",

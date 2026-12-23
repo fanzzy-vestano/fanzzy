@@ -82,6 +82,7 @@ const settingKeys = {
   heroImage: "hero_image",
   heroSlides: "hero_slides",
   heroSlideDuration: "hero_slide_duration",
+  storeLogo: "store_logo",
   deliveryCharge: "delivery_charge",
   pickupHubs: "pickup_hubs",
   paymentMethods: "payment_methods",

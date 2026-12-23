@@ -13,7 +13,7 @@ function load(read) {
 }
 test("hero slides and duration share a read but future updates read fresh settings", async () => {
   let calls = 0;
-  const read = load(async keys => { assert.deepEqual(Array.from(keys), ["heroSlides", "heroImage", "heroSlideDuration"]); return { version: ++calls }; });
+  const read = load(async keys => { assert.deepEqual(Array.from(keys), ["heroSlides", "heroImage", "heroSlideDuration", "storeLogo"]); return { version: ++calls }; });
   const [slides, timing] = await Promise.all([read(), read()]);
   assert.equal(calls, 1);
   assert.equal(slides, timing);

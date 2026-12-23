@@ -1,7 +1,7 @@
 import { fetchStoreSettings } from "./supabase/catalog";
 
 type HomepageSettings = Awaited<ReturnType<typeof readHomepageSettings>>;
-const readHomepageSettings = () => fetchStoreSettings(["heroSlides", "heroImage", "heroSlideDuration"] as const);
+const readHomepageSettings = () => fetchStoreSettings(["heroSlides", "heroImage", "heroSlideDuration", "storeLogo"] as const);
 let pending: Promise<HomepageSettings> | undefined;
 
 // The slides and timing effects mount together. Share only their in-flight
