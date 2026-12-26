@@ -41,6 +41,18 @@ test('failed, invalid and read-only checkouts never open sale confirmation', asy
   }
 });
 
+test('retry confirms the saved POS reference without discarding the current bill', async () => {
+  const pending = { id: '#FZ-POS-SAVED01', total: '₹55', items: [{ productId: 'TEST-RING', quantity: 1 }] };
+  const sale = posHandlerFixture({ overrides: { readPendingPosSale: () => pending } });
+  await sale.retry();
+  assert.deepEqual(sale.state.calls, [pending]);
+  assert.equal(sale.state.sale.id, pending.id);
+  assert.equal(sale.state.pending, null);
+  assert.equal(sale.state.saleCompleteOpen, true);
+  assert.equal(sale.state.cart, null);
+  assert.ok(sale.state.events.includes('fanzzy-products-updated'));
+});
+
 const componentSource = readFileSync(new URL('../app/admin/PosSaleCompleteDialog.tsx', import.meta.url), 'utf8');
 const componentCode = ts.transpileModule(componentSource, { compilerOptions: {
   target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX,

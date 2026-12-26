@@ -6,6 +6,7 @@ import { createCatalogRefreshQueue, withCatalogTimeout } from '../lib/catalog/re
 import { maximumStoreImageBytes, validateStoreImage } from '../lib/store-image-upload.ts';
 import ts from 'typescript';
 import { activeReportSales } from '../lib/report-sales.ts';
+import { sourceHandler } from './helpers/source-handler.mjs';
 
 test('first receipt includes known opening inventory without replacing an existing ledger', () => {
   const opening = [{ productSku: 'RING', stock: 20, cost: 100 }];
@@ -97,6 +98,7 @@ function posHarness({ readOnly = false, invalidCustomer = false, fail = false, g
     parseMoney: value => Number(String(value).replace(/[^\d.]/g, '')), formatPosPaymentCurrency: value => `₹${value}`,
     commitAtomicPosSale: async order => { state.calls.push(order); await gate; if (fail) throw Error('Synthetic save failed'); return { order, orders: [order], products: [{ sku: product.sku, stock: 3, status: 'Published' }] }; },
     setError: value => { state.error = value; }, setCheckoutBusy: value => { state.busy = value; }, setLastSale: value => { state.sale = value; },
+    readPendingPosSale: () => null, setPendingPosSale: noop,
     setSaleCompleteOpen: noop,
     window: { dispatchEvent: noop, requestAnimationFrame: callback => callback() }, inputRef: { current: { focus: noop } },
     browserLocalStorage: { setItem: () => false }, dataCacheKey: value => value, prepareBrowserStorage: async () => {},
@@ -105,6 +107,7 @@ function posHarness({ readOnly = false, invalidCustomer = false, fail = false, g
     setCustomerName: noop, setCustomerPhone: noop, setCustomerPhoneInvalid: noop, setLastProduct: noop, setPosExchangeReceipt: noop,
     setPaymentMethodChosen: noop, setRoundOffOverride: noop, onNotify: noop,
   };
+  scope.finishCommittedSale = sourceHandler('app/admin/page.tsx', 'finishCommittedSale', 'PosWorkspace')(scope);
   const complete = new Function(...Object.keys(scope), code)(...Object.values(scope));
   return { complete, state, lock: scope.checkoutBusyRef };
 }

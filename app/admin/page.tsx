@@ -17,7 +17,7 @@ import {
   ReceiptText, RotateCcw, Search, Settings, ShoppingBag, SlidersHorizontal,
   Tag, Trash2, Truck, UserRoundPlus, UsersRound, Wallet, X,
 } from "lucide-react";
-import { commitAtomicPosSale } from "../../lib/pos-sale-client";
+import { commitAtomicPosSale, readPendingPosSale, type PosSaleResult } from "../../lib/pos-sale-client";
 import { isValidIndianMobileNumber, isValidPhoneNumber, normalizeIndianMobileNumber, sanitizePhoneInput } from "../../lib/indian-mobile-number";
 import DelhiveryPickupSelect from "./DelhiveryPickupSelect";
 import PosSaleCompleteDialog from "./PosSaleCompleteDialog";
@@ -10933,6 +10933,7 @@ export function PosWorkspace({
   const checkoutBusyRef = useRef(false);
   const [lastSale, setLastSale] = useState<OrderRecord | null>(null);
   const [saleCompleteOpen, setSaleCompleteOpen] = useState(false);
+  const [pendingPosSale, setPendingPosSale] = useState<OrderRecord | null>(null);
   const [heldBills, setHeldBills] = useState<PosHeldBill[]>([]);
   const [draftsOpen, setDraftsOpen] = useState(false);
   const [viewedDraft, setViewedDraft] = useState<PosHeldBill | null>(null);
@@ -10991,6 +10992,15 @@ export function PosWorkspace({
     window.addEventListener("storage", syncHeldBills);
     return () => window.removeEventListener("storage", syncHeldBills);
   }, []);
+
+  useEffect(() => {
+    if (readOnlyPos) return;
+    let active = true;
+    void prepareBrowserStorage().then(() => {
+      if (active) setPendingPosSale(readPendingPosSale<OrderRecord>());
+    });
+    return () => { active = false; };
+  }, [readOnlyPos]);
 
   const loadRefundOrders = useCallback(async () => {
     setRefundOrdersLoading(true);
@@ -11998,6 +12008,67 @@ export function PosWorkspace({
     return () => window.removeEventListener("keydown", handleEscape);
   }, [paymentPanelOpen, returnToBill]);
 
+  const finishCommittedSale = async (committed: PosSaleResult<OrderRecord>, clearBill: boolean) => {
+    const completedOrder = committed.order;
+    const completedOrders = committed.orders;
+    if (!committed.replayed) {
+      const stockBySku = new Map(committed.products.map((product) => [product.sku, product]));
+      const nextProducts = products.map((product) => {
+        const saved = stockBySku.get(product.sku);
+        return saved ? { ...product, stock: saved.stock, status: saved.status, variants: saved.variants, sizeStock: saved.sizeStock } : product;
+      });
+      setProducts(nextProducts);
+      persistCatalog(nextProducts);
+    }
+    try {
+      browserLocalStorage.setItem(dataCacheKey("fanzzy-orders"), JSON.stringify(completedOrders));
+    } catch {
+      // The server record is authoritative if the browser cache is full.
+    }
+    await prepareBrowserStorage();
+    await persistPosSales([completedOrder, ...readPosSales().filter((candidate) => candidate.id !== completedOrder.id)]);
+    window.dispatchEvent(new Event("fanzzy-orders-updated"));
+    window.dispatchEvent(new Event("fanzzy-products-updated"));
+    setPosSales((current) => [completedOrder, ...current.filter((candidate) => candidate.id !== completedOrder.id)]);
+    setPendingPosSale(null);
+    if (clearBill) {
+      setCart({});
+      setDiscountValue("");
+      setPosCouponCode("");
+      setSplitCashAmount("");
+      setSplitUpiAmount("");
+      setCustomerName("");
+      setCustomerPhone("");
+      setCustomerPhoneInvalid(false);
+      setLastProduct(null);
+      setPosExchangeReceipt(null);
+    }
+    setPaymentPanelOpen(false);
+    setLastSale(completedOrder);
+    setSaleCompleteOpen(true);
+    onNotify(clearBill ? `${completedOrder.id} sale completed` : `${completedOrder.id} confirmed. Check the open bill before making another sale.`);
+  };
+
+  const retrySavedPosSale = async () => {
+    if (readOnlyPos || checkoutBusyRef.current) return;
+    await prepareBrowserStorage();
+    const pending = readPendingPosSale<OrderRecord>();
+    if (!pending) { setPendingPosSale(null); setError("No saved sale needs confirmation."); return; }
+    checkoutBusyRef.current = true;
+    setCheckoutBusy(true);
+    setError("");
+    try {
+      const committed = await commitAtomicPosSale(pending);
+      await finishCommittedSale(committed, false);
+    } catch (saleError) {
+      setPendingPosSale(readPendingPosSale<OrderRecord>());
+      setError(saleError instanceof Error ? saleError.message : "Could not confirm the saved POS sale.");
+    } finally {
+      checkoutBusyRef.current = false;
+      setCheckoutBusy(false);
+    }
+  };
+
   const completeSale = async () => {
     if (readOnlyPos) { setError("Bill preview only. Creating orders and payments is disabled."); return; }
     if (!cartLines.length || checkoutBusy || checkoutBusyRef.current) return;
@@ -12087,50 +12158,12 @@ export function PosWorkspace({
           size: selection.size,
         })),
       };
-      let completedOrder = order;
-      let completedOrders: OrderRecord[] = [order];
-
       // Cash, card, physical UPI, and cash + physical UPI splits use the same
       // local POS transaction. None load or redirect to an online gateway.
       const committed = await commitAtomicPosSale(order);
-      completedOrder = committed.order;
-      completedOrders = committed.orders;
-      const stockBySku = new Map(committed.products.map((product) => [product.sku, product]));
-      const nextProducts = products.map((product) => {
-        const saved = stockBySku.get(product.sku);
-        return saved ? { ...product, stock: saved.stock, status: saved.status, variants: saved.variants, sizeStock: saved.sizeStock } : product;
-      });
-      setProducts(nextProducts);
-      persistCatalog(nextProducts);
-
-      // The server record is authoritative. These two browser copies merely
-      // make the Sale history responsive while it reloads after a refresh.
-      try {
-        browserLocalStorage.setItem(dataCacheKey("fanzzy-orders"), JSON.stringify(completedOrders));
-      } catch {
-        // A full browser cache must not turn a committed sale into an error.
-      }
-      // The durable backup loads asynchronously.  Await it before merging a
-      // new sale so an early checkout can never overwrite older POS history.
-      await prepareBrowserStorage();
-      await persistPosSales([completedOrder, ...readPosSales().filter((candidate) => candidate.id !== completedOrder.id)]);
-      window.dispatchEvent(new Event("fanzzy-orders-updated"));
-      setPosSales((current) => [completedOrder, ...current.filter((candidate) => candidate.id !== completedOrder.id)]);
-      setCart({});
-      setDiscountValue("");
-      setPosCouponCode("");
-      setPaymentPanelOpen(false);
-      setSplitCashAmount("");
-      setSplitUpiAmount("");
-      setCustomerName("");
-      setCustomerPhone("");
-      setCustomerPhoneInvalid(false);
-      setLastProduct(null);
-      setPosExchangeReceipt(null);
-      setLastSale(completedOrder);
-      setSaleCompleteOpen(true);
-      onNotify(`${completedOrder.id} sale completed`);
+      await finishCommittedSale(committed, true);
     } catch (saleError) {
+      setPendingPosSale(readPendingPosSale<OrderRecord>());
       setError(saleError instanceof Error ? saleError.message : "Could not complete this POS sale.");
     } finally {
       checkoutBusyRef.current = false;
@@ -12264,6 +12297,7 @@ export function PosWorkspace({
     <section className="panel module-workspace pos-workspace" aria-labelledby="pos-workspace-title">
       <div className="pos-layout">
         <div className="pos-order-panel">
+          {pendingPosSale && <div className="pos-saved-sale-notice" role="status"><span>Sale {pendingPosSale.id} needs confirmation before another bill can be saved. Retrying uses the same sale reference.</span><button type="button" disabled={checkoutBusy} onClick={() => void retrySavedPosSale()}>{checkoutBusy ? "Checking saved sale…" : "Retry saved sale"}</button></div>}
           <div className="pos-scan-box">
             <Search size={19} aria-hidden="true" />
             <input id="pos-barcode-input" ref={inputRef} value={inputValue} onChange={(event) => handleBarcodeInputChange(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); lookupProduct(inputValue); } }} placeholder={loading ? "Loading product catalogue…" : "Search name, SKU or barcode"} autoComplete="off" spellCheck={false} aria-label="Search an item or scan a barcode" />
@@ -12428,6 +12462,7 @@ export function PosWorkspace({
             {!paymentMethodChosen && <p className="pos-payment-choice-help">Choose a payment method to continue.</p>}
           </div>
           {error && <p className="pos-payment-checkout-error" role="alert">{error}</p>}
+          {pendingPosSale && <div className="pos-saved-sale-notice" role="status"><span>Sale {pendingPosSale.id} needs confirmation. The current bill stays open while this saved sale is checked.</span><button type="button" disabled={checkoutBusy} onClick={() => void retrySavedPosSale()}>{checkoutBusy ? "Checking saved sale…" : "Retry saved sale"}</button></div>}
           <footer className="pos-payment-modal-actions"><button type="button" onClick={returnToBill}>Back to bill</button><button type="button" className="pos-payment-confirm" disabled={!paymentMethodChosen || checkoutBusy || paymentTotal <= 0 || paymentMethod === "Split" && !splitPaymentIsComplete} onClick={payPosBill}>{paymentMethodChosen ? posPayLabel : "Confirm payment"}</button></footer>
         </section>
       </div>}

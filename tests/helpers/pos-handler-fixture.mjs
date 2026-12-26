@@ -27,6 +27,7 @@ export function posHandlerFixture({ method = "Cash", fullStorage = false, gate =
       return { order, orders: [order], products: [{ sku: product.sku, stock: 9, status: "Published" }] };
     },
     setError: value => { state.error = value; }, setCheckoutBusy: value => { state.busy = value; },
+    readPendingPosSale: () => null, setPendingPosSale: value => { state.pending = value; },
     setLastSale: value => { state.sale = value; }, setPaymentPanelOpen: value => { state.panel = value; },
     setSaleCompleteOpen: value => { state.saleCompleteOpen = value; },
     setCart: value => { state.cart = value; }, setProducts: noop, persistCatalog: noop,
@@ -36,5 +37,6 @@ export function posHandlerFixture({ method = "Cash", fullStorage = false, gate =
     setPaymentMethodChosen: noop, setRoundOffOverride: noop, onNotify: noop, ...overrides,
   };
   const bind = name => sourceHandler("app/admin/page.tsx", name, "PosWorkspace")(scope);
-  return { state, scope, complete: bind("completeSale"), open: bind("openPaymentPanel") };
+  scope.finishCommittedSale = bind("finishCommittedSale");
+  return { state, scope, complete: bind("completeSale"), retry: bind("retrySavedPosSale"), open: bind("openPaymentPanel") };
 }
