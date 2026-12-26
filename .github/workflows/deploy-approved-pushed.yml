@@ -1,5 +1,5 @@
 name: Deploy approved Fanzzy release
-run-name: Deploy Fanzzy refunded payment fix f459b45 (manual)
+run-name: Deploy Fanzzy POS saved-sale recovery ee343ba (manual)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_SHA: f459b45191cdee74ee2a12771237efd6fe7164d1
+  RELEASE_SHA: ee343ba115dc2c7322f35d42a3b0bdbfebd715b3
   GITHUB_PAGES: "true"
   WRANGLER_SEND_METRICS: "false"
   WRANGLER_WRITE_LOGS: "false"
