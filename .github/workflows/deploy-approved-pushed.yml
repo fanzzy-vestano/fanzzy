@@ -1,5 +1,5 @@
 name: Deploy approved Fanzzy release
-run-name: Deploy Fanzzy refund verification 36f2c57 (manual)
+run-name: Deploy Fanzzy refunded payment fix f459b45 (manual)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_SHA: 36f2c5712853047392fe9e9d2656359e2e2e3fb5
+  RELEASE_SHA: f459b45191cdee74ee2a12771237efd6fe7164d1
   GITHUB_PAGES: "true"
   WRANGLER_SEND_METRICS: "false"
   WRANGLER_WRITE_LOGS: "false"
