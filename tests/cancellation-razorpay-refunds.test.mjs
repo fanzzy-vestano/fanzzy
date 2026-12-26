@@ -86,6 +86,9 @@ function refundModule(orders, options = {}) {
       assertCapturedPayment: (payment, order) => {
         assert.equal(payment.id, order.razorpayPaymentId);
         assert.equal(payment.status, "captured");
+        assert.equal(payment.captured, true);
+        assert.equal(payment.currency, "INR");
+        assert.equal(payment.order_id, order.razorpayOrderId);
         assert.equal(payment.amount, 2200);
       },
     },
@@ -205,6 +208,38 @@ test("a processed manual Razorpay refund is verified and recorded without issuin
   assert.equal(writes.length, 1);
   assert.equal(providerReads.includes("payments/pay_fixture/refunds/rfnd_manual"), true);
   assert.equal(providerReads.includes("balance"), false);
+});
+
+test("a fully refunded payment can be verified after Razorpay clears its captured flag", async () => {
+  const orders = [paidOrder()];
+  const { refundService, writes } = refundModule(orders, {
+    payment: { ...capturedPayment, status: "refunded", captured: false },
+    manualRefund: {
+      id: "rfnd_manual", payment_id: "pay_fixture", amount: 2200,
+      currency: "INR", status: "processed",
+    },
+    fetch: async () => { throw new Error("Verification must not issue another refund"); },
+  });
+
+  const result = await refundService.verifyCancellationRazorpayRefund("#FZ-REFUND-01", "cancel_fixture", "rfnd_manual");
+  assert.equal(result.providerStatus, "processed");
+  assert.equal(orders[0].refundStatus, "Refunded");
+  assert.equal(writes.length, 1);
+});
+
+test("an uncaptured payment cannot be verified using a matching refund ID", async () => {
+  const { refundService, writes } = refundModule([paidOrder()], {
+    payment: { ...capturedPayment, status: "authorized", captured: false },
+    manualRefund: {
+      id: "rfnd_manual", payment_id: "pay_fixture", amount: 2200,
+      currency: "INR", status: "processed",
+    },
+  });
+  await assert.rejects(
+    () => refundService.verifyCancellationRazorpayRefund("#FZ-REFUND-01", "cancel_fixture", "rfnd_manual"),
+    /captured/,
+  );
+  assert.equal(writes.length, 0);
 });
 
 test("a pending manual refund is linked without marking the cancellation complete, then can be rechecked", async () => {

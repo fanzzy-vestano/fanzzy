@@ -273,26 +273,27 @@ export async function verifyCancellationRazorpayRefund(
     throw new CheckoutError("This local sample cancellation has no Razorpay Test payment.");
   }
   const payment = await razorpayRead<RazorpayPayment>(`payments/${encodeURIComponent(paymentId)}`);
-  // Razorpay changes a fully refunded payment from captured to refunded.
-  // Keep the original capture, currency, amount and order checks for manual verification.
-  assertCapturedPayment(
-    payment.status === "refunded" && payment.captured === true
-      ? { ...payment, status: "captured" }
-      : payment,
-    order,
-  );
   const refund = await razorpayRead<RazorpayRefund>(
     `payments/${encodeURIComponent(paymentId)}/refunds/${encodeURIComponent(refundId)}`,
   );
   if (!usableManualRefund(refund, paymentId, amount, refundId)) {
     throw new CheckoutError("Razorpay has no matching refund for this payment and amount.");
   }
+  if (refund.status !== "pending" && refund.status !== "processed") {
+    throw new CheckoutError(`Razorpay refund is ${refund.status || "not ready"}; it cannot be marked complete.`);
+  }
+  // A fully refunded payment can no longer report itself as captured. Only
+  // normalize that provider state after the exact refund has been confirmed.
+  // The shared payment guard still checks payment/order IDs, amount and INR.
+  assertCapturedPayment(
+    payment.status === "refunded"
+      ? { ...payment, status: "captured", captured: true }
+      : payment,
+    order,
+  );
   if (refund.status === "pending") {
     if (savedReference) return { order, refundReference: refundId, providerStatus: "pending" };
     return recordProcessingRefund(orders, order, record, refundId);
-  }
-  if (refund.status !== "processed") {
-    throw new CheckoutError(`Razorpay refund is ${refund.status || "not ready"}; it cannot be marked complete.`);
   }
   return recordCancellationRefund(orders, order, record, refundId, refund.status);
 }
