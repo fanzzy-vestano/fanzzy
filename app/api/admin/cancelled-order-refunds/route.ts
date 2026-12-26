@@ -1,5 +1,5 @@
 import { isAdminSessionValid } from "../../../../lib/admin-auth";
-import { issueCancellationRazorpayRefund } from "../../../../lib/cancellation-razorpay-refunds";
+import { issueCancellationRazorpayRefund, verifyCancellationRazorpayRefund } from "../../../../lib/cancellation-razorpay-refunds";
 import { publicCheckoutOrder } from "../../../../lib/checkout-http";
 import { CheckoutError } from "../../../../lib/transactional-checkout";
 
@@ -11,7 +11,7 @@ export async function POST(request: Request) {
     return json({ error: "Admin authentication required." }, 401);
   }
 
-  let body: { orderId?: unknown; cancellationRecordId?: unknown };
+  let body: { orderId?: unknown; cancellationRecordId?: unknown; action?: unknown; refundReference?: unknown };
   try {
     body = await request.json() as typeof body;
   } catch {
@@ -21,9 +21,18 @@ export async function POST(request: Request) {
   const cancellationRecordId = typeof body.cancellationRecordId === "string"
     ? body.cancellationRecordId.trim()
     : undefined;
+  if (body.action !== undefined && body.action !== "issue" && body.action !== "verify") {
+    return json({ error: "Invalid refund action." }, 400);
+  }
 
   try {
-    const result = await issueCancellationRazorpayRefund(orderId, cancellationRecordId);
+    const result = body.action === "verify"
+      ? await verifyCancellationRazorpayRefund(
+          orderId,
+          cancellationRecordId,
+          typeof body.refundReference === "string" ? body.refundReference.trim() : "",
+        )
+      : await issueCancellationRazorpayRefund(orderId, cancellationRecordId);
     return json({
       order: publicCheckoutOrder(result.order),
       refundReference: result.refundReference,

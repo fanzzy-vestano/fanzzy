@@ -61,6 +61,19 @@ const usableRefund = (
       value.receipt === receipt,
   );
 
+const usableManualRefund = (
+  value: RazorpayRefund | undefined,
+  paymentId: string,
+  amount: number,
+  refundId: string,
+) => Boolean(
+  value &&
+    value.id === refundId &&
+    value.payment_id === paymentId &&
+    value.amount === amount &&
+    value.currency === "INR",
+);
+
 async function existingRefund(paymentId: string, amount: number, receipt: string) {
   try {
     const response = await razorpayRead<{ items?: RazorpayRefund[] }>(
@@ -146,9 +159,9 @@ async function createRefund(paymentId: string, amount: number, receipt: string, 
   return result;
 }
 
-const pendingRecordFor = (order: StoredOrder, recordId: string) => {
+const pendingRecordFor = (order: StoredOrder, recordId: string, allowLinked = false) => {
   const record = order.cancellationRecords?.find((candidate) => candidate.id === recordId);
-  if (!record || record.refundStatus !== "Pending" || record.refundReference) {
+  if (!record || record.refundStatus !== "Pending" || (!allowLinked && record.refundReference)) {
     throw new CheckoutError("This item cancellation refund is no longer pending.");
   }
   return record;
@@ -166,6 +179,123 @@ const refundAmountFor = (order: StoredOrder, record?: CustomerCancellationRecord
   }
   return amount;
 };
+
+async function recordCancellationRefund(
+  orders: StoredOrder[],
+  order: StoredOrder,
+  record: CustomerCancellationRecord | undefined,
+  refundReference: string,
+  providerStatus: string,
+) {
+  if (record) {
+    order.cancellationRecords = (order.cancellationRecords || []).map((candidate) =>
+      candidate.id === record.id
+        ? { ...candidate, refundStatus: "Completed" as const, refundReference }
+        : candidate,
+    );
+    const hasPendingCancellationRefund = order.cancellationRecords.some(
+      (candidate) => candidate.refundStatus === "Pending",
+    );
+    const fullOrderRefunded = !hasPendingCancellationRefund && order.status === "Cancelled";
+    order.refundStatus = hasPendingCancellationRefund
+      ? "Pending"
+      : fullOrderRefunded
+        ? "Refunded"
+        : "Completed";
+    if (fullOrderRefunded) order.returnStatus = "Refunded";
+  } else {
+    order.refundStatus = "Refunded";
+    if (order.status === "Cancelled") order.returnStatus = "Refunded";
+    order.refundReference = refundReference;
+  }
+  await patchTransactionalOrders(orders);
+  return { order, refundReference, providerStatus };
+}
+
+async function recordProcessingRefund(
+  orders: StoredOrder[],
+  order: StoredOrder,
+  record: CustomerCancellationRecord | undefined,
+  refundReference: string,
+) {
+  if (record) {
+    order.cancellationRecords = (order.cancellationRecords || []).map((candidate) =>
+      candidate.id === record.id ? { ...candidate, refundReference } : candidate,
+    );
+  } else {
+    order.refundReference = refundReference;
+  }
+  order.refundStatus = "Pending";
+  await patchTransactionalOrders(orders);
+  return { order, refundReference, providerStatus: "pending" };
+}
+
+/** Verifies a refund made manually in Razorpay before recording it in Fanzzy. */
+export async function verifyCancellationRazorpayRefund(
+  orderId: string,
+  recordId: string | undefined,
+  refundId: string,
+) {
+  const configurationError = paymentConfigurationError(process.env);
+  if (configurationError) throw new CheckoutError(configurationError, 503);
+  if (!orderIdPattern.test(orderId)) throw new CheckoutError("A valid order ID is required.", 400);
+  if (recordId !== undefined && (!recordId || recordId.length > 120)) {
+    throw new CheckoutError("A valid cancellation record is required.", 400);
+  }
+  if (!refundIdPattern.test(refundId)) throw new CheckoutError("Enter a valid Razorpay refund ID.", 400);
+
+  const orders = await readTransactionalOrders();
+  const order = orders.find((candidate) => candidate.id === orderId);
+  if (!order) throw new CheckoutError("Cancelled order could not be found.", 404);
+  if (order.paymentMethod !== "online" || order.paymentStatus !== "paid" || !order.razorpayPaymentId) {
+    throw new CheckoutError("Only captured online payments can be refunded through Razorpay.");
+  }
+  const record = recordId ? pendingRecordFor(order, recordId, true) : undefined;
+  if (!recordId && (order.refundStatus === "Completed" || order.refundStatus === "Refunded")) {
+    throw new CheckoutError("This cancellation refund has already been recorded.");
+  }
+  const savedReference = record?.refundReference || (!recordId ? order.refundReference : undefined);
+  if (savedReference && savedReference !== refundId) {
+    throw new CheckoutError("This cancellation already has a Razorpay refund ID. Check that refund's status instead.");
+  }
+  if (orders.some((candidate) =>
+    (candidate.id !== order.id && candidate.refundReference === refundId) ||
+    candidate.cancellationRecords?.some((item) =>
+      item.refundReference === refundId && (candidate.id !== order.id || item.id !== record?.id),
+    ),
+  )) {
+    throw new CheckoutError("This Razorpay refund is already linked to an order.");
+  }
+
+  const amount = refundAmountFor(order, record);
+  const paymentId = order.razorpayPaymentId.trim();
+  if (/^pay_local_/i.test(paymentId)) {
+    throw new CheckoutError("This local sample cancellation has no Razorpay Test payment.");
+  }
+  const payment = await razorpayRead<RazorpayPayment>(`payments/${encodeURIComponent(paymentId)}`);
+  // Razorpay changes a fully refunded payment from captured to refunded.
+  // Keep the original capture, currency, amount and order checks for manual verification.
+  assertCapturedPayment(
+    payment.status === "refunded" && payment.captured === true
+      ? { ...payment, status: "captured" }
+      : payment,
+    order,
+  );
+  const refund = await razorpayRead<RazorpayRefund>(
+    `payments/${encodeURIComponent(paymentId)}/refunds/${encodeURIComponent(refundId)}`,
+  );
+  if (!usableManualRefund(refund, paymentId, amount, refundId)) {
+    throw new CheckoutError("Razorpay has no matching refund for this payment and amount.");
+  }
+  if (refund.status === "pending") {
+    if (savedReference) return { order, refundReference: refundId, providerStatus: "pending" };
+    return recordProcessingRefund(orders, order, record, refundId);
+  }
+  if (refund.status !== "processed") {
+    throw new CheckoutError(`Razorpay refund is ${refund.status || "not ready"}; it cannot be marked complete.`);
+  }
+  return recordCancellationRefund(orders, order, record, refundId, refund.status);
+}
 
 /**
  * Sends a refund for a saved customer cancellation. All amount, payment and
@@ -203,32 +333,11 @@ export async function issueCancellationRazorpayRefund(orderId: string, recordId?
   const receipt = refundReceipt(order.id, record?.id);
   const refund = await createRefund(paymentId, amount, receipt, order.id, record?.id);
   const refundReference = refund.id!;
-
-  if (record) {
-    order.cancellationRecords = (order.cancellationRecords || []).map((candidate) =>
-      candidate.id === record.id
-        ? { ...candidate, refundStatus: "Completed" as const, refundReference }
-        : candidate,
-    );
-    const hasPendingCancellationRefund = order.cancellationRecords.some(
-      (candidate) => candidate.refundStatus === "Pending",
-    );
-    const fullOrderRefunded = !hasPendingCancellationRefund && order.status === "Cancelled";
-    order.refundStatus = hasPendingCancellationRefund
-      ? "Pending"
-      : fullOrderRefunded
-        ? "Refunded"
-        : "Completed";
-    if (fullOrderRefunded) order.returnStatus = "Refunded";
-  } else {
-    order.refundStatus = "Refunded";
-    if (order.status === "Cancelled") order.returnStatus = "Refunded";
-    order.refundReference = refundReference;
+  if (refund.status === "pending") {
+    return recordProcessingRefund(orders, order, record, refundReference);
   }
-  await patchTransactionalOrders(orders);
-  return {
-    order,
-    refundReference,
-    providerStatus: refund.status || "processed",
-  };
+  if (refund.status !== "processed") {
+    throw new CheckoutError(`Razorpay refund is ${refund.status || "not ready"}; it cannot be marked complete.`);
+  }
+  return recordCancellationRefund(orders, order, record, refundReference, refund.status);
 }

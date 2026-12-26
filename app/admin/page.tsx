@@ -7898,6 +7898,7 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
+  const [refundIds, setRefundIds] = useState<Record<string, string>>({});
 
   useEffect(() => {
     let active = true;
@@ -8008,6 +8009,7 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
       (!record || record.refundStatus === "Pending");
     const refundAmountLabel = record ? formatAdminCurrency(record.refundAmount) : order.total;
     const refundReference = record?.refundReference || order.refundReference;
+    const enteredRefundId = refundReference || refundIds[refundKey] || "";
     return (
       <article className="cancelled-order-card" key={refundKey}>
         <div className="refund-request-card-head">
@@ -8023,7 +8025,7 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
           <div>
             <small>Payment &amp; refund</small>
             <strong>{orderPaymentLabel(order)}</strong>
-            <span>{noRefundRequired ? "No refund required" : refundCompleted ? "Refund completed" : refundPending ? `Refund pending · ${refundAmountLabel}` : "Refund status not recorded"}</span>
+            <span>{noRefundRequired ? "No refund required" : refundCompleted ? "Refund completed" : refundPending ? `${refundReference ? "Refund processing" : "Refund pending"} · ${refundAmountLabel}` : "Refund status not recorded"}</span>
           </div>
           <div>
             <small>Cancellation reason</small>
@@ -8035,19 +8037,41 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
           {fullOrder ? "Full order cancellation" : "Selected items"}
           {selectedItems.length ? ` · ${selectedItems.join(", ")}` : ""}
         </p>
-        {refundPending && (
+        {refundPending && order.razorpayPaymentId && (
           <div className="cancelled-order-refund-form">
+            <p>{refundReference
+              ? "Razorpay has issued this refund and is processing it. Check its status again after Razorpay completes it."
+              : <>Open this payment in Razorpay, switch to the payment&apos;s Test or Live mode, and issue a {refundAmountLabel} refund there. Confirm the amount in Razorpay before submitting.</>}</p>
+            <label>
+              Razorpay payment ID
+              <input type="text" readOnly value={order.razorpayPaymentId || ""} onFocus={(event) => event.currentTarget.select()} />
+            </label>
+            <a className="module-primary" href={razorpayPaymentDashboardUrl(order.razorpayPaymentId)} target="_blank" rel="noopener noreferrer">
+              {refundReference ? "View payment in Razorpay ↗" : "Open this payment in Razorpay ↗"}
+            </a>
+            <label>
+              {refundReference ? "Razorpay refund ID" : "Refund ID from Razorpay"}
+              <input
+                type="text"
+                value={enteredRefundId}
+                readOnly={Boolean(refundReference)}
+                onChange={(event) => setRefundIds((current) => ({ ...current, [refundKey]: event.target.value }))}
+                placeholder="rfnd_..."
+                autoComplete="off"
+              />
+            </label>
             <button
-              className="module-primary"
+              className="module-secondary"
               type="button"
-              disabled={busyOrderId !== null || !order.razorpayPaymentId}
-              onClick={() => void issueRazorpayRefund(order, record)}
+              disabled={busyOrderId !== null || !enteredRefundId.trim()}
+              onClick={() => void verifyRazorpayRefund(order, record, enteredRefundId)}
             >
-              {busyOrderId === refundKey
-                ? "Issuing refund…"
-                : `Issue refund ${refundAmountLabel}`}
+              {busyOrderId === refundKey ? "Checking refund…" : refundReference ? "Check Razorpay status" : "Verify Razorpay refund"}
             </button>
           </div>
+        )}
+        {refundPending && !order.razorpayPaymentId && (
+          <p className="cancelled-order-refund-record">The original Razorpay payment ID is missing. This refund cannot be matched to a payment.</p>
         )}
         {refundCompleted && (
           <p className="cancelled-order-refund-record">
@@ -8057,24 +8081,23 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
       </article>
     );
   };
-  const issueRazorpayRefund = async (
+  const verifyRazorpayRefund = async (
     order: OrderRecord,
     record?: CustomerCancellationRecord,
+    refundReference?: string,
   ) => {
     const refundKey = `${order.id}:${record?.id || "legacy"}`;
-    if (busyOrderId || !order.razorpayPaymentId) return;
-    const amount = record?.refundAmount ?? Number(order.total.replace(/[^0-9.]/g, ""));
-    if (!window.confirm(`Issue a ${formatAdminCurrency(amount)} refund through Razorpay? This cannot be reversed.`)) {
-      return;
-    }
+    if (busyOrderId || !order.razorpayPaymentId || !refundReference?.trim()) return;
     setBusyOrderId(refundKey);
     try {
       const response = await adminApiFetch("/admin/cancelled-order-refunds", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          action: "verify",
           orderId: order.id,
           cancellationRecordId: record?.id,
+          refundReference: refundReference.trim(),
         }),
       });
       const result = await response.json() as {
@@ -8084,7 +8107,7 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
         error?: string;
       };
       if (!response.ok || !result.order) {
-        throw new Error(result.error || "Razorpay refund could not be issued.");
+        throw new Error(result.error || "Razorpay refund could not be verified.");
       }
       const updatedOrder = normalizeOrderRecordForDisplay(result.order);
       if (updatedOrder) {
@@ -8093,12 +8116,17 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
         ));
       }
       window.dispatchEvent(new Event("fanzzy-orders-updated"));
-      onNotify(`${order.id} refund issued through Razorpay${result.refundReference ? ` · ${result.refundReference}` : ""}.`);
+      if (result.providerStatus === "processed") {
+        setRefundIds((current) => ({ ...current, [refundKey]: "" }));
+      }
+      onNotify(result.providerStatus === "pending"
+        ? `${order.id} refund is processing in Razorpay${result.refundReference ? ` · ${result.refundReference}` : ""}. Check its status again later.`
+        : `${order.id} Razorpay refund completed${result.refundReference ? ` · ${result.refundReference}` : ""}.`);
     } catch (refundError) {
       onNotify(
         refundError instanceof Error
           ? refundError.message
-          : "Razorpay refund could not be issued.",
+          : "Razorpay refund could not be verified.",
       );
     } finally {
       setBusyOrderId(null);
@@ -8111,8 +8139,8 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
           <p className="eyebrow">PAYMENTS &amp; CANCELLATIONS</p>
           <h2>Cancelled orders</h2>
           <p>
-            Review each customer cancellation and issue an eligible online refund
-            from the same card. Customer return requests stay separate.
+            Review each customer cancellation, open its payment in Razorpay, and
+            verify the refund here afterward. Customer return requests stay separate.
           </p>
         </div>
         <div className="module-summary refund-request-summary">
@@ -8139,7 +8167,7 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
                 <p className="eyebrow">CANCELLATION QUEUE</p>
                 <h3>Cancellation and refund status</h3>
                 <span>
-                  COD cancellations need no refund. Paid online cancellations show their refund action here.
+                  COD cancellations need no refund. Paid online cancellations link to Razorpay for a manual refund.
                 </span>
               </div>
             </div>
@@ -8149,10 +8177,10 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
           </section>
           {pendingRefunds.length > 0 && (
             <div className="refund-request-notice">
-              <strong>Secure Razorpay refund</strong>
+              <strong>Manual Razorpay refund</strong>
               <span>
-                The saved original payment and cancellation amount are verified on
-                the server before Razorpay receives a refund request.
+                Razorpay issues the refund in its Dashboard. Enter its refund ID here to verify
+                the payment and amount. Fanzzy marks it complete when Razorpay reports it processed.
               </span>
             </div>
           )}
