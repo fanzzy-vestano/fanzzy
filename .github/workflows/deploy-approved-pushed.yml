@@ -1,5 +1,5 @@
 name: Deploy approved Fanzzy release
-run-name: Deploy Fanzzy c08ee92 (manual)
+run-name: Deploy Fanzzy refund verification 36f2c57 (manual)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_SHA: c08ee929823c092836d0d4bc9f01f0e0358c3890
+  RELEASE_SHA: 36f2c5712853047392fe9e9d2656359e2e2e3fb5
   GITHUB_PAGES: "true"
   WRANGLER_SEND_METRICS: "false"
   WRANGLER_WRITE_LOGS: "false"
@@ -49,15 +49,12 @@ jobs:
           git diff --exit-code -- app lib public worker package.json pnpm-lock.yaml pnpm-workspace.yaml
       - name: Check types, tests, lint and the production export
         run: |
-          if [ "$RELEASE_SHA" != "c08ee929823c092836d0d4bc9f01f0e0358c3890" ]; then
-            export NODE_OPTIONS="--require $GITHUB_WORKSPACE/scripts/live-readonly-network.cjs"
-          fi
           export FANZZY_PO_DB_TEST="0"
           pnpm typecheck
           # This release excludes the POS suite that executes SQL migrations.
-          NODE_OPTIONS="$NODE_OPTIONS --test-skip-pattern=^atomic.POS.migration.against.local.PostgreSQL$" pnpm test:unit
+          NODE_OPTIONS="--test-skip-pattern=^atomic.POS.migration.against.local.PostgreSQL$" pnpm test:unit
           pnpm lint
-          pnpm build:pages
+          NODE_OPTIONS="--require $GITHUB_WORKSPACE/scripts/live-readonly-network.cjs" pnpm build:pages
           pnpm test:rendered
       - name: Verify the code-only artifact and record the source
         run: |
