@@ -599,7 +599,7 @@ const getCustomerCancellationEligibility = (
     };
   return {
     eligible: true,
-    message: `Cancel available for ${formatCancellationTimeLeft(remaining)}.`,
+    message: `12-hour cancellation window · ${formatCancellationTimeLeft(remaining)} left.`,
   };
 };
 const normalizePhone = (value?: string) =>
