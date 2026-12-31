@@ -912,6 +912,17 @@ img { display: block; width: 100%; }
 }
 .customer-order-actions .customer-track-button:hover:not(:disabled) { background: #fffdf9; border-color: var(--wine); }
 .customer-return-selection { max-height: calc(100dvh - 28px); overflow-y: auto; }
+.customer-return-courier { background: #fffdf9; border: 1px solid var(--line); border-radius: 12px; display: grid; gap: 9px; margin-top: 14px; padding: 14px; }
+.customer-return-courier > strong { color: var(--wine); font-family: var(--sans); font-size: 13px; }
+.customer-return-courier > p { color: var(--muted); font-family: var(--sans); font-size: 11px; line-height: 1.5; margin: 0; }
+.customer-return-courier > label { color: var(--wine); display: grid; font-family: var(--mono); font-size: 9px; gap: 7px; letter-spacing: .04em; text-transform: uppercase; }
+.customer-return-courier textarea { background: var(--paper); border: 1px solid var(--line); border-radius: 8px; box-sizing: border-box; color: var(--ink); font-family: var(--sans); font-size: 12px; letter-spacing: 0; line-height: 1.5; padding: 10px; resize: none; text-transform: none; width: 100%; }
+.customer-return-courier > button { justify-self: start; min-height: 40px; padding: 8px 14px; }
+.customer-return-copy-message { color: #536b49; font-family: var(--sans); font-size: 11px; min-height: 1em; }
+.customer-return-courier form { display: grid; gap: 10px; min-width: 0; }
+.customer-return-courier form label { color: var(--wine); display: grid; font-family: var(--sans); font-size: 12px; gap: 5px; }
+.customer-return-courier form input, .customer-return-courier form select { background: var(--paper); border: 1px solid var(--line); border-radius: 8px; box-sizing: border-box; color: var(--ink); font: inherit; min-width: 0; padding: 10px; width: 100%; }
+.customer-return-courier form button { justify-self: start; }
 .customer-exchange-hint { color: var(--muted); font-family: var(--sans); font-size: 10px; letter-spacing: 0; line-height: 1.5; margin: -2px 0 2px; text-transform: none; }
 .customer-exchange-details { border-top: 1px solid var(--line); display: grid; gap: 14px; margin-top: 18px; padding-top: 18px; }
 .customer-exchange-details > label, .customer-exchange-replacement { color: var(--wine); display: grid; font-family: var(--mono); font-size: 9px; gap: 8px; letter-spacing: .065em; margin: 0; padding: 0; text-transform: uppercase; }
@@ -1016,6 +1027,14 @@ img { display: block; width: 100%; }
 .customer-return-submit:disabled { background: #e8ddd2; border-color: #d6c7b9; color: #9a8b80; cursor: not-allowed; opacity: .72; }
 .customer-cancel-submit:disabled { background: #e8ddd2; border-color: #d6c7b9; color: #9a8b80; cursor: not-allowed; opacity: .72; }
 .customer-cancel-confirmation { box-sizing: border-box; max-height: calc(100dvh - 48px); overflow-y: auto; overscroll-behavior: contain; }
+.customer-return-submitted { border-radius: 18px; max-width: 520px; }
+.customer-return-submitted-id { background: #f7eee7; border: 1px solid var(--line); border-radius: 9px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0; padding: 12px 14px; }
+.customer-return-submitted-id strong { color: var(--wine); overflow-wrap: anywhere; }
+.customer-return-submitted ol { color: var(--ink); display: grid; font-size: 13px; gap: 12px; line-height: 1.55; margin: 0 0 18px; padding-left: 22px; }
+.customer-return-submitted li { padding-left: 4px; }
+.customer-return-submitted li::marker { color: var(--wine); font-weight: 700; }
+.customer-return-submitted-note { color: var(--muted); font-size: 12px; line-height: 1.55; margin: 0 0 22px; }
+.customer-return-submitted > .module-primary { border-radius: 9px; min-height: 44px; padding: 10px 18px; }
 .customer-return-choice { align-items: stretch; display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr) 88px; }
 .customer-return-selection .confirmation-actions { align-items: stretch; display: grid; gap: 10px; grid-template-columns: minmax(112px, .72fr) minmax(0, 1.28fr); margin-top: 24px; }
 .customer-return-selection .confirmation-actions button { align-items: center; appearance: none; border-radius: 10px; cursor: pointer; display: inline-flex; font-family: var(--sans); font-size: 13px; font-weight: 650; justify-content: center; letter-spacing: .01em; line-height: 1.2; min-height: 48px; padding: 12px 14px; text-align: center; transition: background-color .16s ease, border-color .16s ease, box-shadow .16s ease, color .16s ease; }

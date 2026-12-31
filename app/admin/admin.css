@@ -38,3 +38,18 @@
 .admin-toast{z-index:50}
 
 .admin-delhivery-weight-form{align-items:start}.admin-delhivery-weight-form>label{padding-top:9px}.admin-delhivery-weight-form input,.admin-delhivery-weight-form select{box-sizing:border-box;max-width:100%;min-width:0}.admin-delhivery-location-field{display:grid;gap:8px;min-width:0}.admin-delhivery-pickup-address{color:var(--admin-muted);font-size:11px;line-height:1.5;margin:0;overflow-wrap:anywhere;white-space:normal}.admin-delhivery-refresh{background:none;border:0;color:var(--wine);cursor:pointer;font:inherit;font-size:11px;justify-self:start;padding:2px 0;text-align:left}.admin-delhivery-refresh:disabled{cursor:not-allowed;opacity:.65}@media(max-width:560px){.admin-delhivery-weight-form>label{padding-top:0}}
+
+.exchange-approval-form select{background:#fff;border:1px solid var(--admin-line);box-sizing:border-box;color:var(--admin-ink);font-family:var(--sans);font-size:12px;min-height:42px;padding:10px;width:100%}
+.exchange-approval-form .cod-refund-check{align-items:center;background:#f6f1eb;border:1px solid var(--admin-line);display:flex;gap:12px;padding:12px}.exchange-approval-form .cod-refund-check input{accent-color:var(--wine);flex:none;min-height:auto;width:auto}.exchange-approval-form .cod-refund-check span{color:var(--admin-ink);font-family:var(--sans);font-size:12px;letter-spacing:0;text-transform:none}
+.manual-cod-dashboard-link{align-items:center;display:inline-flex;justify-content:center;margin-top:18px;text-decoration:none}
+.manual-cod-destination{background:#f6f1eb;border:1px solid var(--admin-line);display:grid;gap:7px;padding:12px}
+.manual-cod-destination strong{color:var(--wine);font-size:12px}
+.manual-cod-destination p{color:var(--admin-ink);font-size:12px;margin:0;overflow-wrap:anywhere}
+.manual-cod-destination code{user-select:all}
+.manual-cod-copy-row{align-items:end;display:grid;gap:6px 10px;grid-template-columns:minmax(0,1fr) auto}
+.manual-cod-copy-row label{display:grid;gap:5px;min-width:0}
+.manual-cod-copy-row input{min-width:0}
+.manual-cod-copy-row button{min-height:42px;white-space:nowrap}
+.manual-cod-copy-row output{color:var(--admin-muted);font-size:11px;grid-column:1/-1;min-height:1em}
+@media(max-width:500px){.manual-cod-copy-row{grid-template-columns:1fr}.manual-cod-copy-row button{justify-self:start}}
+.cancelled-order-refund-form p{flex-basis:100%;margin:0;color:var(--admin-muted);font-size:12px;line-height:1.5}.cancelled-order-refund-form>a{align-items:center;display:inline-flex;justify-content:center;min-height:40px;text-decoration:none}.cancelled-order-refund-form>a:hover{color:#fff}@media(max-width:640px){.cancelled-order-refund-form>a{width:100%}}

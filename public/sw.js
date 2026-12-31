@@ -1,4 +1,5 @@
 const CACHE_NAME = "fanzzy-shell-v3";
+const LOCAL_PREVIEW = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(self.location.origin).hostname);
 const APP_SHELL = [
   "/",
   "/manifest.webmanifest",
@@ -39,18 +40,22 @@ const cacheResponse = async (request, response) => {
 };
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).catch(() => undefined));
+  if (!LOCAL_PREVIEW) event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).catch(() => undefined));
   self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))).catch(() => undefined)
+    caches.keys().then((keys) => Promise.all(keys.filter((key) => LOCAL_PREVIEW ? key.startsWith("fanzzy-shell-") : key !== CACHE_NAME).map((key) => caches.delete(key)))).catch(() => undefined)
   );
   self.clients.claim();
 });
 
 self.addEventListener("fetch", (event) => {
+  // Local development changes module URLs and public environment values. An
+  // installed storefront worker must never replay an older local app bundle.
+  // Browser storage containing local orders and sessions is left untouched.
+  if (LOCAL_PREVIEW) return;
   const request = event.request;
   const url = new URL(request.url);
   if (request.method !== "GET" || url.origin !== self.location.origin || url.pathname.startsWith("/api/")) return;

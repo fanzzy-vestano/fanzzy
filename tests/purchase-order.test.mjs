@@ -169,8 +169,8 @@ test("purchase order prints inside the current page without opening a tab", () =
 test("PostgreSQL receives multiple deliveries atomically, preserves WAC and rejects duplicates and invalid statuses", {
   skip: process.env.FANZZY_PO_DB_TEST !== "1",
 }, async () => {
-  const runtime = resolve(process.env.FANZZY_TEST_PG_RUNTIME || resolve(import.meta.dirname, "../../../../payment-audit-2026-10-19/db-test/node_modules"));
-  const { Client } = require(resolve(runtime, "pg/lib/index.js"));
+  const { loadLocalPostgresClient } = await import("../scripts/local-postgres-runtime.mjs");
+  const { Client } = await loadLocalPostgresClient();
   const directory = process.env.FANZZY_PO_TEST_DIRECTORY || "";
   const port = Number(process.env.FANZZY_PO_TEST_PORT);
   assert.match(directory, /^\.local-application-audit-po-\d+$/);

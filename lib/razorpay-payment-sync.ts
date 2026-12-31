@@ -77,7 +77,7 @@ import { syncVendorOrderForPaidOrder } from "./vendor-server";
 import { assertLocalTestServerSafety, isLocalTestEnvironment } from "./runtime-safety";
 import { assertCapturedPayment } from "./payment-policy";
 import { checkoutRpc, readTransactionalOrders, patchTransactionalOrders, createTransactionalOrder, captureTransactionalPayment } from "./transactional-checkout";
-import { recoverCapturedOrderBinding } from "./razorpay-provider";
+import { recoverCapturedOrderBinding, releaseUnpaidRazorpayInventory } from "./razorpay-provider";
 import { authorizeMobileQuote } from "./mobile-checkout-authority";
 import { checkoutRequestHash } from "./transactional-checkout";
 
@@ -553,5 +553,5 @@ export async function reserveOrderInventory(orderId: string, identity?: { id: st
 
 export async function releaseReservedOrderInventory(orderId: string, identity?: { id: string; phone: string }) {
   if (!identity) throw new Error("Customer authentication required.");
-  return checkoutRpc<StoredOrder>("release", orderId, identity.id);
+  return releaseUnpaidRazorpayInventory(orderId, identity.id);
 }

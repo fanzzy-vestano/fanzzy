@@ -8,6 +8,7 @@ const { PGlite } = require("@electric-sql/pglite");
 const migration = readFileSync(new URL("../supabase/migrations/20261021_atomic_pos_sales.sql", import.meta.url), "utf8");
 const physicalScannerMigration = readFileSync(new URL("../supabase/migrations/20261125_physical_scanner_pos_upi.sql", import.meta.url), "utf8");
 const splitPaymentMigration = readFileSync(new URL("../supabase/migrations/20261128_pos_split_cash_upi.sql", import.meta.url), "utf8");
+const legacyVariantMigration = readFileSync(new URL("../supabase/migrations/20261222_pos_legacy_variant_names.sql", import.meta.url), "utf8");
 const schema = readFileSync(new URL("../supabase/schema.sql", import.meta.url), "utf8").split("insert into public.products")[0];
 
 test("atomic POS migration against local PostgreSQL", async t => {
@@ -22,6 +23,7 @@ test("atomic POS migration against local PostgreSQL", async t => {
     await db.exec(migration);
     await db.exec(physicalScannerMigration);
     await db.exec(splitPaymentMigration);
+    await db.exec(legacyVariantMigration);
     await db.query("insert into public.products(sku,name,stock,price,status) values ('RING','Local ring',10,55,'Published'),('SIZE','Local size',5,20,'Published')");
     for (const [key, value] of Object.entries({ orders: [{ id: "#EXISTING", total: "₹1" }], product_variants: variants, product_size_stock: sizes, product_variant_type: {} })) {
       await db.query("insert into public.store_settings(key,value) values($1,$2)", [key, JSON.stringify(value)]);
@@ -119,6 +121,49 @@ test("atomic POS migration against local PostgreSQL", async t => {
       await assert.rejects(commit(bill(undefined, { total: "₹220", items: [item, item] })), /Not enough variant/);
       assert.equal(await stock("RING"), 10);
       assert.equal((await setting("product_variants")).RING[0].stock, 3);
+    });
+    await t.test("blank legacy variant names match the same ordinal labels displayed by POS", async () => {
+      const variants = [{ name: "", stock: 1, image: "/one.jpg" }, { name: "  ", stock: 3, image: "/two.jpg" }];
+      for (const [option, quantity, remaining] of [["Option 1", 1, [0, 3]], ["Option 2", 2, [1, 1]]]) {
+        await createFixture({ RING: variants });
+        const order = bill(undefined, { posPaymentMethod: "UPI", total: `₹${55 * quantity}`, items: [{ productId: "RING", variantName: option, quantity, price: "₹55" }] });
+        const result = await commit(order);
+        const saved = (await setting("product_variants")).RING;
+        assert.deepEqual(saved.map(variant => variant.stock), remaining);
+        assert.deepEqual(saved.map(variant => ({ name: variant.name, image: variant.image })), variants.map(variant => ({ name: variant.name, image: variant.image })));
+        assert.equal(result.order.items[0].variantName, option);
+        assert.equal(result.order.paymentStatus, "paid");
+        assert.equal(await stock("RING"), 10 - quantity);
+        assert.equal((await commit(order)).replayed, true);
+        assert.equal(await stock("RING"), 10 - quantity);
+      }
+    });
+    await t.test("ordinal labels never substitute for a named variant or a removed option", async () => {
+      for (const option of ["Option 1", "Option 3"]) {
+        await createFixture({ RING: [{ name: "Gold", stock: 1 }, { name: "", stock: 3 }] });
+        await assert.rejects(commit(bill(undefined, { total: "₹55", items: [{ productId: "RING", variantName: option, quantity: 1, price: "₹55" }] })), /Selected variant no longer exists/);
+        assert.equal(await stock("RING"), 10);
+        assert.equal((await setting("orders")).length, 1);
+        assert.equal((await db.query("select count(*)::integer n from public.pos_sale_commits")).rows[0].n, 0);
+      }
+    });
+    await t.test("legacy options retain stock limits and duplicate-line rollback", async () => {
+      for (const quantities of [[2], [1, 1]]) {
+        await createFixture({ RING: [{ name: "", stock: 1 }, { name: "", stock: 3 }] });
+        const items = quantities.map(quantity => ({ productId: "RING", variantName: "Option 1", quantity, price: "₹55" }));
+        await assert.rejects(commit(bill(undefined, { total: "₹110", items })), /Not enough variant stock/);
+        assert.equal(await stock("RING"), 10);
+        assert.equal((await setting("product_variants")).RING[0].stock, 1);
+        assert.equal((await setting("orders")).length, 1);
+      }
+    });
+    await t.test("blank size labels fall back to saved names and the upgrade is safe to reapply", async () => {
+      await createFixture({ SIZE: [{ name: "M", size: "", stock: 3 }] }, { SIZE: { M: 3 } });
+      await db.exec(legacyVariantMigration);
+      await commit(bill(undefined, { total: "₹40", items: [{ productId: "SIZE", size: "M", quantity: 2, price: "₹20" }] }));
+      assert.equal((await setting("product_variants")).SIZE[0].stock, 1);
+      assert.equal((await setting("product_size_stock")).SIZE.M, 1);
+      assert.equal(await stock("SIZE"), 3);
     });
     await t.test("invalid totals are rejected without writes", async () => {
       for (const order of [bill(undefined, { total: "₹1" }), bill(undefined, { couponDiscount: -1 })]) {

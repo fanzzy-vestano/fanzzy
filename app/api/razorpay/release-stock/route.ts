@@ -1,5 +1,6 @@
 import { releaseReservedOrderInventory } from "../../../../lib/razorpay-payment-sync";
 import { getCustomerSession } from "../../../../lib/customer-sms-auth";
+import { CheckoutError } from "../../../../lib/transactional-checkout";
 
 const json = (body: Record<string, unknown>, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -19,8 +20,11 @@ export async function POST(request: Request) {
 
   try {
     const order = await releaseReservedOrderInventory(orderId, identity);
-    return json({ released: order.inventoryReleased === true });
+    return json({ released: order.inventoryReleased === true, ...(order.paymentStatus === "paid" ? {
+      order: { id: order.id, paymentStatus: order.paymentStatus, razorpayOrderId: order.razorpayOrderId,
+        razorpayPaymentId: order.razorpayPaymentId, inventoryAdjusted: order.inventoryAdjusted },
+    } : {}) });
   } catch (error) {
-    return json({ error: error instanceof Error ? error.message : "Could not release reserved stock" }, 502);
+    return json({ error: error instanceof Error ? error.message : "Could not release reserved stock" }, error instanceof CheckoutError ? error.status : 502);
   }
 }

@@ -6,9 +6,20 @@
   width: 84px;
 }
 
-.site-header .brand-logo {
-  transform: scale(1.4);
-  transform-origin: center;
+/* Replacement logo images inherit the same responsive header dimensions. */
+.site-header {
+  --header-logo-size: 96px;
+}
+
+.site-header .wordmark .brand-logo {
+  flex: 0 0 var(--header-logo-size);
+  height: var(--header-logo-size);
+  margin-inline: -6px;
+  max-width: var(--header-logo-size);
+  object-fit: cover;
+  object-position: center;
+  transform: none;
+  width: var(--header-logo-size);
 }
 
 /* Keep the search footprint fixed when its clear button appears. */
@@ -123,9 +134,19 @@
     width: 68px;
   }
 
+  .site-header {
+    --header-logo-size: 72px;
+  }
+
   .footer-brand .brand-logo {
     height: 100px;
     width: 100px;
+  }
+}
+
+@media (max-width: 380px) {
+  .site-header {
+    --header-logo-size: 60px;
   }
 }
 

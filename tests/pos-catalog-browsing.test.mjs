@@ -4,6 +4,9 @@ import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { localPreviewImageSource } from '../lib/local-preview-image.ts';
+
+const displayImage = source => localPreviewImageSource(source, { environment: 'local-test', databaseUrl: 'http://localhost:3038/local-db' });
 
 // Exercise the real POS filtering and JSX without mounting services or effects.
 const source = await readFile(new URL('../app/admin/page.tsx', import.meta.url), 'utf8');
@@ -24,11 +27,11 @@ assert.ok(categories && results);
 const compiled = ts.transpileModule(`${declarations.join('\n')}\nreturn { categories: (${categories}), results: (${results}), handleImageError: handlePosProductImageError };`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None, jsx: ts.JsxEmit.React },
 }).outputText;
-const render = new Function('React', 'useMemo', 'products', 'posCategoryFilter', 'productSearch', 'inputValue', 'variantOptions', 'productAvailableStock', 'hasPosSalePrice', 'baseSelection', 'addProduct', 'setPosCategoryFilter', 'loading', 'cartLines', compiled);
+const render = new Function('React', 'localPreviewImageSource', 'useMemo', 'products', 'posCategoryFilter', 'productSearch', 'inputValue', 'variantOptions', 'productAvailableStock', 'hasPosSalePrice', 'baseSelection', 'addProduct', 'setPosCategoryFilter', 'loading', 'cartLines', compiled);
 const products = Array.from({ length: 35 }, (_, i) => ({ name: `QA Anklet ${i}`, sku: `QA-ANK-${i}`, barcode: `900${i}`, category: 'Anklet', stock: i ? 2 : 0, status: 'Published', price: i === 1 ? '₹0' : '₹150' }));
 products.push(...Array.from({ length: 12 }, (_, i) => ({ name: `QA Other ${i}`, sku: `QA-OTHER-${i}`, barcode: `800${i}`, category: `Category ${i}`, stock: 2, status: 'Published', price: '₹200' })));
-function screen(category = 'Anklet', query = '', cartLines = []) {
-  const result = render(React, fn => fn(), products, category, query, query,
+function screen(category = 'Anklet', query = '', cartLines = [], catalogue = products) {
+  const result = render(React, displayImage, fn => fn(), catalogue, category, query, query,
     () => [], p => p.stock, p => Number(p.price.replace('₹', '')) > 0, p => p,
     () => { throw new Error('Read test must not add a product'); }, () => {}, false, cartLines);
   return { categories: renderToStaticMarkup(result.categories), results: renderToStaticMarkup(result.results), handleImageError: result.handleImageError };
@@ -75,6 +78,15 @@ test('initial All view shows image cards with stock, SKU, category and saved pri
   assert.match(html, /QA-ANK-34/);
   assert.match(html, /Anklet/);
   assert.match(html, /₹150/);
+});
+
+test('POS cards display existing local uploads on the current browser origin without changing saved image URLs', () => {
+  const path = '/local-db/storage/v1/object/public/fanzzy-assets/products/fixture.jpg';
+  const product = { ...products[2], image: 'http://127.0.0.1:3038' + path };
+  const before = structuredClone(product);
+  const html = screen('All', '', [], [product]).results;
+  assert.ok(html.includes(`src="${path}"`));
+  assert.deepEqual(product, before);
 });
 
 

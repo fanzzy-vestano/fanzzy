@@ -19,7 +19,7 @@ env.FANZZY_LOCAL_DATABASE_PORT = '54341';
 configureLocalPreviewUrls(env, '3010', false);
 const database = await startLocalDatabase(env);
 const isolatedEnv = mkdtempSync(join(tmpdir(), 'fanzzy-admin-preview-'));
-const app = spawn(process.execPath, buildVinextDevArgs(['--port', '3010', '--strictPort'], isolatedEnv), { env, stdio: 'inherit', windowsHide: true });
+const app = spawn(process.execPath, buildVinextDevArgs(['--hostname', '127.0.0.1', '--port', '3010', '--strictPort'], isolatedEnv), { env, stdio: 'inherit', windowsHide: true });
 let stopping = false;
 async function stop(code) {
   if (stopping) return;

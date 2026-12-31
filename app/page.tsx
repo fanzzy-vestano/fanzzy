@@ -1,4 +1,5 @@
 "use client";
+import { localPreviewImageSource } from "../lib/local-preview-image";
 import { browserLocalStorage, browserSessionStorage } from "../lib/browser-storage";
 
 
@@ -49,6 +50,8 @@ import {
   uploadStoreImage,
 } from "../lib/supabase/catalog";
 import { isGenericLuxuryCategoryName } from "../lib/catalog-categories";
+import { getOnlineReturnEligibility } from "../lib/return-policy";
+import { recordReturnDispatch, returnDispatchDates, type ReturnJourney } from "../lib/return-journey";
 import { storefrontImageProps } from "../lib/storefront-images";
 import { offlineCategoryImage } from "../lib/offline-category-image";
 import {
@@ -271,6 +274,7 @@ type RefundRequest = {
   requestedItems?: RequestedReturnItem[];
   exchangeDetails?: ExchangeRequestDetails;
   exchangeShipment?: ExchangeShipment;
+  returnJourney?: ReturnJourney;
 };
 type MarketingRecord = {
   kind: "Campaign" | "Coupon" | "Newsletter";
@@ -307,6 +311,7 @@ type CustomerOrder = {
   userEmail?: string;
   date: string;
   createdAt?: string;
+  deliveredAt?: string;
   status: OrderStatus;
   total: string;
   customerName: string;
@@ -1230,6 +1235,37 @@ const getBogoOfferLabel = (campaign: MarketingRecord | null) => {
 };
 const checkoutAfterAuthKey = "fanzzy-checkout-after-auth";
 const ordersAfterAuthKey = "fanzzy-orders-after-auth";
+const returnCourierAddress = "7th Floor, Tower 2, HiLITE Business Park, Kozhikode, 673014";
+
+function ReturnCourierAddress({ approved = false }: { approved?: boolean }) {
+  const addressField = useRef<HTMLTextAreaElement>(null);
+  const [copyMessage, setCopyMessage] = useState("");
+
+  const copyAddress = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(returnCourierAddress);
+      setCopyMessage("Address copied.");
+    } catch {
+      addressField.current?.select();
+      setCopyMessage("Select and copy the highlighted address.");
+    }
+  };
+
+  return (
+    <section className="customer-return-courier" aria-label="Return courier address">
+      <strong>Return courier address</strong>
+      <p>{approved ? "Your return is approved. Courier the item to this address and keep your tracking receipt." : "After your return is approved, courier the item to this address. Please wait for approval before sending it."}</p>
+      <label>
+        Address to copy
+        <textarea ref={addressField} value={returnCourierAddress} readOnly rows={3} />
+      </label>
+      <button className="module-secondary" type="button" onClick={() => void copyAddress()}>Copy address</button>
+      <output className="customer-return-copy-message" role="status">{copyMessage}</output>
+    </section>
+  );
+}
+
 const cartStorageKey = (userId: string) => `fanzzy-cart:${userId}`;
 const cartVariantsStorageKey = (userId: string) =>
   `fanzzy-cart-variants:${userId}`;
@@ -1465,7 +1501,7 @@ const ProductCard = memo(
               className={`product-image product-image-zoom primary-image ${isOutOfStock ? "stock-out-image" : ""}`}
               loading="lazy"
               decoding="async"
-              src={product.image || undefined}
+              src={localPreviewImageSource(product.image || undefined)}
               alt={product.name}
               style={imageAdjustmentStyle(product.imageAdjustments)}
               onKeyDown={(event) => {
@@ -1480,7 +1516,7 @@ const ProductCard = memo(
               loading="lazy"
               decoding="async"
               fetchPriority="low"
-              src={product.hoverImage || undefined}
+              src={localPreviewImageSource(product.hoverImage || undefined)}
               alt=""
               aria-hidden="true"
             />
@@ -1589,7 +1625,7 @@ const ProductCard = memo(
                   decoding="async"
                   fetchPriority="low"
                   key={`${product.id}-${variant.name}`}
-                  src={variant.image || product.image}
+                  src={localPreviewImageSource(variant.image || product.image)}
                   alt={variant.name}
                   style={imageAdjustmentStyle(variant.adjustments)}
                 />
@@ -1679,8 +1715,18 @@ export default function Home() {
   const [refundSubmittingId, setRefundSubmittingId] = useState<string | null>(
     null,
   );
+  const [returnTrackingDrafts, setReturnTrackingDrafts] = useState<Record<string, {
+    courierName: string; trackingNumber: string; dispatchedOn: string;
+  }>>({});
+  const [returnPayoutDrafts, setReturnPayoutDrafts] = useState<Record<string, {
+    method: "UPI" | "Bank"; upiId: string; holderName: string; accountNumber: string; ifsc: string;
+  }>>({});
+  const [returnPayoutStatuses, setReturnPayoutStatuses] = useState<Record<string, { maskedDestination: string; status: string } | null>>({});
+  const returnPayoutChecked = useRef(new Set<string>());
   const [returnSelectionOrder, setReturnSelectionOrder] =
     useState<CustomerOrder | null>(null);
+  const [submittedReturnRequest, setSubmittedReturnRequest] =
+    useState<RefundRequest | null>(null);
   const [returnRequestType, setReturnRequestType] =
     useState<ReturnRequestKind>("Return");
   const [returnItemQuantities, setReturnItemQuantities] = useState<
@@ -2742,6 +2788,11 @@ export default function Home() {
                     ),
                 )
               : undefined,
+            returnJourney: request.returnJourney &&
+              typeof request.returnJourney.returnId === "string" &&
+              typeof request.returnJourney.approvedAt === "string" &&
+              typeof request.returnJourney.dispatchDeadline === "string"
+              ? request.returnJourney : undefined,
             exchangeDetails: parseExchangeRequestDetails(request.exchangeDetails),
             exchangeShipment: parseExchangeShipment(request.exchangeShipment),
           }))
@@ -2783,6 +2834,25 @@ export default function Home() {
       window.removeEventListener("storage", refreshRefundRequests);
     };
   }, []);
+
+  useEffect(() => {
+    if (!authUser) return;
+    for (const request of refundRequests) {
+      if (request.userId !== authUser.id || request.requestType !== "Return" ||
+          request.status !== "Approved" || !request.returnJourney?.trackingNumber ||
+          orders.find((order) => order.id === request.orderId)?.paymentMethod !== "cod") continue;
+      const key = `${authUser.id}:${request.id}`;
+      if (returnPayoutChecked.current.has(key)) continue;
+      returnPayoutChecked.current.add(key);
+      void customerApiFetch(`/returns/cod-payout-details?requestId=${encodeURIComponent(request.id)}`)
+        .then(async (response) => {
+          if (!response.ok) throw new Error("Payout status unavailable.");
+          const result = await response.json() as { destination: { maskedDestination: string; status: string } | null };
+          setReturnPayoutStatuses((current) => ({ ...current, [key]: result.destination }));
+        })
+        .catch(() => { returnPayoutChecked.current.delete(key); });
+    }
+  }, [authUser, refundRequests, orders]);
 
   useEffect(() => {
     let active = true;
@@ -4986,6 +5056,90 @@ export default function Home() {
       (request) =>
         request.orderId === orderId && request.userId === authUser?.id,
     );
+  const saveReturnTracking = async (request: RefundRequest) => {
+    if (!authUser || request.userId !== authUser.id || request.status !== "Approved" || !request.returnJourney) return;
+    setRefundSubmittingId(request.orderId);
+    try {
+      const draft = returnTrackingDrafts[request.id];
+      if (!draft) throw new Error("Enter your courier and tracking details.");
+      const remote = await fetchStoreSetting("refundRequests");
+      if (remote.error) throw new Error("Return request could not be loaded.");
+      const current = JSON.parse(remote.value || "[]") as RefundRequest[];
+      const saved = current.find((item) => item.id === request.id && item.userId === authUser.id && item.orderId === request.orderId);
+      if (!saved?.returnJourney || saved.status !== "Approved") throw new Error("This return is no longer awaiting courier details.");
+      const journey = recordReturnDispatch(saved.returnJourney, draft.courierName, draft.trackingNumber, draft.dispatchedOn);
+      const order = orders.find((item) => item.id === request.orderId);
+      let payoutDestination: { maskedDestination: string } | null = null;
+      if (order?.paymentMethod === "cod") {
+        const payout = returnPayoutDrafts[request.id];
+        if (!payout) throw new Error("Choose where to receive your COD refund.");
+        const response = await customerApiFetch("/returns/cod-payout-details", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ requestId: request.id, ...payout }),
+        });
+        if (!response.ok) {
+          const result = await response.json() as { error?: string };
+          throw new Error(result.error || "Payout details could not be saved.");
+        }
+        payoutDestination = await response.json() as { maskedDestination: string };
+      }
+      const next = current.map((item) => item.id === request.id ? { ...item, returnJourney: journey } : item);
+      const error = await saveStoreSetting("refundRequests", JSON.stringify(next));
+      if (error) throw new Error("Tracking details could not be saved.");
+      setRefundRequests(next);
+      if (payoutDestination && authUser) setReturnPayoutStatuses((current) => ({ ...current,
+        [`${authUser.id}:${request.id}`]: { maskedDestination: payoutDestination.maskedDestination, status: "Awaiting payout" } }));
+      window.dispatchEvent(new Event("fanzzy-refund-requests-updated"));
+      if (order?.paymentMethod === "cod") setReturnPayoutDrafts((current) => {
+        const nextDrafts = { ...current }; delete nextDrafts[request.id]; return nextDrafts;
+      });
+      announce(`Tracking submitted for ${journey.returnId}`);
+    } catch (error) {
+      announce(error instanceof Error ? error.message : "Tracking details could not be submitted.");
+    } finally {
+      setRefundSubmittingId(null);
+    }
+  };
+  const saveReturnPayoutDestination = async (request: RefundRequest) => {
+    if (!authUser || request.userId !== authUser.id) return;
+    setRefundSubmittingId(request.orderId);
+    try {
+      const payout = returnPayoutDrafts[request.id];
+      if (!payout) throw new Error("Choose where to receive your COD refund.");
+      const response = await customerApiFetch("/returns/cod-payout-details", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ requestId: request.id, ...payout }),
+      });
+      const result = await response.json() as { maskedDestination?: string; error?: string };
+      if (!response.ok || !result.maskedDestination) throw new Error(result.error || "Payout details could not be saved.");
+      setReturnPayoutStatuses((current) => ({ ...current,
+        [`${authUser.id}:${request.id}`]: { maskedDestination: result.maskedDestination!, status: "Awaiting payout" } }));
+      setReturnPayoutDrafts((current) => { const next = { ...current }; delete next[request.id]; return next; });
+      announce("Refund destination saved for this return.");
+    } catch (error) {
+      announce(error instanceof Error ? error.message : "Payout details could not be saved.");
+    } finally {
+      setRefundSubmittingId(null);
+    }
+  };
+  const codPayoutFields = (requestId: string) => {
+    const draft = returnPayoutDrafts[requestId];
+    const update = (patch: Partial<NonNullable<typeof draft>>) => setReturnPayoutDrafts((current) => ({
+      ...current, [requestId]: { ...(current[requestId] ?? { method: "UPI", upiId: "", holderName: "", accountNumber: "", ifsc: "" }), ...patch },
+    }));
+    return <>
+      <p>Where should we send your COD refund after the returned item passes inspection?</p>
+      <label>Refund destination<select value={draft?.method || "UPI"} onChange={(event) => update({ method: event.target.value as "UPI" | "Bank" })}><option value="UPI">UPI ID</option><option value="Bank">Bank account</option></select></label>
+      {(draft?.method || "UPI") === "UPI"
+        ? <label>UPI ID<input required autoComplete="off" maxLength={165} placeholder="name@bank" value={draft?.upiId || ""} onChange={(event) => update({ upiId: event.target.value })} /></label>
+        : <>
+            <label>Account holder name<input required autoComplete="off" maxLength={80} value={draft?.holderName || ""} onChange={(event) => update({ holderName: event.target.value })} /></label>
+            <label>Account number<input required autoComplete="off" inputMode="numeric" maxLength={24} value={draft?.accountNumber || ""} onChange={(event) => update({ accountNumber: event.target.value })} /></label>
+            <label>IFSC<input required autoComplete="off" maxLength={11} value={draft?.ifsc || ""} onChange={(event) => update({ ifsc: event.target.value })} /></label>
+          </>}
+      <small>These details are saved privately for the refund. They will not appear in your public return record.</small>
+    </>;
+  };
   const requestRefund = async (
     order: CustomerOrder,
     requestedItems: RequestedReturnItem[] = [],
@@ -4993,6 +5147,8 @@ export default function Home() {
   ) => {
     if (!authUser || order.status !== "Delivered")
       return announce(`${requestType} requests are available after delivery.`);
+    const eligibility = getOnlineReturnEligibility(order);
+    if (!eligibility.eligible) return announce(eligibility.message);
     const returnChoices = onlineRefundChoices(order);
     const selectedItemIds = new Set<string>();
     const validRequestedItems: RequestedReturnItem[] = [];
@@ -5134,6 +5290,7 @@ export default function Home() {
       );
       setRefundRequests(nextRequests);
       setReturnSelectionOrder(null);
+      if (requestType === "Return") setSubmittedReturnRequest(nextRequest);
       setReturnRequestType("Return");
       setReturnItemQuantities({});
       resetExchangeRequestDetails();
@@ -5155,6 +5312,8 @@ export default function Home() {
     }
   };
   const openReturnRequest = (order: CustomerOrder, requestType: ReturnRequestKind) => {
+    const eligibility = getOnlineReturnEligibility(order);
+    if (!eligibility.eligible) return announce(eligibility.message);
     setReturnItemQuantities({});
     setReturnRequestType(requestType);
     resetExchangeRequestDetails();
@@ -5224,7 +5383,7 @@ export default function Home() {
       window.dispatchEvent(new Event("fanzzy-products-updated"));
       announce(
         cancelledOrder.refundStatus === "Pending"
-          ? `${cancelledOrder.id} cancelled. Your refund is being processed.`
+          ? `${cancelledOrder.id} cancelled. Your refund is pending.`
           : `${cancelledOrder.id} cancelled successfully.`,
       );
     } catch (error) {
@@ -5461,21 +5620,32 @@ export default function Home() {
     setIsPaying(true);
     let stockReserved = false;
     let reservedPendingOrder = pendingOrder;
-    const releaseCheckoutStock = async () => {
-      if (!stockReserved) return;
-      // Flip the local guard first so a dismiss callback and a verification
-      // failure cannot release the same reservation twice.
-      stockReserved = false;
-      try {
-        await customerAuthorizedFetch(razorpayApiUrl("release-stock"), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ fanzzyOrderId: orderId }),
-        });
-      } catch {
-        // The server-side payment sync also releases abandoned reservations
-        // after their timeout, so a temporary network error is recoverable.
-      }
+    let releaseTask: Promise<void> | undefined;
+    const releaseCheckoutStock = (): Promise<void> => {
+      if (releaseTask) return releaseTask;
+      if (!stockReserved) return Promise.resolve();
+      releaseTask = (async () => {
+        try {
+          const response = await customerAuthorizedFetch(razorpayApiUrl("release-stock"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ fanzzyOrderId: orderId }),
+          });
+          const result = await readRazorpayResponse<{ released?: boolean; order?: Partial<CustomerOrder>; error?: string }>(response);
+          if (!response.ok || (!result.released && result.order?.paymentStatus !== "paid")) {
+            throw new Error(result.error || "Payment status could not be confirmed. Stock remains held; check My orders before retrying.");
+          }
+          stockReserved = false;
+          if (result.order?.paymentStatus === "paid") {
+            await persistConfirmedOrder({ ...reservedPendingOrder, ...result.order });
+          }
+        } catch (error) {
+          announce(error instanceof Error ? error.message : "Stock could not be released. Check My orders before retrying.");
+        } finally {
+          releaseTask = undefined;
+        }
+      })();
+      return releaseTask;
     };
     try {
       // Save before opening Razorpay so a completed payment can always be matched
@@ -5580,13 +5750,13 @@ export default function Home() {
         description: `Fanzzy order ${orderId}`,
         order_id: razorpayOrder.id,
         prefill: {
-          name,
+          name: process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test" && process.env.NEXT_PUBLIC_FANZZY_LOCAL_RAZORPAY_TEST === "1" ? "Fanzzy local test customer" : name,
           contact: razorpayContact,
           ...(checkoutForm.email.trim()
-            ? { email: checkoutForm.email.trim() }
+            ? { email: process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test" && process.env.NEXT_PUBLIC_FANZZY_LOCAL_RAZORPAY_TEST === "1" ? "customer@example.com" : checkoutForm.email.trim() }
             : {}),
         },
-        notes: { address: orderAddress, fanzzy_order_id: orderId },
+        notes: { address: process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test" && process.env.NEXT_PUBLIC_FANZZY_LOCAL_RAZORPAY_TEST === "1" ? "Local test sandbox" : orderAddress, fanzzy_order_id: orderId },
         theme: { color: "#4b1c2b" },
         handler: (payment) => {
           void (async () => {
@@ -5636,8 +5806,10 @@ export default function Home() {
         },
         modal: {
           ondismiss: () => {
-            void releaseCheckoutStock();
-            setIsPaying(false);
+            void (async () => {
+              await releaseCheckoutStock();
+              setIsPaying(false);
+            })();
           },
         },
       });
@@ -5883,7 +6055,7 @@ export default function Home() {
     if (/ship|deliver/.test(query))
       return "We offer complimentary shipping above ₹999. Your order updates are shared using the WhatsApp number entered at checkout.";
     if (/return|exchange/.test(query))
-      return "Returns are accepted within 7 days for eligible unworn pieces. Keep the packaging safe and contact us if you need help with a return.";
+      return "Request a return within 4 calendar days of delivery for eligible unworn pieces. After approval, dispatch the parcel within 7 days. Keep the packaging and tracking receipt safe.";
     if (/care|clean|maintain/.test(query))
       return "Keep jewellery away from perfume, water, and sprays. Store each piece separately in a soft pouch and gently wipe it after wear.";
     if (/gift|present|birthday|anniversary/.test(query))
@@ -6399,7 +6571,7 @@ export default function Home() {
                 >
                   <span className="vendor-strip-logo">
                     {image ? (
-                      <img loading="lazy" decoding="async" src={image} alt="" />
+                      <img loading="lazy" decoding="async" src={localPreviewImageSource(image)} alt="" />
                     ) : (
                       <strong>
                         {vendor.businessName.trim().charAt(0).toUpperCase()}
@@ -7068,8 +7240,8 @@ export default function Home() {
             </div>
             <div className="terms-content">
               <p>
-                Customers may request a return for eligible products within the
-                return period mentioned on our website.
+                Customers may request a return for eligible products within 4
+                calendar days of delivery.
               </p>
               <p>
                 Once a return request is approved, the{" "}
@@ -7314,7 +7486,7 @@ export default function Home() {
                         openQuickProduct(product);
                       }}
                     >
-                      <img src={product.image} alt="" />
+                      <img src={localPreviewImageSource(product.image)} alt="" />
                       <span>
                         <strong>{product.name}</strong>
                         <small>
@@ -7454,7 +7626,7 @@ export default function Home() {
                           setSavedOpen(false);
                         }}
                       >
-                        <img src={product.image} alt="" />
+                        <img src={localPreviewImageSource(product.image)} alt="" />
                         <span>
                           <strong>{product.name}</strong>
                           <small>
@@ -7723,7 +7895,7 @@ export default function Home() {
                               aria-label={`View ${orderedProductName} details`}
                             >
                               {displayImage ? (
-                                <img src={displayImage} alt="" />
+                                <img src={localPreviewImageSource(displayImage)} alt="" />
                               ) : (
                                 <span
                                   className="order-product-placeholder"
@@ -7826,6 +7998,7 @@ export default function Home() {
                     {order.status === "Delivered" && (
                       <div className="customer-refund-action">
                         {refundRequest ? (
+                          <>
                           <div
                             className={`customer-return-request-status ${refundRequest.requestType === "Exchange" ? "is-exchange" : "is-return"}`}
                             role="status"
@@ -7848,6 +8021,7 @@ export default function Home() {
                             <small>
                               {refundRequest.requestType === "Exchange"
                                 ? [
+                                    refundRequest.returnJourney?.returnId ? `Return ID ${refundRequest.returnJourney.returnId}` : undefined,
                                     refundRequest.exchangeDetails?.reason,
                                     refundRequest.exchangeDetails?.replacement?.size
                                       ? `Preferred size: ${refundRequest.exchangeDetails.replacement.size}`
@@ -7860,27 +8034,70 @@ export default function Home() {
                                   ]
                                     .filter(Boolean)
                                     .join(" · ") || "We’ll review your exchange request shortly."
-                                : `Request ID ${refundRequest.id}`}
+                                : refundRequest.returnJourney?.inspectionResult === "rejected"
+                                  ? `Return ID ${refundRequest.returnJourney.returnId} · Warehouse inspection failed. Contact support.`
+                                  : `Request ID ${refundRequest.id}`}
                             </small>
                           </div>
+                          {refundRequest.requestType === "Return" && (refundRequest.status === "Requested" || refundRequest.status === "Approved") && (
+                            <ReturnCourierAddress approved={refundRequest.status === "Approved"} />
+                          )}
+                          {refundRequest.requestType === "Return" && refundRequest.status === "Approved" && refundRequest.returnJourney && (
+                            <section className="customer-return-courier" aria-label="Return shipment details">
+                              <strong>Return ID {refundRequest.returnJourney.returnId}</strong>
+                              <p>Send the parcel within 7 days of approval, by {new Date(refundRequest.returnJourney.dispatchDeadline).toLocaleDateString("en-IN")}. Keep the courier receipt.</p>
+                              {refundRequest.returnJourney.trackingNumber ? (
+                                <>
+                                  <p>Courier: {refundRequest.returnJourney.courierName} · Tracking: {refundRequest.returnJourney.trackingNumber} · Dispatched: {refundRequest.returnJourney.dispatchedOn}. {refundRequest.returnJourney.inspectionResult === "accepted" ? "Warehouse inspection passed." : refundRequest.returnJourney.receivedAt ? "Received at warehouse; inspection pending." : refundRequest.returnJourney.shipmentVerifiedAt ? "Shipment verified; awaiting warehouse receipt." : "Awaiting shipment verification."}</p>
+                                  {order.paymentMethod === "cod" && (returnPayoutStatuses[`${authUser?.id}:${refundRequest.id}`] === undefined
+                                    ? <p>Checking COD refund destination…</p>
+                                    : returnPayoutStatuses[`${authUser?.id}:${refundRequest.id}`]
+                                      ? <p>COD refund destination: {returnPayoutStatuses[`${authUser?.id}:${refundRequest.id}`]?.maskedDestination}</p>
+                                      : <form onSubmit={(event) => { event.preventDefault(); void saveReturnPayoutDestination(refundRequest); }}>
+                                          {codPayoutFields(refundRequest.id)}
+                                          <button className="module-primary" type="submit" disabled={refundSubmittingId === order.id}>Save refund destination</button>
+                                        </form>)}
+                                </>
+                              ) : (
+                                <form onSubmit={(event) => { event.preventDefault(); void saveReturnTracking(refundRequest); }}>
+                                  <label>Courier name<input required maxLength={100} value={returnTrackingDrafts[refundRequest.id]?.courierName || ""} onChange={(event) => setReturnTrackingDrafts((current) => ({ ...current, [refundRequest.id]: { courierName: event.target.value, trackingNumber: current[refundRequest.id]?.trackingNumber || "", dispatchedOn: current[refundRequest.id]?.dispatchedOn || "" } }))} /></label>
+                                  <label>Tracking number<input required maxLength={120} value={returnTrackingDrafts[refundRequest.id]?.trackingNumber || ""} onChange={(event) => setReturnTrackingDrafts((current) => ({ ...current, [refundRequest.id]: { courierName: current[refundRequest.id]?.courierName || "", trackingNumber: event.target.value, dispatchedOn: current[refundRequest.id]?.dispatchedOn || "" } }))} /></label>
+                                  <label>Dispatch date
+                                    <select required value={returnTrackingDrafts[refundRequest.id]?.dispatchedOn || ""} onChange={(event) => setReturnTrackingDrafts((current) => ({ ...current, [refundRequest.id]: { courierName: current[refundRequest.id]?.courierName || "", trackingNumber: current[refundRequest.id]?.trackingNumber || "", dispatchedOn: event.target.value } }))}>
+                                      <option value="">Select dispatch date</option>
+                                      {returnDispatchDates(refundRequest.returnJourney).map((day) => (
+                                        <option key={day} value={day}>{new Date(`${day}T00:00:00Z`).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" })}</option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                  {order.paymentMethod === "cod" && <>
+                                    <p>Where should we send your COD refund after the returned item passes inspection?</p>
+                                    <label>Refund destination<select value={returnPayoutDrafts[refundRequest.id]?.method || "UPI"} onChange={(event) => setReturnPayoutDrafts((current) => ({ ...current, [refundRequest.id]: { method: event.target.value as "UPI" | "Bank", upiId: current[refundRequest.id]?.upiId || "", holderName: current[refundRequest.id]?.holderName || "", accountNumber: current[refundRequest.id]?.accountNumber || "", ifsc: current[refundRequest.id]?.ifsc || "" } }))}><option value="UPI">UPI ID</option><option value="Bank">Bank account</option></select></label>
+                                    {(returnPayoutDrafts[refundRequest.id]?.method || "UPI") === "UPI"
+                                      ? <label>UPI ID<input required autoComplete="off" maxLength={165} placeholder="name@bank" value={returnPayoutDrafts[refundRequest.id]?.upiId || ""} onChange={(event) => setReturnPayoutDrafts((current) => ({ ...current, [refundRequest.id]: { method: "UPI", upiId: event.target.value, holderName: current[refundRequest.id]?.holderName || "", accountNumber: current[refundRequest.id]?.accountNumber || "", ifsc: current[refundRequest.id]?.ifsc || "" } }))} /></label>
+                                      : <>
+                                        <label>Account holder name<input required autoComplete="off" maxLength={80} value={returnPayoutDrafts[refundRequest.id]?.holderName || ""} onChange={(event) => setReturnPayoutDrafts((current) => ({ ...current, [refundRequest.id]: { method: "Bank", upiId: current[refundRequest.id]?.upiId || "", holderName: event.target.value, accountNumber: current[refundRequest.id]?.accountNumber || "", ifsc: current[refundRequest.id]?.ifsc || "" } }))} /></label>
+                                        <label>Account number<input required autoComplete="off" inputMode="numeric" maxLength={24} value={returnPayoutDrafts[refundRequest.id]?.accountNumber || ""} onChange={(event) => setReturnPayoutDrafts((current) => ({ ...current, [refundRequest.id]: { method: "Bank", upiId: current[refundRequest.id]?.upiId || "", holderName: current[refundRequest.id]?.holderName || "", accountNumber: event.target.value, ifsc: current[refundRequest.id]?.ifsc || "" } }))} /></label>
+                                        <label>IFSC<input required autoComplete="off" maxLength={11} value={returnPayoutDrafts[refundRequest.id]?.ifsc || ""} onChange={(event) => setReturnPayoutDrafts((current) => ({ ...current, [refundRequest.id]: { method: "Bank", upiId: current[refundRequest.id]?.upiId || "", holderName: current[refundRequest.id]?.holderName || "", accountNumber: current[refundRequest.id]?.accountNumber || "", ifsc: event.target.value } }))} /></label>
+                                      </>}
+                                    <small>These details are saved privately for the refund. They will not appear in your public return record.</small>
+                                  </>}
+                                  <button className="module-primary" type="submit" disabled={refundSubmittingId === order.id}>Submit tracking</button>
+                                </form>
+                              )}
+                            </section>
+                          )}
+                          </>
                         ) : (
                           <div>
-                            <button
-                              className="module-secondary"
-                              type="button"
-                              disabled={refundSubmittingId === order.id}
-                              onClick={() => openReturnRequest(order, "Return")}
-                            >
-                              Return
-                            </button>
-                            <button
-                              className="module-secondary"
-                              type="button"
-                              disabled={refundSubmittingId === order.id}
-                              onClick={() => openReturnRequest(order, "Exchange")}
-                            >
-                              Exchange
-                            </button>
+                            {getOnlineReturnEligibility(order).eligible ? (
+                              <button
+                                className="module-secondary"
+                                type="button"
+                                disabled={refundSubmittingId === order.id}
+                                onClick={() => openReturnRequest(order, "Return")}
+                              >Return</button>
+                            ) : <small>{getOnlineReturnEligibility(order).message}</small>}
                           </div>
                         )}
                       </div>
@@ -7969,6 +8186,38 @@ export default function Home() {
         </div>
       )}
 
+      {submittedReturnRequest && (
+        <div
+          className="drawer-backdrop customer-cancel-confirmation-backdrop"
+          onClick={() => setSubmittedReturnRequest(null)}
+        >
+          <section
+            className="customer-cancel-confirmation customer-return-submitted"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="return-submitted-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              className="modal-close"
+              type="button"
+              aria-label="Close return confirmation"
+              onClick={() => setSubmittedReturnRequest(null)}
+            >×</button>
+            <p className="eyebrow">RETURN REQUEST SENT</p>
+            <h2 id="return-submitted-title">We’ve received your request</h2>
+            <p className="customer-return-submitted-id">Request ID <strong>{submittedReturnRequest.id}</strong></p>
+            <ol>
+              <li>Follow your return status in My orders. Wait for Fanzzy to approve the request before sending the item.</li>
+              <li>Once approved, courier the item to the return address shown in My orders within 7 days of approval. Keep the courier receipt.</li>
+              <li>After dispatch, open My orders and submit the courier name, tracking number, and dispatch date for this return so Fanzzy can track it.</li>
+            </ol>
+            <p className="customer-return-submitted-note">The refund is reviewed after the returned item reaches the warehouse and passes inspection.</p>
+            <button className="module-primary" type="button" autoFocus onClick={() => setSubmittedReturnRequest(null)}>View My orders</button>
+          </section>
+        </div>
+      )}
+
       {returnSelectionOrder && (
         <div
           className="drawer-backdrop customer-cancel-confirmation-backdrop"
@@ -8025,6 +8274,7 @@ export default function Home() {
                   ? "Choose the product lines you want to exchange. Our team will review your request and arrange the replacement."
                   : "Choose the product lines you want to return. Our team will review your request before a refund is issued."}
               </p>
+              {returnRequestType === "Return" && <ReturnCourierAddress />}
               <fieldset
                 className="customer-cancel-items"
                 disabled={refundSubmittingId === returnSelectionOrder.id}
@@ -8342,11 +8592,11 @@ export default function Home() {
                       ? cancelConfirmationOrder.paymentMethod === "cod" ||
                         cancelConfirmationOrder.paymentStatus === "cod_pending"
                         ? "Confirm cancellation"
-                        : "Confirm cancellation & refund"
+                        : "Confirm cancellation & request refund"
                       : cancelConfirmationOrder.paymentMethod === "cod" ||
                           cancelConfirmationOrder.paymentStatus === "cod_pending"
                         ? "Cancel selected items"
-                        : "Cancel selected items & refund"}
+                        : "Cancel selected items & request refund"}
                 </button>
               </div>
             </form>
@@ -8546,7 +8796,7 @@ export default function Home() {
                       key={product.cartKey}
                     >
                       <img
-                        src={product.variant?.image || product.image}
+                        src={localPreviewImageSource(product.variant?.image || product.image)}
                         alt=""
                         style={imageAdjustmentStyle(
                           product.variant?.adjustments ||
@@ -8888,7 +9138,7 @@ export default function Home() {
               {otpCaptcha && !otpCaptcha.verified && (
                 <div className="otp-captcha-field">
                   <label htmlFor="otp-captcha-answer">Security check</label>
-                  <img className="otp-captcha-image" src={otpCaptcha.image} alt="CAPTCHA: type the characters shown in this image" width={255} height={80} />
+                  <img className="otp-captcha-image" src={localPreviewImageSource(otpCaptcha.image)} alt="CAPTCHA: type the characters shown in this image" width={255} height={80} />
                   <button className="otp-captcha-change" type="button" onClick={() => void changeOtpCaptcha()} disabled={authLoading}>
                     ↻ Change CAPTCHA
                   </button>
@@ -9308,7 +9558,7 @@ export default function Home() {
                       <span>
                         Pay online
                         <small>
-                          Secure payment through {paymentSettings.provider}
+                          {process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test" && process.env.NEXT_PUBLIC_FANZZY_LOCAL_RAZORPAY_TEST === "1" ? "Razorpay Test Mode · No real money" : <>Secure payment through {paymentSettings.provider}</>}
                         </small>
                       </span>
                     </label>
@@ -9476,9 +9726,9 @@ export default function Home() {
             >
               <img
                 src={
-                  quickProductImageOverride ||
+                  localPreviewImageSource(quickProductImageOverride ||
                   selectedVariant?.image ||
-                  quickProduct.image || undefined
+                  quickProduct.image || undefined)
                 }
                 alt={
                   selectedVariant?.name
@@ -9524,7 +9774,7 @@ export default function Home() {
                           }}
                         >
                           <img
-                            src={variant.image || quickProduct.image}
+                            src={localPreviewImageSource(variant.image || quickProduct.image)}
                             alt=""
                             style={imageAdjustmentStyle(variant.adjustments)}
                           />
@@ -9564,7 +9814,7 @@ export default function Home() {
                           }}
                         >
                           {sizeVariant?.image ? (
-                            <img src={sizeVariant.image} alt="" />
+                            <img src={localPreviewImageSource(sizeVariant.image)} alt="" />
                           ) : null}
                           Size {size} ·{" "}
                           {stock > 0 ? `${stock} available` : "Sold out"}
@@ -9651,12 +9901,12 @@ export default function Home() {
                               >
                                 <img
                                   src={
-                                    product?.variants?.find(
+                                    localPreviewImageSource(product?.variants?.find(
                                       (variant) =>
                                         variant.name === selection.variantName,
                                     )?.image ||
                                     product?.image ||
-                                    quickProduct.image
+                                    quickProduct.image)
                                   }
                                   alt=""
                                 />
@@ -9744,10 +9994,10 @@ export default function Home() {
                               >
                                 <img
                                   src={
-                                    quickProduct.variants?.find(
+                                    localPreviewImageSource(quickProduct.variants?.find(
                                       (variant) =>
                                         variant.name === selection.variantName,
-                                    )?.image || quickProduct.image
+                                    )?.image || quickProduct.image)
                                   }
                                   alt=""
                                 />
@@ -9839,7 +10089,7 @@ export default function Home() {
               ×
             </button>
             <img
-              src={zoomedImage.src}
+              src={localPreviewImageSource(zoomedImage.src)}
               alt={zoomedImage.alt}
               style={imageAdjustmentStyle(zoomedImage.adjustments)}
             />

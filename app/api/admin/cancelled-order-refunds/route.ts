@@ -1,5 +1,5 @@
 import { isAdminSessionValid } from "../../../../lib/admin-auth";
-import { issueCancellationRazorpayRefund } from "../../../../lib/cancellation-razorpay-refunds";
+import { verifyCancellationRazorpayRefund } from "../../../../lib/cancellation-razorpay-refunds";
 import { publicCheckoutOrder } from "../../../../lib/checkout-http";
 import { CheckoutError } from "../../../../lib/transactional-checkout";
 
@@ -11,7 +11,7 @@ export async function POST(request: Request) {
     return json({ error: "Admin authentication required." }, 401);
   }
 
-  let body: { orderId?: unknown; cancellationRecordId?: unknown };
+  let body: { orderId?: unknown; cancellationRecordId?: unknown; action?: unknown; refundReference?: unknown };
   try {
     body = await request.json() as typeof body;
   } catch {
@@ -21,9 +21,14 @@ export async function POST(request: Request) {
   const cancellationRecordId = typeof body.cancellationRecordId === "string"
     ? body.cancellationRecordId.trim()
     : undefined;
+  if (body.action !== "verify") return json({ error: "Only Razorpay refund verification is available here." }, 400);
 
   try {
-    const result = await issueCancellationRazorpayRefund(orderId, cancellationRecordId);
+    const result = await verifyCancellationRazorpayRefund(
+      orderId,
+      cancellationRecordId,
+      typeof body.refundReference === "string" ? body.refundReference.trim() : "",
+    );
     return json({
       order: publicCheckoutOrder(result.order),
       refundReference: result.refundReference,
@@ -32,7 +37,7 @@ export async function POST(request: Request) {
   } catch (error) {
     const message = error instanceof Error
       ? error.message
-      : "Could not issue the Razorpay refund.";
+      : "Could not verify the Razorpay refund.";
     return json(
       { error: message },
       error instanceof CheckoutError ? error.status : 502,

@@ -317,7 +317,7 @@ begin
 
   select (ordinality-1)::integer,value into index_no,o from jsonb_array_elements(orders) with ordinality where value->>'id'=p_order_id;
   if index_no is null then raise exception 'Saved order was not found'; end if;
-  if p_action in ('reserve','release','cod','claim_attempt','cancel') and (coalesce(p_actor,'')='' or o->>'userId' is distinct from p_actor) then raise exception 'Order does not belong to this customer'; end if;
+  if p_action in ('reserve','release','release_unpaid','cod','claim_attempt','cancel') and (coalesce(p_actor,'')='' or o->>'userId' is distinct from p_actor) then raise exception 'Order does not belong to this customer'; end if;
   select * into reservation from fanzzy_private.reservations where order_id=p_order_id for update;
   select * into attempt from fanzzy_private.payment_attempts where order_id=p_order_id for update;
   if p_action='attempt' then return case when attempt.order_id is null then 'null'::jsonb else to_jsonb(attempt) end; end if;
@@ -365,10 +365,21 @@ begin
       update fanzzy_private.reservations set state='consumed' where order_id=p_order_id;
       o:=o||jsonb_build_object('paymentStatus','cod_pending','inventoryAdjusted',true);
     end if;
-  elsif p_action in ('release','expire') then
+  elsif p_action in ('release','release_unpaid','expire') then
     if o->>'paymentStatus' is distinct from 'pending' then return o; end if;
-    if attempt.order_id is not null and attempt.state<>'rejected' then raise exception 'Provider payment attempt needs reconciliation before release'; end if;
-    if nullif(o->>'razorpayOrderId','') is not null then raise exception 'Provider order needs reconciliation before release'; end if;
+    if p_action='release_unpaid' then
+      -- Service-role caller has checked the exact provider order and payments.
+      -- Preserve the binding so a concurrent/late capture re-reserves stock or
+      -- queues inventory review; never erase a real payment or oversell.
+      if attempt.state is distinct from 'bound' or nullif(p_data->>'providerOrderId','') is null
+        or attempt.provider_order_id is distinct from p_data->>'providerOrderId'
+        or o->>'razorpayOrderId' is distinct from p_data->>'providerOrderId' then
+        raise exception 'Provider release proof does not match the saved attempt';
+      end if;
+    else
+      if attempt.order_id is not null and attempt.state<>'rejected' then raise exception 'Provider payment attempt needs reconciliation before release'; end if;
+      if nullif(o->>'razorpayOrderId','') is not null then raise exception 'Provider order needs reconciliation before release'; end if;
+    end if;
     if p_action='expire' and coalesce((o->>'inventoryReservedAt')::timestamptz,now())>now()-interval '15 minutes' then return o; end if;
     if reservation.order_id is null and o->>'inventoryReserved'='true' and o->>'inventoryReleased' is distinct from 'true' then
       allocations:=fanzzy_private.inventory(o,'adopt');

@@ -2,6 +2,7 @@ import vinext from "vinext";
 import { defineConfig } from "vite";
 import { localReadOnlyPlugin } from "./scripts/live-readonly-proxy.mjs";
 import { isolatedAuditPlugin } from "./scripts/isolated-audit-plugin.mjs";
+import { localOrderViewConfig } from "./scripts/local-order-view-config.mjs";
 
 // macOS Seatbelt blocks FSEvents, so Codex previews need polling for HMR.
 const isCodexSeatbeltSandbox = process.env.CODEX_SANDBOX === "seatbelt";
@@ -30,6 +31,11 @@ const localBindingConfig = {
 
 export default defineConfig(async ({ command }) => {
   const isLocalTest = process.env.FANZZY_ENV === "local-test";
+  const localOrderView = localOrderViewConfig(process.cwd());
+  // Vinext also snapshots public variables into its client environment.
+  // Keep that snapshot consistent with Vite's explicit define values on reload.
+  process.env.NEXT_PUBLIC_FANZZY_LOCAL_ORDER_VIEW = localOrderView.view;
+  process.env.NEXT_PUBLIC_FANZZY_COPIED_ORDER_IDS = localOrderView.copiedIds;
   const localDatabasePort = Number(process.env.FANZZY_LOCAL_DATABASE_PORT || "54321");
   // Sites runs Vite's build command without setting GITHUB_PAGES. Use the
   // deployed payment worker for every production bundle, but retain local API
@@ -61,6 +67,9 @@ export default defineConfig(async ({ command }) => {
       "process.env.NEXT_PUBLIC_STATIC_BUILD": JSON.stringify(process.env.GITHUB_PAGES === "true"),
       "process.env.NEXT_PUBLIC_FANZZY_ENV": JSON.stringify(isLocalTest ? "local-test" : process.env.NEXT_PUBLIC_FANZZY_ENV || ""),
       "process.env.NEXT_PUBLIC_FANZZY_DATA_MODE": JSON.stringify(process.env.NEXT_PUBLIC_FANZZY_DATA_MODE || ""),
+      "process.env.NEXT_PUBLIC_FANZZY_LOCAL_RAZORPAY_TEST": JSON.stringify(isLocalTest && process.env.FANZZY_LOCAL_RAZORPAY_TEST === "1" ? "1" : ""),
+      "process.env.NEXT_PUBLIC_FANZZY_LOCAL_ORDER_VIEW": JSON.stringify(localOrderView.view),
+      "process.env.NEXT_PUBLIC_FANZZY_COPIED_ORDER_IDS": JSON.stringify(localOrderView.copiedIds),
       "process.env.NEXT_PUBLIC_SUPABASE_URL": JSON.stringify(process.env.NEXT_PUBLIC_SUPABASE_URL || ""),
       "process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY": JSON.stringify(process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || ""),
       "process.env.NEXT_PUBLIC_CUSTOMER_AUTH_API_URL": JSON.stringify(

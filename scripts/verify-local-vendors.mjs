@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { loadSanitizedEnv } from "./dev-test.mjs";
+import { loadLocalPostgresClient } from "./local-postgres-runtime.mjs";
 const { env, errors } = loadSanitizedEnv(resolve(".env.local.test"));
 if (errors.length || !env.NEXT_PUBLIC_SUPABASE_URL.startsWith("http://127.0.0.1:")) throw Error("Local database required");
 const origin = new URL(env.NEXT_PUBLIC_SUPABASE_URL).origin;
 const suffix = randomBytes(5).toString("hex"), email = `qa-${suffix}@fanzzy.test`, password = randomBytes(16).toString("hex");
-const { default: pg } = await import(pathToFileURL(resolve("../../../payment-audit-2026-10-19/db-test/node_modules/pg/lib/index.js")));
+const pg = await loadLocalPostgresClient();
 const pool = new pg.Pool({ host: "127.0.0.1", port: 55432, user: "postgres", database: "postgres" });
 let vendorId;
 const call = async (path, options = {}) => {

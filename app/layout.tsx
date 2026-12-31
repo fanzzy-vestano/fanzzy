@@ -9,7 +9,8 @@ const siteBasePath = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 const localTest = process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test";
 const localReadOnly = localTest && process.env.FANZZY_LOCAL_LIVE_READ_ONLY === "1";
 const localSandbox = localTest && process.env.FANZZY_LOCAL_WRITABLE_SANDBOX === "1";
-const previewLabel = localSandbox ? "Local test sandbox · Orders saved locally · No real payments" : localReadOnly && process.env.FANZZY_LOCAL_OFFLINE_SNAPSHOT === "1"
+const localRazorpayTest = localSandbox && process.env.NEXT_PUBLIC_FANZZY_LOCAL_RAZORPAY_TEST === "1";
+const previewLabel = localSandbox ? localRazorpayTest ? "Local test sandbox · Razorpay TEST MODE · No real payments" : "Local test sandbox · Orders saved locally · No real payments" : localReadOnly && process.env.FANZZY_LOCAL_OFFLINE_SNAPSHOT === "1"
   ? `Products ${String(process.env.FANZZY_SNAPSHOT_CAPTURED_AT || "").slice(0, 10)} · Orders ${String(process.env.FANZZY_ORDERS_CAPTURED_AT || process.env.FANZZY_SNAPSHOT_CAPTURED_AT || "").slice(0, 10)} · Read-only local preview`
   : "Live data · Read-only local preview";
 const supabasePreconnect = process.env.NEXT_PUBLIC_SUPABASE_URL || (localTest ? "" : "https://pdrcrkxeyqxqgpwfxqpu.supabase.co");
@@ -46,6 +47,7 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return <html lang="en"><head>
     {!localTest && <script defer src={`${siteBasePath}/google-analytics.js`} />}
+    {localRazorpayTest && <script async src="https://checkout.razorpay.com/v1/checkout.js" />}
     <meta name="apple-mobile-web-app-capable" content="yes" />
     {supabasePreconnect ? <link rel="preconnect" href={supabasePreconnect} crossOrigin="anonymous" /> : null}
     <link rel="preconnect" href="https://fonts.googleapis.com" />

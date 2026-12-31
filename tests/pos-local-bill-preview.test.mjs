@@ -5,6 +5,9 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { localPreviewImageSource } from '../lib/local-preview-image.ts';
+
+const displayImage = source => localPreviewImageSource(source, { environment: 'local-test', databaseUrl: 'http://localhost:3038/local-db' });
 
 const source = await readFile(new URL('../app/admin/page.tsx', import.meta.url), 'utf8');
 const ast = ts.createSourceFile('admin.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -77,15 +80,15 @@ test('sale, payment and saved-bill handlers reject preview requests before side 
 test('bill preview renders current lines and totals without any submit/payment action', () => {
   assert.ok(preview);
   const code = ts.transpileModule(`const ${functions.get("renderBillPreviewItems")}; return (${preview});`, { compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React } }).outputText;
-  const render = new Function('React', 'readOnlyPos', 'localBillPreviewOpen', 'cartLines', 'cartUnits', 'subtotal', 'discount', 'total', 'parseMoney', 'formatPosPaymentCurrency', 'setLocalBillPreviewOpen', 'updateQuantity', 'clearSale', 'posProductPlaceholderImage', 'handlePosProductImageError', code);
+  const render = new Function('React', 'localPreviewImageSource', 'readOnlyPos', 'localBillPreviewOpen', 'cartLines', 'cartUnits', 'subtotal', 'discount', 'total', 'parseMoney', 'formatPosPaymentCurrency', 'setLocalBillPreviewOpen', 'updateQuantity', 'clearSale', 'posProductPlaceholderImage', 'handlePosProductImageError', code);
   const changes = [];
-  const tree = render(React, true, true, [{ selection: { ...selection, image: '/qa-preview.jpg', variantName: 'Gold' }, quantity: 2 }], 2, 400, 50, 350,
+  const tree = render(React, displayImage, true, true, [{ selection: { ...selection, image: 'http://127.0.0.1:3038/local-db/storage/v1/object/public/fanzzy-assets/products/fixture.jpg', variantName: 'Gold' }, quantity: 2 }], 2, 400, 50, 350,
     value => Number(value.replace('₹', '')), value => `₹${value}`, () => {}, (item, delta) => changes.push([item.key, delta]), () => {}, '/fanzzy-mark.png', () => {});
   const html = renderToStaticMarkup(tree);
   assert.match(html, /LOCAL PREVIEW/);
   assert.match(html, /QA Preview Product/);
   assert.match(html, /QA-LOCAL · Gold/);
-  assert.match(html, /src="\/qa-preview.jpg"/);
+  assert.match(html, /src="\/local-db\/storage\/v1\/object\/public\/fanzzy-assets\/products\/fixture.jpg"/);
   assert.match(html, /Quantity for QA Preview Product/);
   assert.match(html, /₹400/);
   assert.match(html, /₹350/);

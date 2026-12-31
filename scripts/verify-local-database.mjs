@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { resolve, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { loadSanitizedEnv } from "./dev-test.mjs";
+import { loadLocalPostgresClient } from "./local-postgres-runtime.mjs";
 import { newSalesPromotion } from "../lib/sales-promotions.ts";
 const { env, errors } = loadSanitizedEnv(resolve(".env.local.test"));
 if (errors.length || !env.NEXT_PUBLIC_SUPABASE_URL.startsWith("http://127.0.0.1:")) throw new Error("Verification requires the local test database.");
@@ -10,8 +10,7 @@ const origin = new URL(env.NEXT_PUBLIC_SUPABASE_URL).origin;
 const token = randomBytes(4).toString("hex").toUpperCase(), sku = `LOCAL-CHECK-${token}`, id = `#FZ-LOCALCHECK-${token}`;
 const category = `Local QA ${token}`;
 const promotion = { ...newSalesPromotion("category"), name: "Local connection verification", value: 25, categoryNames: [category] };
-const runtime = resolve("../../../payment-audit-2026-10-19/db-test/node_modules");
-const { default: pg } = await import(pathToFileURL(join(runtime, "pg/lib/index.js")));
+const pg = await loadLocalPostgresClient();
 const pool = new pg.Pool({ host: "127.0.0.1", port: 55432, user: "postgres", database: "postgres", password: "", ssl: false });
 const request = async (path, options = {}) => {
   const response = await fetch(origin + path, options);

@@ -77,7 +77,7 @@ export async function runTransactionTests(pool) {
     await reset(3);
     await save("#FZ-CANCEL-OLD", { paymentMethod: "cod", status: "Processing", createdAt: new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString() });
     await rpc("cod", "#FZ-CANCEL-OLD", actor);
-    await assert.rejects(() => rpc("cancel", "#FZ-CANCEL-OLD", actor, { cancellationReason: "Ordered by mistake", itemIndexes: [0] }));
+    await assert.rejects(() => rpc("cancel", "#FZ-CANCEL-OLD", actor, { cancellationReason: "Ordered by mistake", itemIndexes: [0] }), /within 12 hours/);
     assert.equal((await current("#FZ-CANCEL-OLD")).status, "Processing");
     assert.equal(await stock(), 2);
   });
@@ -216,6 +216,39 @@ export async function runTransactionTests(pool) {
     assert.equal(await stock(), 0); await assert.rejects(() => rpc("release", "#FZ-FAILED", actor));
     await capture("#FZ-FAILED", "captured-event"); await rpc("payment_failed", "#FZ-FAILED", "", failure);
     assert.equal((await current("#FZ-FAILED")).paymentStatus, "paid"); assert.equal(await count("payments"), 1);
+  });
+  test("provider-checked dismissal releases once, preserves binding and rejects mismatched proof or identity", async () => {
+    await reset(3); await save('#FZ-DISMISS'); await rpc('reserve','#FZ-DISMISS',actor); await bind('#FZ-DISMISS');
+    for(const [owner,data] of [['other',{providerOrderId:'order_fixture'}],[actor,{}],[actor,{providerOrderId:'order_other'}]]) {
+      await assert.rejects(()=>rpc('release_unpaid','#FZ-DISMISS',owner,data));
+    }
+    assert.equal(await stock(),2);
+    await Promise.all(Array.from({length:32},()=>rpc('release_unpaid','#FZ-DISMISS',actor,{providerOrderId:'order_fixture'})));
+    assert.equal(await stock(),3); assert.equal((await current('#FZ-DISMISS')).inventoryReleased,true);
+    assert.equal((await current('#FZ-DISMISS')).razorpayOrderId,'order_fixture');
+    assert.equal((await rpc('attempt','#FZ-DISMISS')).state,'bound');
+  });
+  test("a late capture after dismissal re-reserves exactly once and cannot be released afterward", async () => {
+    await reset(3); await save('#FZ-DISMISS-LATE'); await rpc('reserve','#FZ-DISMISS-LATE',actor); await bind('#FZ-DISMISS-LATE');
+    await rpc('release_unpaid','#FZ-DISMISS-LATE',actor,{providerOrderId:'order_fixture'});
+    await Promise.all(Array.from({length:16},()=>capture('#FZ-DISMISS-LATE','late-dismiss-capture')));
+    await rpc('release_unpaid','#FZ-DISMISS-LATE',actor,{providerOrderId:'order_fixture'});
+    assert.equal(await stock(),2); assert.equal(await count('payments'),1);
+    assert.equal((await current('#FZ-DISMISS-LATE')).inventoryAdjusted,true);
+  });
+  test("a late capture after released stock sells out is paid with inventory review and never oversells", async () => {
+    await reset(1); await save('#FZ-DISMISS-SOLD'); await rpc('reserve','#FZ-DISMISS-SOLD',actor); await bind('#FZ-DISMISS-SOLD');
+    await rpc('release_unpaid','#FZ-DISMISS-SOLD',actor,{providerOrderId:'order_fixture'});
+    await save('#FZ-OTHER-BUYER',{paymentMethod:'cod'}); await rpc('cod','#FZ-OTHER-BUYER',actor);
+    const paid=await capture('#FZ-DISMISS-SOLD','late-sold-capture');
+    assert.equal(paid.paymentStatus,'paid'); assert.equal(paid.inventoryAdjusted,false); assert.equal(paid.fulfillmentReview,'inventory');
+    assert.equal(await stock(),0); assert.equal(await count('payments'),1);
+    assert.equal((await query("select count(*)::int as n from fanzzy_private.checkout_outbox where order_id='#FZ-DISMISS-SOLD' and kind='shipment'")).rows[0].n,0);
+  });
+  test("concurrent provider-checked release and capture never restore captured stock", async () => {
+    await reset(3); await save('#FZ-DISMISS-RACE'); await rpc('reserve','#FZ-DISMISS-RACE',actor); await bind('#FZ-DISMISS-RACE');
+    await Promise.all([capture('#FZ-DISMISS-RACE','race-capture'),...Array.from({length:16},()=>rpc('release_unpaid','#FZ-DISMISS-RACE',actor,{providerOrderId:'order_fixture'}))]);
+    assert.equal(await stock(),2); assert.equal(await count('payments'),1); assert.equal((await current('#FZ-DISMISS-RACE')).paymentStatus,'paid');
   });
   test("offer capacity and per-customer limits are held and consumed atomically across concurrent orders", async () => {
     await reset(64);

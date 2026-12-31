@@ -54,6 +54,26 @@ test("COD confirms from the backend when browser storage is full", async () => {
   assert.equal(fixture.state.paying, false);
 });
 
+test('dismissal waits for stock release, deduplicates callbacks and preserves the cart', async()=>{
+  let finish; const releaseWait=new Promise(resolve=>{finish=resolve;});
+  const f=createFixture(browser().window,{releaseWait}); await f.submitCheckout();
+  f.state.providerOptions.modal.ondismiss(); f.state.providerOptions.modal.ondismiss();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(f.state.paying,true);assert.equal(f.state.calls.filter(c=>c.route==='/mock/release-stock').length,1);
+  finish(); for(let i=0;i<10&&f.state.paying;i++)await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(f.state.paying,false);assert.equal(f.state.confirmation,null);assert.equal(f.scope.cart['LOCAL-PRODUCT'],1);
+});
+test('dismissal reports release errors instead of silently claiming cleanup',async()=>{
+  const f=createFixture(browser().window,{releaseFailure:true});await f.submitCheckout();f.state.providerOptions.modal.ondismiss();
+  for(let i=0;i<10&&f.state.paying;i++)await new Promise(resolve=>setTimeout(resolve,0));
+  assert.match(f.state.toasts[0],/Stock remains held/);assert.equal(f.state.confirmation,null);assert.equal(f.scope.cart['LOCAL-PRODUCT'],1);
+});
+test('dismissal confirms a payment captured while the provider window was closing',async()=>{
+  const f=createFixture(browser().window,{releasePaid:true});await f.submitCheckout();f.state.providerOptions.modal.ondismiss();
+  for(let i=0;i<20&&!f.state.confirmation;i++)await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(f.state.confirmation?.paymentStatus,'paid');assert.deepEqual(f.state.cart,{});
+});
+
 test("COD keeps the validated agent coupon on the saved order", async () => {
   const fixture = createFixture(browser("full").window, {
     paymentMethod: "cod",

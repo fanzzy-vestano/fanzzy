@@ -4,6 +4,26 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
 const source = readFileSync(new URL("../public/sw.js", import.meta.url), "utf8");
+test("loopback previews bypass stale shell assets and only remove Fanzzy shell caches", async () => {
+  for (const origin of ["http://127.0.0.1:3038", "http://localhost:3038", "http://[::1]:3038"]) {
+    const handlers = {}, tasks = [], deleted = [];
+    let opened = false, intercepted = false;
+    vm.runInNewContext(source, {
+      URL,
+      self: { location: { origin }, addEventListener: (name, fn) => { handlers[name] = fn; }, skipWaiting() {}, clients: { claim() {} } },
+      caches: { open() { opened = true; throw Error("Local shell must not be cached"); }, keys: async () => ["fanzzy-shell-v2", "fanzzy-shell-v3", "other-cache"], delete: async key => { deleted.push(key); } },
+    });
+    for (const type of ["install", "activate"]) handlers[type]({ waitUntil: task => tasks.push(task) });
+    for (const path of ["/assets/app.js", "/app/admin/page.tsx", "/fanzzy-mark.png", "/admin", "/local-db/rest/v1/store_settings"]) {
+      handlers.fetch({ request: { method: "GET", url: origin + path, destination: "script" }, respondWith() { intercepted = true; } });
+    }
+    await Promise.all(tasks);
+    assert.equal(opened, false);
+    assert.equal(intercepted, false);
+    assert.deepEqual(deleted.sort(), ["fanzzy-shell-v2", "fanzzy-shell-v3"]);
+  }
+});
+
 function harness({ cached = false, failRead = false, failOpen = false, failWrite = false, offline = false } = {}) {
   const handlers = {};
   const tasks = [];

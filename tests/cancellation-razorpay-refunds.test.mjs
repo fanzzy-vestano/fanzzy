@@ -72,6 +72,7 @@ const capturedPayment = {
   order_id: "order_fixture",
   amount: 2200,
   currency: "INR",
+  method: "upi",
   status: "captured",
   captured: true,
 };
@@ -92,11 +93,12 @@ function refundModule(orders, options = {}) {
     "./razorpay-provider": {
       razorpayRead: async (path) => {
         providerReads.push(path);
+        if (path === "payments/pay_fixture/refunds/rfnd_manual") return options.manualRefund;
         if (path.startsWith("payments/pay_fixture/refunds")) {
           return { items: options.existingRefund ? [options.existingRefund] : [] };
         }
         if (path === "balance") return { balance: options.balance ?? 2200, currency: "INR" };
-        if (path === "payments/pay_fixture") return capturedPayment;
+        if (path === "payments/pay_fixture") return options.payment || capturedPayment;
         throw new Error(`Unexpected read ${path}`);
       },
     },
@@ -161,6 +163,81 @@ test("existing deterministic Razorpay refund is recorded without another provide
   assert.equal(result.refundReference, "rfnd_existing");
   assert.equal(writes.length, 1);
   assert.equal(providerReads.some((path) => path.includes("/refunds")), true);
+});
+
+test("a pending provider refund leaves the cancellation refund pending", async () => {
+  const orders = [paidOrder()];
+  const receipt = `fanzzy-cancel-${createHash("sha256").update("#FZ-REFUND-01:cancel_fixture").digest("hex").slice(0, 20)}`;
+  const { refundService, writes } = refundModule(orders, {
+    existingRefund: {
+      id: "rfnd_pending",
+      payment_id: "pay_fixture",
+      amount: 2200,
+      currency: "INR",
+      receipt,
+      status: "pending",
+    },
+    fetch: async () => { throw new Error("A pending refund must not be sent twice"); },
+  });
+  await assert.rejects(
+    () => refundService.issueCancellationRazorpayRefund("#FZ-REFUND-01", "cancel_fixture"),
+    /rfnd_pending is pending/,
+  );
+  assert.equal(orders[0].cancellationRecords[0].refundStatus, "Pending");
+  assert.equal(writes.length, 0);
+});
+
+test("manual Razorpay refund verifies the original UPI payment and amount without issuing a refund", async () => {
+  const orders = [paidOrder()];
+  const { refundService, writes, providerReads } = refundModule(orders, {
+    payment: { ...capturedPayment, status: "refunded" },
+    manualRefund: { id: "rfnd_manual", payment_id: "pay_fixture", amount: 2200, currency: "INR", status: "processed" },
+    fetch: async () => { throw new Error("Verification must not create a refund"); },
+  });
+  const result = await refundService.verifyCancellationRazorpayRefund("#FZ-REFUND-01", "cancel_fixture", "rfnd_manual");
+  assert.equal(result.providerStatus, "processed");
+  assert.equal(orders[0].cancellationRecords[0].refundStatus, "Completed");
+  assert.equal(orders[0].cancellationRecords[0].refundReference, "rfnd_manual");
+  assert.equal(orders[0].refundStatus, "Refunded");
+  assert.equal(providerReads.includes("payments/pay_fixture/refunds/rfnd_manual"), true);
+  assert.equal(providerReads.includes("balance"), false);
+  assert.equal(writes.length, 1);
+});
+
+test("manual refund stays pending until Razorpay reports processed", async () => {
+  const orders = [paidOrder()];
+  const manualRefund = { id: "rfnd_manual", payment_id: "pay_fixture", amount: 2200, currency: "INR", status: "pending" };
+  const { refundService, writes } = refundModule(orders, {
+    manualRefund,
+    fetch: async () => { throw new Error("Verification must not create a refund"); },
+  });
+  const first = await refundService.verifyCancellationRazorpayRefund("#FZ-REFUND-01", "cancel_fixture", "rfnd_manual");
+  assert.equal(first.providerStatus, "pending");
+  assert.equal(orders[0].cancellationRecords[0].refundStatus, "Pending");
+  assert.equal(orders[0].cancellationRecords[0].refundReference, "rfnd_manual");
+  assert.equal(writes.length, 1);
+  await refundService.verifyCancellationRazorpayRefund("#FZ-REFUND-01", "cancel_fixture", "rfnd_manual");
+  assert.equal(writes.length, 1);
+  manualRefund.status = "processed";
+  const completed = await refundService.verifyCancellationRazorpayRefund("#FZ-REFUND-01", "cancel_fixture", "rfnd_manual");
+  assert.equal(completed.providerStatus, "processed");
+  assert.equal(orders[0].cancellationRecords[0].refundStatus, "Completed");
+  assert.equal(writes.length, 2);
+});
+
+test("wrong amount, payment, or failed status cannot complete a manual refund", async () => {
+  for (const manualRefund of [
+    { id: "rfnd_manual", payment_id: "pay_fixture", amount: 2100, currency: "INR", status: "processed" },
+    { id: "rfnd_manual", payment_id: "pay_other", amount: 2200, currency: "INR", status: "processed" },
+    { id: "rfnd_manual", payment_id: "pay_fixture", amount: 2200, currency: "INR", status: "failed" },
+  ]) {
+    const { refundService, writes } = refundModule([paidOrder()], { manualRefund });
+    await assert.rejects(
+      () => refundService.verifyCancellationRazorpayRefund("#FZ-REFUND-01", "cancel_fixture", "rfnd_manual"),
+      /no matching refund|refund is failed/,
+    );
+    assert.equal(writes.length, 0);
+  }
 });
 
 test("insufficient Razorpay balance is explained before a refund is sent", async () => {

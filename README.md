@@ -11,6 +11,8 @@ Premium jewellery storefront and control room built with Next.js, TypeScript, Ta
 
 For isolated local testing, configure `.env.local.test` using
 `config/local-test.env.example`, then run `npm run dev:test -- --port 3000`.
+When the database URL points to the loopback `/local-db` endpoint, the launcher
+uses PostgreSQL 18 from the project’s development dependencies.
 Windows local tests use Vinext's Node runtime. This serves the app and its API
 routes together, including customer OTP login. Successful OTP requests display
 the configured local test code in the sign-in dialog; no SMS is sent in this mode.

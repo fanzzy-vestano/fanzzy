@@ -6,6 +6,8 @@ import { adjustOrderInventory } from "./inventory-adjustment.ts";
 import { onlineRefundChoices, selectOnlineRefundItems, type OnlineRefundSelection } from "./online-refund-selection.ts";
 // @ts-expect-error TypeScript disallows .ts import paths without allowImportingTsExtensions.
 import { getOnlineReturnEligibility } from "./return-policy.ts";
+// @ts-expect-error Node's test runner imports this TypeScript file directly.
+import { returnReadyForResolution, type ReturnJourney } from "./return-journey.ts";
 // @ts-expect-error TypeScript disallows .ts import paths without allowImportingTsExtensions.
 import { type WalkInOrder, walkInReturnsConfigFromEnv } from "./walk-in-returns.ts";
 import type { RazorpayPayment } from "./razorpay-payment-sync";
@@ -30,6 +32,14 @@ export type OnlineRefundRequest = {
   inventoryRestockedAt?: string;
   refundReference?: string;
   refundProviderStatus?: string;
+  codPayout?: {
+    id: string;
+    amountPaise: number;
+    status: string;
+    method: "UPI" | "Bank";
+    reference: string;
+  };
+  returnJourney?: ReturnJourney;
 };
 
 export type OnlineRefundOrder = WalkInOrder & {
@@ -57,7 +67,9 @@ const orderSettingKey = "orders";
 // This is the physical store-setting key. Client catalog helpers accept the
 // camel-cased alias `refundRequests`, but server-side refund processing talks
 // to the database directly.
-const refundRequestSettingKey = "refund_requests";
+export const refundRequestSettingKey = process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test" &&
+  !["production-snapshot", "live-read-only"].includes(process.env.NEXT_PUBLIC_FANZZY_DATA_MODE || "")
+  ? "local_test_refund_requests" : "refund_requests";
 
 const normalizeId = (value: unknown) => String(value ?? "").trim();
 const normalizeComparable = (value: unknown) => normalizeId(value).toLowerCase();
@@ -109,9 +121,9 @@ type RefundPreview = {
   amount: number;
 };
 
-const previewOnlineRefund = async (
+export const previewOnlineRefund = async (
   requestId: string,
-  config: StoreConfig,
+  config: StoreConfig = walkInReturnsConfigFromEnv(),
 ): Promise<RefundPreview> => {
   const normalizedRequestId = normalizeId(requestId);
   if (!normalizedRequestId || normalizedRequestId.length > 120) {
@@ -132,8 +144,8 @@ const previewOnlineRefund = async (
   if (request.status === "Refunded") {
     throw new Error("This refund request has already been completed.");
   }
-  if (request.status !== "Requested" && request.status !== "Approved") {
-    throw new Error("Only a pending refund request can be completed.");
+  if (request.status !== "Approved" || !returnReadyForResolution(request.returnJourney)) {
+    throw new Error("Approve the return and complete shipment verification and warehouse inspection before refunding.");
   }
   const eligibility = getOnlineReturnEligibility(order, new Date(request.createdAt));
   if (!eligibility.eligible) throw new Error(eligibility.message);
@@ -169,6 +181,61 @@ const validProviderRefund = (value: RazorpayRefund | undefined, paymentId: strin
       value.currency === "INR" &&
       value.receipt === receipt,
   );
+
+/** Checks a Dashboard refund for this return. This function never creates a refund. */
+export async function verifyOnlineRazorpayRefund(
+  requestId: string,
+  refundId: string,
+  config: StoreConfig = walkInReturnsConfigFromEnv(),
+) {
+  if (!refundIdPattern.test(refundId)) throw new Error("Enter a valid Razorpay refund ID.");
+  const preview = await previewOnlineRefund(requestId, config);
+  // @ts-expect-error The node test runner imports this TypeScript file directly.
+  const configurationError = (await import("./payment-policy.ts")).paymentConfigurationError(process.env);
+  if (configurationError) throw new Error(configurationError);
+  // @ts-expect-error The node test runner imports this TypeScript file directly.
+  const { assertCapturedPayment } = await import("./payment-policy.ts");
+  // @ts-expect-error The node test runner imports this TypeScript file directly.
+  const { readTransactionalOrders } = await import("./transactional-checkout.ts");
+  const orders = await readTransactionalOrders();
+  const order = orders.find((candidate) => normalizeComparable(candidate.id) === normalizeComparable(preview.order.id));
+  if (!order || order.paymentMethod !== "online" || order.paymentStatus !== "paid" || !order.razorpayPaymentId) {
+    throw new Error("Only captured online payments can be refunded through Razorpay.");
+  }
+  if (preview.request.refundReference && preview.request.refundReference !== refundId) {
+    throw new Error("This return already has a Razorpay refund ID. Check that refund's status instead.");
+  }
+  const requests = await readJsonSetting<OnlineRefundRequest[]>(config, refundRequestSettingKey, []);
+  if (requests.some((candidate) => candidate.id !== preview.request.id && candidate.refundReference === refundId) ||
+      orders.some((candidate) => candidate.refundReference === refundId ||
+        candidate.cancellationRecords?.some((record) => record.refundReference === refundId))) {
+    throw new Error("This Razorpay refund is already linked to another order or return.");
+  }
+  const paymentId = order.razorpayPaymentId.trim();
+  if (/^pay_local_/i.test(paymentId)) throw new Error("This local sample order has no Razorpay Test payment.");
+  const payment = await readRazorpay<RazorpayPayment>(`payments/${encodeURIComponent(paymentId)}`);
+  assertCapturedPayment(payment.status === "refunded" && payment.captured === true
+    ? { ...payment, status: "captured" } : payment, order);
+  const refund = await readRazorpay<RazorpayRefund>(
+    `payments/${encodeURIComponent(paymentId)}/refunds/${encodeURIComponent(refundId)}`,
+  );
+  if (refund.id !== refundId || refund.payment_id !== paymentId || refund.amount !== preview.amount || refund.currency !== "INR") {
+    throw new Error("Razorpay has no matching refund for this payment and return amount.");
+  }
+  if (refund.status !== "pending" && refund.status !== "processed") {
+    throw new Error(`Razorpay refund is ${refund.status || "not ready"}; it cannot be marked complete.`);
+  }
+  if (refund.status === "pending") {
+    const nextRequests = preview.request.refundReference === refundId ? requests : requests.map((candidate) =>
+      candidate.id === preview.request.id ? { ...candidate, refundReference: refundId, refundProviderStatus: "pending" } : candidate);
+    if (nextRequests !== requests) await writeJsonSetting(config, refundRequestSettingKey, nextRequests);
+    return { request: nextRequests.find((candidate) => candidate.id === preview.request.id), requests: nextRequests,
+      refundReference: refundId, providerStatus: "pending", inventoryRestored: false };
+  }
+  const completed = await completeOnlineRefund(requestId, config, { reference: refundId, status: "processed" }, { skipOrderWrite: true });
+  await recordTransactionalRefund(order.id, refundId);
+  return { ...completed, refundReference: refundId, providerStatus: "processed" };
+}
 
 async function readRazorpay<T>(path: string) {
   let response: Response;
@@ -207,6 +274,16 @@ async function createRazorpayRefund(
 ) {
   const known = await findExistingRazorpayRefund(paymentId, amount, receipt);
   if (known) return known;
+  if (process.env.FANZZY_LOCAL_RAZORPAY_TEST === "1") {
+    // Test payments can credit less than their face value after gateway fees.
+    // Razorpay otherwise reports the shortfall as the vague "invalid request sent".
+    let balance: { balance?: number; refund_credits?: number; currency?: string } | undefined;
+    try { balance = await readRazorpay("balance"); } catch { /* Let Razorpay decide if balance cannot be read. */ }
+    if (balance?.currency === "INR" && Number.isSafeInteger(balance.balance) && balance.balance! < amount
+      && !(Number.isSafeInteger(balance.refund_credits) && balance.refund_credits! > 0)) {
+      throw new Error(`Razorpay Test Mode balance is ₹${(balance.balance! / 100).toFixed(2)}; ₹${(amount / 100).toFixed(2)} is needed for this refund. Complete another captured Test Mode payment, then retry.`);
+    }
+  }
   let response: Response;
   let result: RazorpayRefund;
   try {
@@ -215,7 +292,8 @@ async function createRazorpayRefund(
       cache: "no-store",
       redirect: "manual",
       signal: AbortSignal.timeout(15_000),
-      headers: { "content-type": "application/json", authorization: razorpayAuthorization() },
+      headers: { "content-type": "application/json", authorization: razorpayAuthorization(),
+        "x-refund-idempotency": receipt },
       body: JSON.stringify({ amount, receipt, notes }),
     });
     result = await response.json() as RazorpayRefund;
@@ -242,7 +320,7 @@ async function createRazorpayRefund(
 export async function completeOnlineRefund(
   requestId: string,
   config: StoreConfig = walkInReturnsConfigFromEnv(),
-  providerRefund?: { reference: string; status?: string },
+  providerRefund?: { reference: string; status?: string; codPayout?: OnlineRefundRequest["codPayout"] },
   options: { skipOrderWrite?: boolean } = {},
 ) {
   const normalizedRequestId = normalizeId(requestId);
@@ -266,8 +344,8 @@ export async function completeOnlineRefund(
   if (request.status === "Refunded") {
     return { request, order, requests, orders, inventoryRestored: false };
   }
-  if (request.status !== "Requested" && request.status !== "Approved") {
-    throw new Error("Only a pending refund request can be completed.");
+  if (request.status !== "Approved" || !returnReadyForResolution(request.returnJourney)) {
+    throw new Error("Approve the return and complete shipment verification and warehouse inspection before refunding.");
   }
 
   const eligibility = getOnlineReturnEligibility(order, new Date(request.createdAt));
@@ -307,6 +385,7 @@ export async function completeOnlineRefund(
     inventoryRestockedAt: completedAt,
     refundReference: providerRefund?.reference || request.refundReference,
     refundProviderStatus: providerRefund?.status || request.refundProviderStatus,
+    codPayout: providerRefund?.codPayout || request.codPayout,
   };
   const updatedRequests = requests.map((item, index) => index === requestIndex ? completedRequest : item);
   const completedOrder: OnlineRefundOrder = {
@@ -314,6 +393,7 @@ export async function completeOnlineRefund(
     returnStatus: "Refunded",
     refundStatus: "Refunded",
     refundReference: providerRefund?.reference || order.refundReference,
+    paymentStatus: order.paymentStatus,
   };
   const updatedOrders = orders.map((item, index) => index === orderIndex ? completedOrder : item);
 
@@ -408,19 +488,31 @@ export async function issueOnlineRazorpayRefund(
   if (/^pay_local_/i.test(paymentId)) {
     throw new Error("This local sample order has no Razorpay Test payment. Choose a captured Test Mode order instead.");
   }
-  const payment = await readRazorpay<RazorpayPayment>(`payments/${encodeURIComponent(paymentId)}`);
-  assertCapturedPayment(payment, transactionalOrder);
   const refundAmount = preview.amount;
   const capturedAmount = Math.round(Number(transactionalOrder.total.replace(/[^0-9.]/g, "")) * 100);
   if (!Number.isSafeInteger(capturedAmount) || refundAmount > capturedAmount) {
     throw new Error("The saved return amount exceeds the original payment.");
   }
   const receipt = refundReceiptFor(preview.request.id);
-  const refund = await createRazorpayRefund(paymentId, refundAmount, receipt, {
+  const payment = await readRazorpay<RazorpayPayment>(`payments/${encodeURIComponent(paymentId)}`);
+  // Razorpay changes a captured payment's status to refunded after a full
+  // refund. A retry must reconcile that exact request receipt instead of
+  // treating the original payment as uncaptured or issuing another refund.
+  const existingRefund = payment.status === "refunded"
+    ? await findExistingRazorpayRefund(paymentId, refundAmount, receipt)
+    : undefined;
+  if (payment.status === "refunded" && !existingRefund) {
+    throw new Error("Razorpay shows this payment as refunded, but no refund matches this return request. Check the payment in Razorpay before retrying.");
+  }
+  assertCapturedPayment(existingRefund ? { ...payment, status: "captured" } : payment, transactionalOrder);
+  const refund = existingRefund || await createRazorpayRefund(paymentId, refundAmount, receipt, {
     fanzzy_order_id: transactionalOrder.id,
     fanzzy_refund_request_id: preview.request.id,
   });
   const refundReference = refund.id!;
+  if (refund.status !== "processed") {
+    throw new Error(`Razorpay refund ${refundReference} is ${refund.status || "awaiting confirmation"}. Check its status in Razorpay, then retry to record the completed refund.`);
+  }
   const completed = await completeOnlineRefund(requestId, config, {
     reference: refundReference,
     status: refund.status,

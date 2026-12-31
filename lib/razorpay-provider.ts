@@ -2,7 +2,40 @@ import { CheckoutError, checkoutRpc, claimPaymentAttempt, bindPaymentAttempt, ma
 import type { PaymentAttempt } from "./transactional-checkout";
 import type { StoredOrder, RazorpayPayment } from "./razorpay-payment-sync";
 
-type ProviderOrder = { id: string; amount: number; currency: string; receipt: string; notes?: Record<string, string>; status?: string };
+type ProviderOrder = { id: string; amount: number; amount_paid?: number; amount_due?: number; currency: string; receipt: string; notes?: Record<string, string>; status?: string };
+
+// Only the server can authorize release of a bound attempt. Keep its binding:
+// a late capture must still be reconciled by the normal atomic capture path.
+export async function releaseUnpaidRazorpayInventory(orderId: string, actor: string) {
+  const order = (await checkoutRpc<StoredOrder[]>("list")).find(row => row.id === orderId);
+  if (!order || !actor || order.userId !== actor) throw new CheckoutError("Order does not belong to this customer.", 403);
+  if (order.paymentStatus !== "pending" || order.inventoryReleased) return order;
+  const attempt = await checkoutRpc<PaymentAttempt | null>("attempt", orderId);
+  if (!attempt || attempt.state === "rejected") return checkoutRpc<StoredOrder>("release", orderId, actor);
+  if (attempt.state !== "bound" || !attempt.provider_order_id || attempt.provider_order_id !== order.razorpayOrderId) {
+    throw new CheckoutError("Payment status is uncertain. Stock remains held until reconciliation; check My orders before retrying.");
+  }
+  const proof = await razorpayRead<ProviderOrder>(`orders/${encodeURIComponent(attempt.provider_order_id)}`);
+  if (proof.id !== attempt.provider_order_id || proof.amount !== attempt.amount || proof.currency !== "INR"
+    || proof.receipt !== attempt.receipt || proof.notes?.fanzzy_order_id !== orderId || proof.notes?.fanzzy_attempt !== attempt.token) {
+    throw new CheckoutError("Saved Razorpay order does not match. Stock remains held for review.");
+  }
+  const payments = await razorpayRead<{ count: number; items: RazorpayPayment[] }>(`orders/${encodeURIComponent(proof.id)}/payments`);
+  if (!Array.isArray(payments.items) || payments.count !== payments.items.length
+    || payments.items.some(payment => payment.order_id !== proof.id)) throw new CheckoutError("Payment status is incomplete. Stock remains held for reconciliation.");
+  const captured = payments.items.find(payment => payment.status === "captured" && payment.captured === true);
+  if (captured) {
+    const { finalizeRazorpayPayment } = await import("./razorpay-payment-sync");
+    const confirmed = await finalizeRazorpayPayment(captured);
+    if (!confirmed) throw new CheckoutError("Payment requires reconciliation.");
+    return confirmed;
+  }
+  if (!["created", "attempted"].includes(proof.status || "") || proof.amount_paid !== 0 || proof.amount_due !== attempt.amount
+    || payments.items.some(payment => payment.status !== "failed")) {
+    throw new CheckoutError("Payment is still processing. Stock remains held; check My orders before retrying.");
+  }
+  return checkoutRpc<StoredOrder>("release_unpaid", orderId, actor, { providerOrderId: proof.id });
+}
 
 export async function razorpayRead<T>(path: string): Promise<T> {
   const response = await fetch(`https://api.razorpay.com/v1/${path}`, {
@@ -60,7 +93,7 @@ export async function reconcileRazorpayAttempts() {
   const orders = await checkoutRpc<StoredOrder[]>("list");
   let captured = 0; let pending = 0;
   for (const order of orders) {
-    if (order.paymentStatus !== "pending" || !order.inventoryReserved || order.inventoryReleased) continue;
+    if (order.paymentStatus !== "pending" || !order.inventoryReserved) continue;
     const attempt = await checkoutRpc<PaymentAttempt | null>("attempt", order.id);
     let providerId = attempt?.provider_order_id || order.razorpayOrderId;
     if (!providerId && attempt && ["creating", "ambiguous"].includes(attempt.state)) {

@@ -5,11 +5,27 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { resolve, join, relative } from "node:path";
-import { pathToFileURL } from "node:url";
+import { getOnlineReturnEligibility } from "../lib/return-policy.ts";
+import { loadLocalPostgresBinaries, loadLocalPostgresClient } from "./local-postgres-runtime.mjs";
 
 const identifier = (name) => { if (!/^[a-z_][a-z0-9_]*$/i.test(name)) throw new Error("Invalid database field"); return `"${name}"`; };
-const privateVendorTables = ["vendor_users", "vendor_bank_accounts", "vendor_commission_rules", "vendor_sessions", "vendor_orders", "vendor_order_items", "vendor_order_status_history", "vendor_payouts", "vendor_payout_items", "vendor_notifications", "vendor_audit_logs"];
+const privateVendorTables = ["vendor_users", "vendor_bank_accounts", "vendor_commission_rules", "vendor_sessions", "vendor_orders", "vendor_order_items", "vendor_order_status_history", "vendor_payouts", "vendor_payout_items", "vendor_notifications", "vendor_audit_logs", "return_payout_details"];
 const knownTables = new Set(["products", "categories", "store_settings", "vendors", ...privateVendorTables]);
+const localCustomerSession = (request, secret) => {
+  const token = (request.headers.cookie || "").split(";").map((part) => part.trim()).find((part) => part.startsWith("fanzzy_customer_session="))?.slice("fanzzy_customer_session=".length);
+  if (!token || !secret) return null;
+  const [payload, signature, extra] = token.split(".");
+  if (!payload || !signature || extra !== undefined) return null;
+  const expected = createHmac("sha256", secret).update(payload).digest("base64url");
+  if (signature.length !== expected.length || !timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
+  try {
+    const session = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    const digits = String(session.phone || "").replace(/\D/g, "");
+    return session.kind === "session" && session.id === `phone:${digits}` && digits.length >= 10 && Number.isFinite(session.expiresAt) && session.expiresAt > Date.now() ? session : null;
+  } catch { return null; }
+};
+const parseReturnRequests = (value) => { try { const parsed = JSON.parse(value || "[]"); return Array.isArray(parsed) ? parsed : []; } catch { return []; } };
+const sameRecord = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 export async function startLocalDatabase(env, options = {}) {
   if (env.FANZZY_ENV !== "local-test" || !/^http:\/\/(127\.0\.0\.1|localhost):\d+\/local-db$/.test(env.NEXT_PUBLIC_SUPABASE_URL)) throw new Error("Local database requires explicit loopback local-test configuration.");
   const root = resolve(import.meta.dirname, "..");
@@ -46,9 +62,10 @@ export async function startLocalDatabase(env, options = {}) {
     ? configuredApiPort
     : snapshotMode ? 54322 : browserQa ? 54323 : 54321;
   if (relative(root, data).startsWith("..")) throw new Error("Local database must remain inside this project.");
-  const runtime = resolve(process.env.FANZZY_TEST_PG_RUNTIME || join(root, "../../../payment-audit-2026-10-19/db-test/node_modules"));
-  const { initdb, pg_ctl } = await import(pathToFileURL(join(runtime, "@embedded-postgres/windows-x64/dist/index.js")));
-  const { default: pg } = await import(pathToFileURL(join(runtime, "pg/lib/index.js")));
+  const [{ initdb, pg_ctl }, pg] = await Promise.all([
+    loadLocalPostgresBinaries(),
+    loadLocalPostgresClient(),
+  ]);
   mkdirSync(data, { recursive: true });
   if (!existsSync(join(data, "PG_VERSION"))) {
     console.log("Creating persistent local test database…");
@@ -58,7 +75,7 @@ export async function startLocalDatabase(env, options = {}) {
   try { execFileSync(pg_ctl, ["-D", data, "status"], { stdio: "pipe", windowsHide: true }); }
   // Keep pg_ctl's startup output outside the database directory. On Windows,
   // recovery syncs that directory and cannot reopen a log file held by pg_ctl.
-  catch { execFileSync(pg_ctl, ["-D", data, "-l", join(root, dataDirectory, "postgres-startup.log"), "-o", `-h 127.0.0.1 -p ${databasePort} -c max_connections=64`, "-w", "start"], { stdio: "ignore", windowsHide: true, timeout: 60000 }); started = true; }
+  catch { execFileSync(pg_ctl, ["-D", data, "-l", join(root, dataDirectory, `postgres-startup-${process.pid}.log`), "-o", `-h 127.0.0.1 -p ${databasePort} -c max_connections=64`, "-w", "start"], { stdio: "ignore", windowsHide: true, timeout: 60000 }); started = true; }
   const connection = { host: "127.0.0.1", port: databasePort, user: "postgres", password: "", ssl: false, statement_timeout: 15000, connectionTimeoutMillis: 5000 };
   let databaseName = "postgres";
   if (snapshotMode) {
@@ -91,7 +108,14 @@ export async function startLocalDatabase(env, options = {}) {
     alter table products add column if not exists barcode text;
     create unique index if not exists products_barcode_unique on products(barcode) where barcode is not null;
     create table if not exists vendors(id text primary key,slug text,business_name text,logo_url text,cover_url text,description text,featured boolean default false,status text default 'Active',store_visibility text default 'Visible');
-    create table if not exists local_test_meta(key text primary key,value text);`);
+    create table if not exists local_test_meta(key text primary key,value text);
+    create table if not exists return_payout_details(
+      request_id text primary key, user_id text not null, order_id text not null,
+      masked_destination text not null, encrypted_details text not null,
+      payout_id text, payout_status text, payout_amount_paise integer,
+      idempotency_key text, created_at timestamptz not null default now(),
+      updated_at timestamptz not null default now()
+    );`);
   // The original local bootstrap used text vendor IDs. Preserve those IDs and
   // data while installing the marketplace schema used by the server APIs.
   const vendorMigration = readFileSync(join(root, "supabase/migrations/20260822_vendor_marketplace.sql"), "utf8")
@@ -361,6 +385,7 @@ export async function startLocalDatabase(env, options = {}) {
   await pool.query(readFileSync(join(root, "supabase/migrations/20261118_purchase_orders.sql"), "utf8"));
   await pool.query(readFileSync(join(root, "supabase/migrations/20261125_physical_scanner_pos_upi.sql"), "utf8"));
   await pool.query(readFileSync(join(root, "supabase/migrations/20261128_pos_split_cash_upi.sql"), "utf8"));
+  await pool.query(readFileSync(join(root, "supabase/migrations/20261222_pos_legacy_variant_names.sql"), "utf8"));
   const localAppOrigin = (() => {
     try {
       const candidate = new URL(env.FANZZY_LOCAL_APP_ORIGIN || "http://localhost:3000");
@@ -393,6 +418,7 @@ export async function startLocalDatabase(env, options = {}) {
       if (url.pathname === "/health") { await pool.query("select 1"); send({ ready: true, database: "persistent-local-postgresql" }); return; }
       const service = request.headers.apikey === env.SUPABASE_SERVICE_ROLE_KEY && request.headers.authorization === `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`;
       const admin = service || isAdmin(request);
+      const customer = env.FANZZY_LOCAL_WRITABLE_SANDBOX === "1" && dataDirectory === ".local-writable-sandbox" ? localCustomerSession(request, env.CUSTOMER_AUTH_SECRET) : null;
       if (options.storage && await options.storage(request, response, { admin, url })) return;
       if (!service && request.headers.apikey !== env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY) { send({ message: "Local API key required" }, 401); return; }
       if (url.pathname === "/auth/v1/settings") { send({ external: { google: false } }); return; }
@@ -447,6 +473,45 @@ export async function startLocalDatabase(env, options = {}) {
       const table = url.pathname.slice("/rest/v1/".length);
       if (!knownTables.has(table)) { send({ code: "42P01", message: "This table is not available in the local test database" }, 404); return; }
       if (privateVendorTables.includes(table) && !service) { send({ message: "Server vendor credential required" }, 403); return; }
+      const postedSetting = Array.isArray(body) ? body.length === 1 ? body[0]?.key : null : body?.key;
+      const returnSettingKey = "local_test_refund_requests";
+      const customerReturnSetting = Boolean(!admin && customer && table === "store_settings" && (request.method === "POST" ? postedSetting === returnSettingKey : url.searchParams.get("key") === `eq.${returnSettingKey}`));
+      if (customerReturnSetting && request.method === "POST") {
+        const row = Array.isArray(body) && body.length === 1 ? body[0] : body;
+        if (!row || row.key !== returnSettingKey || typeof row.value !== "string" || row.value.length > 1_000_000) { send({ message: "Invalid return request" }, 400); return; }
+        const submitted = parseReturnRequests(row.value);
+        const client = await pool.connect();
+        try {
+          await client.query("begin");
+          const existing = (await client.query("select value from store_settings where key=$1 for update", [returnSettingKey])).rows[0];
+          const current = parseReturnRequests(existing?.value);
+          const own = current.filter((item) => item.userId === customer.id);
+          if (submitted.some((item) => item?.userId !== customer.id) || new Set(submitted.map((item) => item.id)).size !== submitted.length) throw new Error("Return requests must belong to the signed-in customer.");
+          const added = submitted.filter((item) => !own.some((saved) => saved.id === item.id));
+          const changed = own.filter((saved) => !submitted.some((item) => item.id === saved.id && sameRecord(item, saved)));
+          if (added.length === 1 && changed.length === 0 && submitted.length === own.length + 1) {
+            const item = added[0];
+            const orderRow = (await client.query("select value from store_settings where key='orders'")).rows[0];
+            const order = JSON.parse(orderRow?.value || "[]").find((entry) => entry.id === item.orderId);
+            if (!order || order.userId !== customer.id || !getOnlineReturnEligibility(order).eligible || current.some((entry) => entry.orderId === item.orderId && entry.userId === customer.id) ||
+                item.status !== "Requested" || item.requestType !== "Return" || !/^#RF-[A-Z0-9]{6,24}$/.test(item.id) ||
+                !Array.isArray(item.requestedItems) || !item.requestedItems.length) throw new Error("This return request is not available for the signed-in order.");
+          } else if (added.length === 0 && changed.length === 1 && submitted.length === own.length) {
+            const before = changed[0], after = submitted.find((item) => item.id === before.id);
+            const { returnJourney: previousJourney, ...previousRest } = before;
+            const { returnJourney: nextJourney, ...nextRest } = after || {};
+            const stripTracking = (journey) => { const { courierName, trackingNumber, dispatchedOn, trackingSubmittedAt, ...rest } = journey || {}; return rest; };
+            if (before.status !== "Approved" || !previousJourney || previousJourney.shipmentVerifiedAt || !sameRecord(previousRest, nextRest) ||
+                !sameRecord(stripTracking(previousJourney), stripTracking(nextJourney)) ||
+                !nextJourney?.courierName?.trim() || !nextJourney?.trackingNumber?.trim() || !/^\d{4}-\d{2}-\d{2}$/.test(nextJourney?.dispatchedOn || "")) throw new Error("Only your courier tracking can be updated.");
+          } else throw new Error("Return request changed while saving. Refresh and try again.");
+          const merged = [...current.filter((item) => item.userId !== customer.id), ...submitted];
+          await client.query("insert into store_settings(key,value,updated_at) values($1,$2,now()) on conflict(key) do update set value=excluded.value,updated_at=excluded.updated_at", [returnSettingKey, JSON.stringify(merged)]);
+          await client.query("commit");
+          send([{ key: returnSettingKey, value: JSON.stringify(submitted) }], 201);
+        } catch (error) { await client.query("rollback"); send({ message: error.message }, 400); } finally { client.release(); }
+        return;
+      }
       if (!["GET", "HEAD"].includes(request.method) && !admin) { send({ message: "Admin sign-in required for local database changes" }, 403); return; }
       const values = [], conditions = [];
       const add = (value) => { values.push(value); return `$${values.length}`; };
@@ -465,7 +530,7 @@ export async function startLocalDatabase(env, options = {}) {
       // The real-data preview still uses its separate, read-only snapshot.
       if (!admin && table === "products") conditions.push("status <> 'Draft'");
       if (!admin && table === "vendors") conditions.push("status = 'Active' and store_visibility = 'Visible'");
-      if (!admin && table === "store_settings") conditions.push(`(key = any(${add(publicSettings)}) or key like 'vendor_categories:%')`);
+      if (!admin && table === "store_settings" && !customerReturnSetting) conditions.push(`(key = any(${add(publicSettings)}) or key like 'vendor_categories:%')`);
       const where = conditions.length ? ` where ${conditions.join(" and ")}` : "";
       const publicVendorColumns = ["id", "slug", "business_name", "logo_url", "cover_url", "description", "featured", "status", "store_visibility"];
       let selection = url.searchParams.get("select") || "*";
@@ -485,7 +550,8 @@ export async function startLocalDatabase(env, options = {}) {
         const result = await pool.query(sql, values);
         const object = String(request.headers.accept || "").includes("application/vnd.pgrst.object");
         if (object && result.rows.length !== 1) { send({ code: "PGRST116", details: `${result.rows.length} rows`, message: "Expected one row" }, 406); return; }
-        send(object ? result.rows[0] : result.rows, 200, { "content-range": `${offset}-${Math.max(offset, offset + result.rowCount - 1)}/${total}` }); return;
+        const rows = customerReturnSetting ? result.rows.map((row) => ({ ...row, value: JSON.stringify(parseReturnRequests(row.value).filter((item) => item.userId === customer.id)) })) : result.rows;
+        send(object ? rows[0] : rows, 200, { "content-range": `${offset}-${Math.max(offset, offset + result.rowCount - 1)}/${total}` }); return;
       }
       if (request.method === "POST") {
         const rows = Array.isArray(body) ? body : [body], inserted = [];

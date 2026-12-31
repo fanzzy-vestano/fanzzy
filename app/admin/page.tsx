@@ -1,4 +1,6 @@
 "use client";
+import { localPreviewImageSource } from "../../lib/local-preview-image";
+import { resolveLocalOrderView } from "../../lib/local-order-view";
 /* eslint-disable @next/next/no-img-element -- This static Vinext admin uses native catalog, barcode and printable images without a Next image-optimization server. */
 import { revenueTrend, orderDistribution } from "./dashboard-presentation";
 import { activeReportSales } from "../../lib/report-sales";
@@ -17,9 +19,10 @@ import {
   ReceiptText, RotateCcw, Search, Settings, ShoppingBag, SlidersHorizontal,
   Tag, Trash2, Truck, UserRoundPlus, UsersRound, Wallet, X,
 } from "lucide-react";
-import { commitAtomicPosSale } from "../../lib/pos-sale-client";
+import { commitAtomicPosSale, readPendingPosSale, type PosSaleResult } from "../../lib/pos-sale-client";
 import { isValidIndianMobileNumber, isValidPhoneNumber, normalizeIndianMobileNumber, sanitizePhoneInput } from "../../lib/indian-mobile-number";
 import DelhiveryPickupSelect from "./DelhiveryPickupSelect";
+import PosSaleCompleteDialog from "./PosSaleCompleteDialog";
 import OffersDashboard from "./OffersManager";
 import { evaluateSalesPromotions, type SalesPromotion } from "../../lib/sales-promotions";
 import { loadSalesPromotions } from "../../lib/sales-promotions-store";
@@ -76,6 +79,8 @@ import {
 } from "../../lib/promotional-offers";
 import { parseMoneyValue, refundAmountForLineQuantity, returnReasons, summarizeReturnableOrder, type ReturnOrderSummary, type WalkInReturnRecord } from "../../lib/walk-in-returns";
 import { onlineRefundChoices, selectOnlineRefundItems, type OnlineRefundSelection } from "../../lib/online-refund-selection";
+import { getOnlineReturnEligibility } from "../../lib/return-policy";
+import { approveReturn, inspectReturn, receiveReturn, returnReadyForResolution, verifyReturnShipment, type ReturnJourney } from "../../lib/return-journey";
 import type { ProductPriceMode, ProductPricingRule } from "../../lib/product-pricing";
 import "../globals.css";
 import "../brand-polish.css";
@@ -90,6 +95,28 @@ import PurchaseOrdersWorkspace from "./PurchaseOrdersWorkspace.client";
 import InventoryWorkspace from "./InventoryWorkspace";
 
 const isLocalTestPreview = process.env.NEXT_PUBLIC_FANZZY_ENV === "local-test";
+const isLocalManualCodPayout = isLocalTestPreview && process.env.NEXT_PUBLIC_FANZZY_DATA_MODE === "production-snapshot";
+
+function CopyablePayoutDetail({ label, value }: { label: string; value: string }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [copyStatus, setCopyStatus] = useState<"" | "copied" | "selected">("");
+  const copy = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(value);
+      setCopyStatus("copied");
+    } catch {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+      setCopyStatus("selected");
+    }
+  };
+  return <div className="manual-cod-copy-row">
+    <label>{label}<input ref={inputRef} type="text" readOnly value={value} onFocus={(event) => event.currentTarget.select()} /></label>
+    <button className="module-secondary" type="button" onClick={() => void copy()}>Copy {label}</button>
+    <output role="status">{copyStatus === "copied" ? "Copied to clipboard" : copyStatus === "selected" ? "Selected — press Ctrl+C" : ""}</output>
+  </div>;
+}
 
 let walkInReturnRequestSequence = 0;
 
@@ -360,9 +387,13 @@ type RefundRequest = {
   selections?: OnlineRefundSelection[];
   requestedItemIds?: string[];
   requestedItems?: Array<{ orderItemId: string; quantity: number }>;
+  refundReference?: string;
+  refundProviderStatus?: string;
   exchangeDelivery?: ExchangeDeliveryDetails;
   exchangeDetails?: ExchangeRequestDetails;
   exchangeShipment?: ExchangeShipment;
+  returnJourney?: ReturnJourney;
+  codPayout?: { id: string; amountPaise: number; status: string; method: "UPI" | "Bank"; reference: string };
 };
 const parseExchangeDeliveryDetails = (value: unknown): ExchangeDeliveryDetails | undefined => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -472,9 +503,18 @@ const parseRefundRequests = (value: string | null | undefined): RefundRequest[] 
                 ),
             )
           : undefined,
+        refundReference: typeof request.refundReference === "string" ? request.refundReference : undefined,
+        refundProviderStatus: typeof request.refundProviderStatus === "string" ? request.refundProviderStatus : undefined,
         exchangeDelivery: parseExchangeDeliveryDetails(request.exchangeDelivery),
         exchangeDetails: parseExchangeRequestDetails(request.exchangeDetails),
         exchangeShipment: parseExchangeShipment(request.exchangeShipment),
+        returnJourney: request.returnJourney && typeof request.returnJourney === "object" &&
+          typeof request.returnJourney.returnId === "string" &&
+          typeof request.returnJourney.approvedAt === "string" &&
+          typeof request.returnJourney.dispatchDeadline === "string"
+          ? request.returnJourney : undefined,
+        codPayout: request.codPayout && /^pout_[A-Za-z0-9]+$/.test(request.codPayout.id)
+          ? request.codPayout : undefined,
       }))
       .filter((request) => request.orderId && request.userId);
   } catch {
@@ -773,7 +813,7 @@ function ImageAdjustmentPreview({
       onClick={() => { if (!dragged.current) onClick?.(); dragged.current = false; }}
       title={enabled ? "Drag to position the image" : "Photo adjustment is disabled"}
     >
-      {src ? <img src={src} alt={alt} draggable={false} style={imageTransformStyle(adjustments)} /> : <strong className="adjustment-preview-empty">Upload image</strong>}
+      {src ? <img src={localPreviewImageSource(src)} alt={alt} draggable={false} style={imageTransformStyle(adjustments)} /> : <strong className="adjustment-preview-empty">Upload image</strong>}
       {src && <span>{enabled ? "Drag" : "Adjustment off"}</span>}
     </div>
   );
@@ -852,6 +892,7 @@ type OrderRecord = {
   invoiceNumber?: string;
   date: string;
   createdAt?: string;
+  deliveredAt?: string;
   status: OrderStatus;
   returnStatus?: OrderReturnStatus;
   refundStatus?: string;
@@ -1545,7 +1586,7 @@ const ProductLibraryRow = memo(function ProductLibraryRow({
       </div>}
       <button className="product-list-main" onClick={() => onAction("open", product)}>
         <span className="module-row-number">{String(index + 1).padStart(2, "0")}</span>
-        <span className="product-row-thumb">{product.image ? <img src={product.image} alt="" /> : <i aria-hidden="true">✦</i>}</span>
+        <span className="product-row-thumb">{product.image ? <img src={localPreviewImageSource(product.image)} alt="" /> : <i aria-hidden="true">✦</i>}</span>
         <span className="product-row-copy">
           <strong>{product.name}</strong>
           <small>{product.category} · SKU {product.sku}</small>
@@ -2347,7 +2388,7 @@ function AdminDashboard() {
       }}>
         <div className="admin-brand">
           <a href={`${siteBasePath}/`} className="admin-brand-link" aria-label="Fanzzy control room, view storefront">
-            <span className="admin-brand-mark" aria-hidden="true"><img src={siteAsset("fanzzy-mark.png")} alt="" /></span>
+            <span className="admin-brand-mark" aria-hidden="true"><img src={localPreviewImageSource(`${siteAsset("fanzzy-mark.png")}?v=5c30513b67c2`)} alt="" /></span>
             <span><strong>Fanzzy</strong><small>Admin Portal</small></span>
           </a>
           <button
@@ -2505,7 +2546,7 @@ function AdminDashboard() {
             </p>
             <a className="admin-hero-cta" href={`${siteBasePath}/`} target="_blank" rel="noopener noreferrer">View Store <ArrowUpRight size={17} aria-hidden="true" /></a>
           </div>
-            <img className="admin-overview-art" src={siteAsset("admin-jewelry-hero.webp")} alt="" width={1536} height={512} />
+            <img className="admin-overview-art" src={localPreviewImageSource(siteAsset("admin-jewelry-hero.webp"))} alt="" width={1536} height={512} />
             <div className="dashboard-date-picker">
               <label className="date-control">
                 <CalendarDays size={16} aria-hidden="true" />
@@ -2658,7 +2699,7 @@ function AdminDashboard() {
               return <tr key={order.id}>
                 <td><strong>{order.id}</strong></td>
                 <td><span className="admin-recent-customer"><span className="admin-customer-initials" aria-hidden="true">{order.customerName.split(/\s+/).map((name) => name[0]).slice(0, 2).join("")}</span>{order.customerName || "Walk-in customer"}</span></td>
-                <td><span className="admin-recent-items">{image ? <img src={image} alt={firstItem?.name || ""} /> : <ShoppingBag size={22} aria-hidden="true" />}{quantity} {quantity === 1 ? "item" : "items"}</span></td>
+                <td><span className="admin-recent-items">{image ? <img src={localPreviewImageSource(image)} alt={firstItem?.name || ""} /> : <ShoppingBag size={22} aria-hidden="true" />}{quantity} {quantity === 1 ? "item" : "items"}</span></td>
                 <td className="admin-recent-amount">{order.total}</td>
                 <td><span className={`admin-order-badge status-${(order.returnStatus || order.status).toLowerCase()}`}>{order.returnStatus || order.status}</span></td>
                 <td>{new Date(`${order.date.slice(0, 10)}T12:00:00`).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })}</td>
@@ -2739,7 +2780,7 @@ function AdminDashboard() {
               {shownProducts.map((product) => (
                 <div className="table-row" key={product.sku}>
                   <div className="table-product">
-                    {product.image ? <img src={product.image} alt="" /> : <span className="admin-order-item-placeholder" aria-hidden="true">✦</span>}
+                    {product.image ? <img src={localPreviewImageSource(product.image)} alt="" /> : <span className="admin-order-item-placeholder" aria-hidden="true">✦</span>}
                     <span>
                       <strong>{product.name}</strong>
                       <small>{product.sku}</small>
@@ -4195,10 +4236,10 @@ function ProductImageScanner({
       <div className="scanner-stepper"><span className="active">01 Scan image</span><i>→</i><span className={status !== "idle" ? "active" : ""}>02 AI search</span><i>→</i><span className={matches.length ? "active" : ""}>03 Match details</span></div>
       {!preview && !cameraActive && <div className="scanner-dropzone"><span>✦</span><strong>Open live camera to scan a product</strong><small>Use the rear camera and keep the jewellery centered in frame.</small><div className="scanner-actions"><button className="module-primary" onClick={() => void startCamera()}>Open live camera</button></div></div>}
       {cameraActive && <div className="scanner-camera"><video ref={videoRef} autoPlay muted playsInline aria-label="Live product camera preview" /><p className="scanner-camera-hint">Center the product in the frame, then capture the photo.</p><div className="scanner-camera-actions"><button className="module-primary" onClick={capturePhoto}>Capture photo &amp; search</button><button className="module-secondary" onClick={stopCamera}>Cancel camera</button></div></div>}
-      {preview && <div className="scanner-query"><img src={preview} alt="Scanned product" /><div><p className="eyebrow">SCANNED IMAGE</p><strong>{status === "scanning" ? "Searching the product catalog…" : status === "error" ? "Scan could not be completed" : "Image ready"}</strong><small>{status === "scanning" ? `Comparing against ${products.length} product${products.length === 1 ? "" : "s"} images` : sourceFile?.name}</small><button className="module-secondary" onClick={() => { setPreview(""); setSourceFile(null); setMatches([]); setStatus("idle"); setError(""); }}>Scan another image</button></div></div>}
+      {preview && <div className="scanner-query"><img src={localPreviewImageSource(preview)} alt="Scanned product" /><div><p className="eyebrow">SCANNED IMAGE</p><strong>{status === "scanning" ? "Searching the product catalog…" : status === "error" ? "Scan could not be completed" : "Image ready"}</strong><small>{status === "scanning" ? `Comparing against ${products.length} product${products.length === 1 ? "" : "s"} images` : sourceFile?.name}</small><button className="module-secondary" onClick={() => { setPreview(""); setSourceFile(null); setMatches([]); setStatus("idle"); setError(""); }}>Scan another image</button></div></div>}
       {status === "scanning" && <div className="scanner-progress"><span className="status-light" /> AI visual search is comparing catalog images…</div>}
       {error && <p className="scanner-error">{error}</p>}
-      {status === "complete" && matches.length > 0 && <div className="scanner-results"><div className="scanner-results-heading"><div><p className="eyebrow">MATCHING PRODUCTS</p><h4>{matches[0].confidence >= 82 ? `${matches[0].confidence}% Match — Same Product Found` : "Visually Similar Products Found"}</h4></div><span>{matches.length} result{matches.length === 1 ? "" : "s"}</span></div><div className="scanner-match-list">{matches.map((match) => <article className="scanner-match-card" key={match.product.sku}><div className="scanner-match-image"><img src={match.variant?.image || match.product.image} alt={match.product.name} /><strong>{match.confidence}%</strong></div><div className="scanner-match-copy"><div className="scanner-match-title"><div><h5>{match.product.name}</h5><small>{match.product.sku} · {match.product.category}</small></div><span className={statusLabel(match.product) === "Active" ? "scanner-status active" : "scanner-status inactive"}>{statusLabel(match.product)}</span></div><p className="scanner-variant">Variant: <strong>{matchVariant(match)}</strong></p><div className="scanner-detail-grid"><span><small>Cost price / unit rate</small><strong>{match.product.cost}</strong></span><span><small>Selling price</small><strong>{match.product.price}</strong></span><span><small>MRP</small><strong>{mrp(match.product)}</strong></span><span><small>Offer price</small><strong>{offerPrice(match.product)}</strong></span><span><small>Available stock</small><strong>{matchStock(match)}</strong></span><span><small>Product ID / SKU</small><strong>{match.product.sku}</strong></span></div><div className="scanner-match-actions"><button className="module-secondary" onClick={() => onView(match.product)}>View Product</button><button className="module-secondary" onClick={() => onEdit(match.product)}>Edit Product</button><button className="module-primary" onClick={() => onUpdateStock(match.product)}>Update Stock</button></div></div></article>)}</div></div>}
+      {status === "complete" && matches.length > 0 && <div className="scanner-results"><div className="scanner-results-heading"><div><p className="eyebrow">MATCHING PRODUCTS</p><h4>{matches[0].confidence >= 82 ? `${matches[0].confidence}% Match — Same Product Found` : "Visually Similar Products Found"}</h4></div><span>{matches.length} result{matches.length === 1 ? "" : "s"}</span></div><div className="scanner-match-list">{matches.map((match) => <article className="scanner-match-card" key={match.product.sku}><div className="scanner-match-image"><img src={localPreviewImageSource(match.variant?.image || match.product.image)} alt={match.product.name} /><strong>{match.confidence}%</strong></div><div className="scanner-match-copy"><div className="scanner-match-title"><div><h5>{match.product.name}</h5><small>{match.product.sku} · {match.product.category}</small></div><span className={statusLabel(match.product) === "Active" ? "scanner-status active" : "scanner-status inactive"}>{statusLabel(match.product)}</span></div><p className="scanner-variant">Variant: <strong>{matchVariant(match)}</strong></p><div className="scanner-detail-grid"><span><small>Cost price / unit rate</small><strong>{match.product.cost}</strong></span><span><small>Selling price</small><strong>{match.product.price}</strong></span><span><small>MRP</small><strong>{mrp(match.product)}</strong></span><span><small>Offer price</small><strong>{offerPrice(match.product)}</strong></span><span><small>Available stock</small><strong>{matchStock(match)}</strong></span><span><small>Product ID / SKU</small><strong>{match.product.sku}</strong></span></div><div className="scanner-match-actions"><button className="module-secondary" onClick={() => onView(match.product)}>View Product</button><button className="module-secondary" onClick={() => onEdit(match.product)}>Edit Product</button><button className="module-primary" onClick={() => onUpdateStock(match.product)}>Update Stock</button></div></div></article>)}</div></div>}
       {status === "complete" && matches.length === 0 && <div className="scanner-no-match"><span>❌</span><h4>No Matching Product Found in Fanzzy</h4><p>The image did not reach the visual-match threshold against the current catalog.</p>{sourceFile && <button className="module-primary" onClick={() => onAddNew(sourceFile, preview)}>+ Add as New Product</button>}</div>}
     </section>
   );
@@ -5173,7 +5214,7 @@ function SettingsWorkspace({
   const [shipping, setShipping] = useState({
     freeAbove: "999",
     processing: "1–2 business days",
-    returns: "7 days",
+    returns: "4 days",
   });
   const [payments, setPayments] = useState<PaymentSettings>(defaultPaymentSettings);
   const [billDesign, setBillDesign] = useState<BillDesignSettings>(defaultBillDesignSettings);
@@ -5338,10 +5379,10 @@ function SettingsWorkspace({
           {selectedSection === "Bill design" && <div className="settings-form-grid bill-design-settings">
             <label className="settings-wide">Top logo<select value={billDesign.showLogo ? billDesign.logoAsset : "none"} onChange={(event) => setBillDesign((current) => ({ ...current, showLogo: event.target.value !== "none", logoAsset: event.target.value === "custom" ? "custom" : "fanzzy-mark.png" }))}><option value="fanzzy-mark.png">Fanzzy logo mark</option><option value="custom">Uploaded logo</option><option value="none">Text logo only</option></select></label>
             <label className="settings-wide">Upload logo PNG / JPG<input type="file" accept="image/png,image/jpeg" onChange={(event) => { const file = event.target.files?.[0]; if (!file) return; const reader = new FileReader(); reader.onload = () => { const result = typeof reader.result === "string" ? reader.result : ""; if (result) setBillDesign((current) => ({ ...current, showLogo: true, logoAsset: "custom", logoDataUrl: result })); }; reader.readAsDataURL(file); }} /><small className="settings-upload-name">{billDesign.logoDataUrl ? "Uploaded logo ready" : "Choose a logo image for the top of the bill."}</small></label>
-            {billDesign.showLogo && <div className="bill-logo-preview settings-wide"><img src={billDesign.logoDataUrl || "/fanzzy-mark.png"} alt="Bill logo preview" /><span>{billDesign.logoAsset === "custom" && billDesign.logoDataUrl ? "Custom logo" : "Fanzzy logo mark"}</span></div>}
+            {billDesign.showLogo && <div className="bill-logo-preview settings-wide"><img src={localPreviewImageSource(billDesign.logoDataUrl || "/fanzzy-mark.png")} alt="Bill logo preview" /><span>{billDesign.logoAsset === "custom" && billDesign.logoDataUrl ? "Custom logo" : "Fanzzy logo mark"}</span></div>}
             <label className="settings-wide">Bill QR code<select value={billDesign.showQrCode ? billDesign.qrCodeAsset : "none"} onChange={(event) => setBillDesign((current) => ({ ...current, showQrCode: event.target.value !== "none", qrCodeAsset: event.target.value === "custom" ? "custom" : "vestano-retail-qr-code.png" }))}><option value="vestano-retail-qr-code.png">Vestano QR code</option><option value="custom">Uploaded QR code</option><option value="none">No QR code</option></select></label>
             <label className="settings-wide">Upload QR code PNG / JPG<input type="file" accept="image/png,image/jpeg" onChange={(event) => { const file = event.target.files?.[0]; if (!file) return; const reader = new FileReader(); reader.onload = () => { const result = typeof reader.result === "string" ? reader.result : ""; if (result) setBillDesign((current) => ({ ...current, showQrCode: true, qrCodeAsset: "custom", qrCodeDataUrl: result })); }; reader.readAsDataURL(file); }} /><small className="settings-upload-name">{billDesign.qrCodeDataUrl ? "Uploaded QR code ready" : "Choose a QR image for the bill footer."}</small></label>
-            {billDesign.showQrCode && <div className="bill-logo-preview settings-wide"><img src={billDesign.qrCodeDataUrl || "/vestano-retail-qr-code.png"} alt="Bill QR code preview" /><span>{billDesign.qrCodeAsset === "custom" && billDesign.qrCodeDataUrl ? "Custom QR code" : "Vestano QR code"}</span></div>}
+            {billDesign.showQrCode && <div className="bill-logo-preview settings-wide"><img src={localPreviewImageSource(billDesign.qrCodeDataUrl || "/vestano-retail-qr-code.png")} alt="Bill QR code preview" /><span>{billDesign.qrCodeAsset === "custom" && billDesign.qrCodeDataUrl ? "Custom QR code" : "Vestano QR code"}</span></div>}
             <label>Logo / brand text<input value={billDesign.logoText} onChange={(event) => setBillDesign((current) => ({ ...current, logoText: event.target.value }))} placeholder="fanZZy" /></label>
             <label>Top tagline<input value={billDesign.tagline} onChange={(event) => setBillDesign((current) => ({ ...current, tagline: event.target.value }))} placeholder="JEWELLERY WITH INTENTION" /></label>
             <label>Separator style<select value={billDesign.separator} onChange={(event) => setBillDesign((current) => ({ ...current, separator: event.target.value as BillDesignSettings["separator"] }))}><option value="dotted">Dotted</option><option value="dashed">Dashed</option></select></label>
@@ -5976,7 +6017,7 @@ function CollectionsWorkspace({
               </label>
               <div className="product-image-upload collection-cover-upload marketing-form-wide">
                 {form.coverImage ? (
-                  <img src={form.coverImage} alt="Collection cover preview" />
+                  <img src={localPreviewImageSource(form.coverImage)} alt="Collection cover preview" />
                 ) : (
                   <span className="collection-cover-placeholder" aria-hidden="true">Cover</span>
                 )}
@@ -7502,7 +7543,7 @@ function PromotionOffersWorkspace({ onNotify }: { onNotify: (message: string) =>
         <div className="promotion-form-section"><h4>Offer basics</h4><div className="product-form-grid"><label>Offer name<input value={form.name} onChange={(event) => setForm((current) => ({ ...current, type: "bogo", buyQuantity: 1, name: event.target.value }))} placeholder="e.g. Bracelet · Buy 1 Get 3" /></label><label>Offer type<span className="field-help">Buy 1 Get X Free</span></label><label className="marketing-form-wide">Offer description<input value={form.description} onChange={(event) => setForm((current) => ({ ...current, description: event.target.value }))} placeholder="Explain what customers receive." /></label><label>Active status<select value={form.status} onChange={(event) => setForm((current) => ({ ...current, status: event.target.value as PromotionOfferStatus }))}><option>Active</option><option>Inactive</option><option>Archived</option></select></label><label>Start date/time<input type="datetime-local" value={form.startsAt} onChange={(event) => setForm((current) => ({ ...current, startsAt: event.target.value }))} /></label><label>End date/time<input type="datetime-local" value={form.endsAt} onChange={(event) => setForm((current) => ({ ...current, endsAt: event.target.value }))} /></label></div></div>
         <div className="promotion-form-section"><h4>Buy / get rules</h4><div className="product-form-grid"><label>Buy quantity<span className="field-help">1 item</span></label><label>Free quantity<select value={form.freeQuantity} onChange={(event) => setForm((current) => ({ ...current, type: "bogo", buyQuantity: 1, freeQuantity: Number(event.target.value) }))}><option value={1}>1 free</option><option value={2}>2 free</option><option value={3}>3 free</option><option value={4}>4 free</option></select></label><label>Minimum cart value<input type="number" min="0" value={form.minCartValue} onChange={(event) => setForm((current) => ({ ...current, minCartValue: Math.max(0, Number(event.target.value)) }))} /></label><label>Per-customer usage limit<input type="number" min="0" value={form.perCustomerLimit} onChange={(event) => setForm((current) => ({ ...current, perCustomerLimit: Math.max(0, Number(event.target.value)) }))} placeholder="0 = unlimited" /></label><label>Maximum total usage<input type="number" min="0" value={form.maxTotalUsage} onChange={(event) => setForm((current) => ({ ...current, maxTotalUsage: Math.max(0, Number(event.target.value)) }))} placeholder="0 = unlimited" /></label><label className="promotion-check"><input type="checkbox" checked={form.automatic} onChange={(event) => setForm((current) => ({ ...current, automatic: event.target.checked }))} /> Automatic offer</label>{!form.automatic && <label>Coupon code<input value={form.couponCode} onChange={(event) => setForm((current) => ({ ...current, couponCode: event.target.value.toUpperCase() }))} placeholder="FANZZYBOGO" /></label>}</div></div>
         <div className="promotion-form-section"><h4>Variant and size rule</h4><p className="promotion-form-intro">Only this product can qualify. Customers may mix its variants or sizes for the free items, and the same option can be used more than once when stock allows.</p></div>
-        <div className="promotion-form-section"><div className="promotion-selector-header"><div><h4>Choose one product</h4><p>Variants and sizes stay inside this product. Customers choose the paid option and their free options on the product page.</p></div><strong>{selectedProductId ? "1 product selected" : "Select 1 product"}</strong></div><input className="promotion-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search product, SKU or barcode…" /><div className="promotion-selector-list">{visibleCatalog.length ? visibleCatalog.map((product) => { const isSelected = product.id === selectedProductId; const options = productOptions(product); return <div className={`promotion-selector-product${isSelected ? " is-selected" : ""}`} key={product.id}><div className="promotion-product-heading"><img src={product.image} alt="" /><span><strong>{product.name}</strong><small>{product.sku}{product.barcode ? ` · Barcode ${product.barcode}` : ""} · {product.stock} in stock · ₹{product.price.toLocaleString("en-IN")}</small></span><button className={isSelected ? "module-secondary" : "module-secondary"} type="button" onClick={() => selectProduct(product)}>{isSelected ? "Deselect" : "Use this product"}</button></div>{isSelected && <><div className="promotion-selection-row"><span className="field-help">Buy 1: customer chooses any available variant or size.</span><span className="field-help">{form.eligibleFree.length ? `${form.eligibleFree.length} free option limit` : "All variants / sizes available free"}</span></div>{options.length ? <div className="promotion-variant-grid">{options.map((selection, index) => { const active = form.eligibleFree.some((item) => JSON.stringify(item) === JSON.stringify(selection)); const optionLabel = selection.size ? `Size ${selection.size}` : selection.variantName || `Option ${index + 1}`; return <div className="promotion-variant-option" key={JSON.stringify(selection)}><span><strong>{optionLabel}</strong><small>{selection.stock ?? product.stock} in stock · ₹{(selection.price || product.price).toLocaleString("en-IN")}</small></span><label title="Limit free item to this option"><input type="checkbox" checked={active} onChange={() => toggleFreeOption(selection)} /> Free option</label></div>; })}</div> : <p className="variant-empty">This product has no variants or sizes. The same product can be added for each free item.</p>}</>}</div>; }) : <p className="variant-empty">No products found. Add products in Products first, then return here.</p>}</div></div>
+        <div className="promotion-form-section"><div className="promotion-selector-header"><div><h4>Choose one product</h4><p>Variants and sizes stay inside this product. Customers choose the paid option and their free options on the product page.</p></div><strong>{selectedProductId ? "1 product selected" : "Select 1 product"}</strong></div><input className="promotion-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search product, SKU or barcode…" /><div className="promotion-selector-list">{visibleCatalog.length ? visibleCatalog.map((product) => { const isSelected = product.id === selectedProductId; const options = productOptions(product); return <div className={`promotion-selector-product${isSelected ? " is-selected" : ""}`} key={product.id}><div className="promotion-product-heading"><img src={localPreviewImageSource(product.image)} alt="" /><span><strong>{product.name}</strong><small>{product.sku}{product.barcode ? ` · Barcode ${product.barcode}` : ""} · {product.stock} in stock · ₹{product.price.toLocaleString("en-IN")}</small></span><button className={isSelected ? "module-secondary" : "module-secondary"} type="button" onClick={() => selectProduct(product)}>{isSelected ? "Deselect" : "Use this product"}</button></div>{isSelected && <><div className="promotion-selection-row"><span className="field-help">Buy 1: customer chooses any available variant or size.</span><span className="field-help">{form.eligibleFree.length ? `${form.eligibleFree.length} free option limit` : "All variants / sizes available free"}</span></div>{options.length ? <div className="promotion-variant-grid">{options.map((selection, index) => { const active = form.eligibleFree.some((item) => JSON.stringify(item) === JSON.stringify(selection)); const optionLabel = selection.size ? `Size ${selection.size}` : selection.variantName || `Option ${index + 1}`; return <div className="promotion-variant-option" key={JSON.stringify(selection)}><span><strong>{optionLabel}</strong><small>{selection.stock ?? product.stock} in stock · ₹{(selection.price || product.price).toLocaleString("en-IN")}</small></span><label title="Limit free item to this option"><input type="checkbox" checked={active} onChange={() => toggleFreeOption(selection)} /> Free option</label></div>; })}</div> : <p className="variant-empty">This product has no variants or sizes. The same product can be added for each free item.</p>}</>}</div>; }) : <p className="variant-empty">No products found. Add products in Products first, then return here.</p>}</div></div>
         <div className="promotion-form-actions"><button className="module-primary" onClick={() => void saveOffer()}>Save offer</button><button className="module-secondary" onClick={() => setFormOpen(false)}>Cancel</button></div>
       </div></div>}
     </section>
@@ -7799,7 +7840,7 @@ function PosRefundsWorkspace({ onNotify, embedded = false }: { onNotify: (messag
               const eligible = line.remainingEligible > 0;
               const returnedInPos = returnedInPosLineIds.has(line.id);
               return <div className={`return-line-card${selected ? " active" : ""}${eligible ? "" : " is-disabled"}`} key={line.id} aria-disabled={!eligible}>
-                {line.image ? <img src={line.image} alt="" /> : <span className="admin-order-item-placeholder" aria-hidden="true">✦</span>}
+                {line.image ? <img src={localPreviewImageSource(line.image)} alt="" /> : <span className="admin-order-item-placeholder" aria-hidden="true">✦</span>}
                 <span><strong>{line.productName}</strong><small>{line.sku}{line.variantName ? ` · ${line.variantName}` : ""}{line.size ? ` · Size ${line.size}` : ""}</small>{line.promotionLabel && <small>{line.promotionLabel}</small>}<label><input type="checkbox" checked={selected} disabled={!eligible} onChange={(event) => setSelectedReturnQuantities((current) => { const next = { ...current }; if (event.target.checked) next[line.id] = "1"; else delete next[line.id]; return next; })} /> Select for return</label></span>
                 <b>{line.quantity} bought</b>
                 <em>{line.previouslyReturned > 0 ? (line.remainingEligible > 0 ? `${line.previouslyReturned} refunded · ${line.remainingEligible} still eligible` : returnedInPos ? "Already returned in POS" : "Already refunded") : `${line.remainingEligible} eligible`}</em>
@@ -7861,6 +7902,7 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
+  const [refundIds, setRefundIds] = useState<Record<string, string>>({});
 
   useEffect(() => {
     let active = true;
@@ -7971,6 +8013,7 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
       (!record || record.refundStatus === "Pending");
     const refundAmountLabel = record ? formatAdminCurrency(record.refundAmount) : order.total;
     const refundReference = record?.refundReference || order.refundReference;
+    const enteredRefundId = refundReference || refundIds[refundKey] || "";
     return (
       <article className="cancelled-order-card" key={refundKey}>
         <div className="refund-request-card-head">
@@ -7986,7 +8029,7 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
           <div>
             <small>Payment &amp; refund</small>
             <strong>{orderPaymentLabel(order)}</strong>
-            <span>{noRefundRequired ? "No refund required" : refundCompleted ? "Refund completed" : refundPending ? `Refund pending · ${refundAmountLabel}` : "Refund status not recorded"}</span>
+            <span>{noRefundRequired ? "No refund required" : refundCompleted ? "Refund completed" : refundPending ? `${refundReference ? "Refund processing" : "Refund pending"} · ${refundAmountLabel}` : "Refund status not recorded"}</span>
           </div>
           <div>
             <small>Cancellation reason</small>
@@ -7998,19 +8041,38 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
           {fullOrder ? "Full order cancellation" : "Selected items"}
           {selectedItems.length ? ` · ${selectedItems.join(", ")}` : ""}
         </p>
-        {refundPending && (
+        {refundPending && order.razorpayPaymentId && (
           <div className="cancelled-order-refund-form">
+            <p>{refundReference
+              ? "Razorpay has this refund. Check its status again after Razorpay completes it."
+              : <>Open the original payment in Razorpay Test Mode, issue a {refundAmountLabel} refund there, then enter its refund ID here.</>}</p>
+            <label>
+              Razorpay payment ID
+              <input type="text" readOnly value={order.razorpayPaymentId} onFocus={(event) => event.currentTarget.select()} />
+            </label>
+            <a className="module-primary" href={razorpayPaymentDashboardUrl(order.razorpayPaymentId)} target="_blank" rel="noopener noreferrer">
+              {refundReference ? "View payment in Razorpay ↗" : "Open payment in Razorpay ↗"}
+            </a>
+            <label>
+              {refundReference ? "Razorpay refund ID" : "Refund ID from Razorpay"}
+              <input type="text" value={enteredRefundId} readOnly={Boolean(refundReference)}
+                onChange={(event) => setRefundIds((current) => ({ ...current, [refundKey]: event.target.value }))}
+                placeholder="rfnd_..." autoComplete="off" />
+            </label>
             <button
-              className="module-primary"
+              className="module-secondary"
               type="button"
-              disabled={busyOrderId !== null || !order.razorpayPaymentId}
-              onClick={() => void issueRazorpayRefund(order, record)}
+              disabled={busyOrderId !== null || !enteredRefundId.trim()}
+              onClick={() => void verifyRazorpayRefund(order, record, enteredRefundId)}
             >
               {busyOrderId === refundKey
-                ? "Issuing refund…"
-                : `Issue refund ${refundAmountLabel}`}
+                ? "Checking refund…"
+                : refundReference ? "Check Razorpay status" : "Verify Razorpay refund"}
             </button>
           </div>
+        )}
+        {refundPending && !order.razorpayPaymentId && (
+          <p className="cancelled-order-refund-record">The original Razorpay payment ID is missing. This refund cannot be matched to a payment.</p>
         )}
         {refundCompleted && (
           <p className="cancelled-order-refund-record">
@@ -8020,24 +8082,23 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
       </article>
     );
   };
-  const issueRazorpayRefund = async (
+  const verifyRazorpayRefund = async (
     order: OrderRecord,
     record?: CustomerCancellationRecord,
+    refundReference?: string,
   ) => {
     const refundKey = `${order.id}:${record?.id || "legacy"}`;
-    if (busyOrderId || !order.razorpayPaymentId) return;
-    const amount = record?.refundAmount ?? Number(order.total.replace(/[^0-9.]/g, ""));
-    if (!window.confirm(`Issue a ${formatAdminCurrency(amount)} refund through Razorpay? This cannot be reversed.`)) {
-      return;
-    }
+    if (busyOrderId || !order.razorpayPaymentId || !refundReference?.trim()) return;
     setBusyOrderId(refundKey);
     try {
       const response = await adminApiFetch("/admin/cancelled-order-refunds", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          action: "verify",
           orderId: order.id,
           cancellationRecordId: record?.id,
+          refundReference: refundReference.trim(),
         }),
       });
       const result = await response.json() as {
@@ -8047,7 +8108,7 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
         error?: string;
       };
       if (!response.ok || !result.order) {
-        throw new Error(result.error || "Razorpay refund could not be issued.");
+        throw new Error(result.error || "Razorpay refund could not be verified.");
       }
       const updatedOrder = normalizeOrderRecordForDisplay(result.order);
       if (updatedOrder) {
@@ -8056,12 +8117,17 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
         ));
       }
       window.dispatchEvent(new Event("fanzzy-orders-updated"));
-      onNotify(`${order.id} refund issued through Razorpay${result.refundReference ? ` · ${result.refundReference}` : ""}.`);
+      if (result.providerStatus === "processed") {
+        setRefundIds((current) => ({ ...current, [refundKey]: "" }));
+      }
+      onNotify(result.providerStatus === "pending"
+        ? `${order.id} refund is processing in Razorpay${result.refundReference ? ` · ${result.refundReference}` : ""}. Check its status again later.`
+        : `${order.id} Razorpay refund completed${result.refundReference ? ` · ${result.refundReference}` : ""}.`);
     } catch (refundError) {
       onNotify(
         refundError instanceof Error
           ? refundError.message
-          : "Razorpay refund could not be issued.",
+          : "Razorpay refund could not be verified.",
       );
     } finally {
       setBusyOrderId(null);
@@ -8074,8 +8140,8 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
           <p className="eyebrow">PAYMENTS &amp; CANCELLATIONS</p>
           <h2>Cancelled orders</h2>
           <p>
-            Review each customer cancellation and issue an eligible online refund
-            from the same card. Customer return requests stay separate.
+            Review each customer cancellation, open its payment in Razorpay, and
+            verify the refund here afterward. Customer return requests stay separate.
           </p>
         </div>
         <div className="module-summary refund-request-summary">
@@ -8102,7 +8168,7 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
                 <p className="eyebrow">CANCELLATION QUEUE</p>
                 <h3>Cancellation and refund status</h3>
                 <span>
-                  COD cancellations need no refund. Paid online cancellations show their refund action here.
+                  COD cancellations need no refund. Paid online cancellations link to Razorpay for a manual refund.
                 </span>
               </div>
             </div>
@@ -8112,10 +8178,10 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
           </section>
           {pendingRefunds.length > 0 && (
             <div className="refund-request-notice">
-              <strong>Secure Razorpay refund</strong>
+              <strong>Manual Razorpay refund</strong>
               <span>
-                The saved original payment and cancellation amount are verified on
-                the server before Razorpay receives a refund request.
+                Issue the refund in Razorpay Dashboard, then enter its refund ID here.
+                Fanzzy verifies the original payment and amount before recording it as complete.
               </span>
             </div>
           )}
@@ -8136,6 +8202,7 @@ function RefundRequestsWorkspace({
   const [onlineOrders, setOnlineOrders] = useState<OrderRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [returnRefundIds, setReturnRefundIds] = useState<Record<string, string>>({});
   const [customerType, setCustomerType] = useState<"online" | "walk-in">("online");
   const [exchangeApprovalRequest, setExchangeApprovalRequest] = useState<RefundRequest | null>(null);
   const [exchangeDeliveryDraft, setExchangeDeliveryDraft] = useState<ExchangeDeliveryDetails>({
@@ -8153,9 +8220,37 @@ function RefundRequestsWorkspace({
   const [exchangePickupDefaultTime, setExchangePickupDefaultTime] = useState("11:00");
   const [exchangePickupConfigError, setExchangePickupConfigError] = useState("");
   const [exchangePickupLoading, setExchangePickupLoading] = useState(false);
+  const [codRefundPreview, setCodRefundPreview] = useState<{ request: RefundRequest; amount: number } | null>(null);
+  const [codDestination, setCodDestination] = useState<{ maskedDestination: string; payoutId: string; status: string; destination: { method: "UPI"; upiId: string } | { method: "Bank"; holderName: string; accountNumber: string; ifsc: string } } | null>(null);
+  const [codDestinationLoading, setCodDestinationLoading] = useState(false);
+  const [codPayoutId, setCodPayoutId] = useState("");
+  const [codProcessedConfirmed, setCodProcessedConfirmed] = useState(false);
+  const [codRefundError, setCodRefundError] = useState("");
   const isExchangeWorkspace = requestType === "Exchange";
   const visibleRequests = requests.filter((request) => request.requestType === requestType);
   const requestedRequestCount = visibleRequests.filter((request) => request.status === "Requested").length;
+  const closeCodRefund = () => {
+    if (busyId === codRefundPreview?.request.id) return;
+    setCodRefundPreview(null);
+    setCodRefundError("");
+  };
+  const openCodRefund = async (request: RefundRequest, amount: number) => {
+    if (busyId || !Number.isFinite(amount) || amount < 1) return;
+    setCodRefundPreview({ request, amount });
+    setCodDestination(null);
+    setCodDestinationLoading(true);
+    setCodPayoutId("");
+    setCodProcessedConfirmed(false);
+    setCodRefundError("");
+    try {
+      const response = await adminApiFetch(`/admin/cod-return-refunds?requestId=${encodeURIComponent(request.id)}`);
+      const result = await response.json() as { destination?: typeof codDestination; error?: string };
+      if (!response.ok) throw new Error(result.error || "Payout details could not be loaded.");
+      setCodDestination(result.destination || null);
+    } catch (error) {
+      setCodRefundError(error instanceof Error ? error.message : "Payout details could not be loaded.");
+    } finally { setCodDestinationLoading(false); }
+  };
   const refundItemQuantities = (
     request: RefundRequest,
     choices: ReturnType<typeof onlineRefundChoices>,
@@ -8353,12 +8448,67 @@ function RefundRequestsWorkspace({
     };
   }, [exchangeShipmentKey, isExchangeWorkspace]);
 
+  const verifyReturnRefund = async (request: RefundRequest, refundReference: string) => {
+    if (busyId || !refundReference.trim()) return;
+    setBusyId(request.id);
+    try {
+      const response = await adminApiFetch("/admin/online-return-refunds", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ requestId: request.id, refundReference: refundReference.trim() }),
+      });
+      const result = await response.json() as {
+        error?: string; requests?: RefundRequest[]; orders?: OrderRecord[];
+        refundReference?: string; providerStatus?: string;
+      };
+      if (!response.ok) throw new Error(result.error || "Razorpay refund could not be verified.");
+      const next = Array.isArray(result.requests) ? parseRefundRequests(JSON.stringify(result.requests)) : [];
+      if (!next.length) throw new Error("Verified refund data could not be loaded.");
+      setRequests(next);
+      browserLocalStorage.setItem("fanzzy-refund-requests", JSON.stringify(next));
+      window.dispatchEvent(new Event("fanzzy-refund-requests-updated"));
+      if (Array.isArray(result.orders)) {
+        setOnlineOrders(result.orders.filter((order) => !order.posSale));
+        browserLocalStorage.setItem(dataCacheKey("fanzzy-orders"), JSON.stringify(result.orders));
+        window.dispatchEvent(new Event("fanzzy-orders-updated"));
+        window.dispatchEvent(new Event("fanzzy-products-updated"));
+      }
+      if (result.providerStatus === "processed") setReturnRefundIds((current) => ({ ...current, [request.id]: "" }));
+      onNotify(result.providerStatus === "pending"
+        ? `${request.id} refund is processing in Razorpay. Check its status again later.`
+        : `${request.id} Razorpay refund verified${result.refundReference ? ` · ${result.refundReference}` : ""}; stock restored.`);
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : "Razorpay refund could not be verified.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const updateStatus = async (request: RefundRequest, status: RefundRequestStatus) => {
     if (busyId) return;
-    const localTestOrder = onlineOrders.find((order) => order.id === request.orderId)?.localTestOrder === true;
+    if (status === "Approved" && request.requestType === "Return") {
+      const order = onlineOrders.find((candidate) => candidate.id === request.orderId);
+      const eligibility = order && getOnlineReturnEligibility(order, new Date(request.createdAt));
+      if (!eligibility?.eligible) {
+        onNotify(eligibility?.message || "The original delivered order could not be verified.");
+        return;
+      }
+    }
+    if (status === "Refunded" && request.requestType === "Return" && !returnReadyForResolution(request.returnJourney)) {
+      onNotify("Verify shipment and record a passed warehouse inspection before issuing the refund.");
+      return;
+    }
+    const refundOrder = onlineOrders.find((order) => order.id === request.orderId);
+    const localTestRefundSimulation = refundOrder?.localTestOrder === true &&
+      refundOrder.paymentMethod === "online" && refundOrder.paymentStatus === "paid" &&
+      !refundOrder.razorpayPaymentId;
+    if (status === "Refunded" && !localTestRefundSimulation) {
+      onNotify("Open the payment in Razorpay, issue the refund there, then verify its refund ID here.");
+      return;
+    }
     if (
       status === "Refunded" &&
-      !window.confirm(localTestOrder
+      !window.confirm(localTestRefundSimulation
         ? `Complete the local test refund for ${request.orderId}? This simulates the app status and stock update only; Razorpay will not be contacted.`
         : `Issue the calculated refund for ${request.orderId} through Razorpay? This cannot be reversed.`)
     ) {
@@ -8392,7 +8542,7 @@ function RefundRequestsWorkspace({
         window.dispatchEvent(new Event("fanzzy-refund-requests-updated"));
         window.dispatchEvent(new Event("fanzzy-orders-updated"));
         window.dispatchEvent(new Event("fanzzy-products-updated"));
-        onNotify(localTestOrder
+        onNotify(localTestRefundSimulation
           ? `${request.id} completed as a local test refund; stock restored`
           : `${request.id} refunded through Razorpay${result.refundReference ? ` · ${result.refundReference}` : ""}; stock restored`);
         return;
@@ -8403,6 +8553,8 @@ function RefundRequestsWorkspace({
         ? {
           ...item,
           status,
+          returnJourney: status === "Approved" && item.requestType === "Return"
+            ? item.returnJourney || approveReturn(item.id) : item.returnJourney,
           updatedAt: new Date().toISOString(),
         }
         : item);
@@ -8419,9 +8571,89 @@ function RefundRequestsWorkspace({
     }
   };
 
+  const recordCodRefund = async () => {
+    if (!codRefundPreview || busyId) return;
+    const { request } = codRefundPreview;
+    if (!codProcessedConfirmed || !codDestination || !codPayoutId.trim()) {
+      setCodRefundError("Enter the RazorpayX payout ID and confirm it is processed in Test Mode.");
+      return;
+    }
+    setBusyId(request.id);
+    setCodRefundError("");
+    try {
+      const response = await adminApiFetch("/admin/cod-return-refunds", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ requestId: request.id, payoutId: codPayoutId.trim(), processedConfirmed: true }),
+      });
+      const result = await response.json() as { error?: string; completed?: boolean; status?: string; payoutId?: string; requests?: RefundRequest[]; orders?: OrderRecord[] };
+      if (!response.ok) throw new Error(result.error || "COD refund could not be processed.");
+      if (!result.completed) throw new Error("The manual payout was not recorded.");
+      const next = Array.isArray(result.requests) ? parseRefundRequests(JSON.stringify(result.requests)) : [];
+      const updatedOrders = Array.isArray(result.orders) ? result.orders : [];
+      if (!next.length || !updatedOrders.length) throw new Error("Payout processed, but the updated data could not be loaded.");
+      browserLocalStorage.setItem("fanzzy-refund-requests", JSON.stringify(next));
+      browserLocalStorage.setItem(dataCacheKey("fanzzy-orders"), JSON.stringify(updatedOrders));
+      setRequests(next);
+      setOnlineOrders(updatedOrders.filter((order) => !order.posSale));
+      window.dispatchEvent(new Event("fanzzy-refund-requests-updated"));
+      window.dispatchEvent(new Event("fanzzy-orders-updated"));
+      window.dispatchEvent(new Event("fanzzy-products-updated"));
+      setCodRefundPreview(null);
+      onNotify(`${request.id} Test Mode payout recorded manually; local stock restored`);
+    } catch (error) {
+      setCodRefundError(error instanceof Error ? error.message : "COD refund could not be processed.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const advanceReturn = async (request: RefundRequest, action: "verify" | "receive" | "accept" | "reject") => {
+    if (busyId || request.requestType !== "Return" || request.status !== "Approved") return;
+    setBusyId(request.id);
+    try {
+      const remote = await fetchStoreSetting("refundRequests");
+      if (remote.error) throw new Error("Return records could not be loaded.");
+      const current = parseRefundRequests(remote.value);
+      const saved = current.find((item) => item.id === request.id);
+      if (!saved?.returnJourney) throw new Error("Approve this return first.");
+      const journey = action === "verify" ? verifyReturnShipment(saved.returnJourney)
+        : action === "receive" ? receiveReturn(saved.returnJourney)
+          : inspectReturn(saved.returnJourney, action === "accept" ? "accepted" : "rejected");
+      const next = current.map((item) => item.id === request.id
+        ? { ...item, status: action === "reject" ? "Rejected" as const : item.status,
+          returnJourney: journey, updatedAt: new Date().toISOString() } : item);
+      const error = await saveStoreSetting("refundRequests", JSON.stringify(next));
+      if (error) throw new Error("Return progress could not be saved.");
+      setRequests(next);
+      window.dispatchEvent(new Event("fanzzy-refund-requests-updated"));
+      onNotify(`${journey.returnId} updated`);
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : "Return progress could not be saved.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const approveExchange = async () => {
     const request = exchangeApprovalRequest;
-    if (!request || request.requestType !== "Exchange" || busyId) return;
+    if (!request || busyId || (request.requestType === "Return" && !returnReadyForResolution(request.returnJourney))) return;
+    const originalOrder = onlineOrders.find((order) => order.id === request.orderId);
+    let returnedLines: OnlineRefundSelection[] = [];
+    try {
+      returnedLines = originalOrder ? selectOnlineRefundItems(originalOrder,
+        request.requestedItems?.length ? request.requestedItems : (request.requestedItemIds || []).map((orderItemId) => ({ orderItemId, quantity: 1 }))) : [];
+    } catch {
+      setExchangeApprovalError("The returned product could not be matched to the order.");
+      return;
+    }
+    if (request.requestType === "Return" && (returnedLines.length !== 1 || returnedLines[0].quantity !== 1)) {
+      setExchangeApprovalError("An exchange can replace one returned unit. Use a refund for a multi-item return.");
+      return;
+    }
+    const replacementChoice = originalOrder && returnedLines[0]
+      ? onlineRefundChoices(originalOrder).find((choice) => choice.id === returnedLines[0].orderItemId)
+      : undefined;
     const delivery = {
       recipientName: exchangeDeliveryDraft.recipientName.trim(),
       phone: exchangeDeliveryDraft.phone.trim(),
@@ -8438,11 +8670,20 @@ function RefundRequestsWorkspace({
     try {
       const remote = await fetchStoreSetting("refundRequests");
       const current = parseRefundRequests(remote.value || browserLocalStorage.getItem("fanzzy-refund-requests"));
-      if (!current.some((item) => item.id === request.id && item.requestType === "Exchange")) {
+      if (!current.some((item) => item.id === request.id &&
+        (item.requestType === "Exchange" || (item.requestType === "Return" && returnReadyForResolution(item.returnJourney))))) {
         throw new Error("This exchange request is no longer available. Refresh the list and try again.");
       }
       const next = current.map((item) => item.id === request.id
-        ? { ...item, status: "Approved" as const, exchangeDelivery: delivery, updatedAt: new Date().toISOString() }
+        ? { ...item, status: "Approved" as const, requestType: "Exchange" as const,
+          returnJourney: item.returnJourney ? { ...item.returnJourney, resolution: "exchange" as const } : undefined,
+          exchangeDetails: item.exchangeDetails || (returnedLines[0] ? {
+            reason: "Approved return converted to exchange",
+            replacement: { key: returnedLines[0].orderItemId, productId: replacementChoice?.productId || "",
+              productName: returnedLines[0].productName, variantName: returnedLines[0].variantName,
+              size: returnedLines[0].size, image: "", stock: 0 },
+          } : undefined),
+          exchangeDelivery: delivery, updatedAt: new Date().toISOString() }
         : item);
       const error = await saveStoreSetting("refundRequests", JSON.stringify(next));
       if (error) throw new Error("Exchange request could not be approved.");
@@ -8510,7 +8751,10 @@ function RefundRequestsWorkspace({
     const isExchange = request.requestType === "Exchange";
     const order = onlineOrders.find((candidate) => candidate.id === request.orderId);
     const razorpayPaymentId = order?.razorpayPaymentId?.trim() || "";
-    const localTestOrder = order?.localTestOrder === true;
+    const localTestRefundSimulation = order?.localTestOrder === true &&
+      order.paymentMethod === "online" && order.paymentStatus === "paid" &&
+      !razorpayPaymentId;
+    const codOrder = order?.paymentMethod === "cod";
     const choices = order ? onlineRefundChoices(order) : [];
     const quantities = refundItemQuantities(request, choices);
     const requestedChoices = choices.filter((choice) => Boolean(quantities[choice.id]));
@@ -8518,6 +8762,7 @@ function RefundRequestsWorkspace({
     if (order && Object.keys(quantities).length) {
       try { preview = selectOnlineRefundItems(order, Object.entries(quantities).map(([orderItemId, quantity]) => ({ orderItemId, quantity: Number(quantity) }))); } catch { preview = null; }
     }
+    const previewAmount = preview?.reduce((total, selection) => total + selection.refundAmount, 0) || 0;
     const savedSelections = request.selections?.length ? request.selections : request.selection ? [request.selection] : [];
     const exchangeDetails = request.exchangeDetails;
 
@@ -8537,24 +8782,59 @@ function RefundRequestsWorkspace({
           </div>;
         })}</div> : <p className="return-alert return-alert-error">Customer-selected products could not be loaded. Approval is unavailable.</p>}
         {!isExchange && preview?.length ? <p className="online-refund-preview">Refund for {preview.map((selection) => `${selection.quantity} × ${selection.productName}`).join(", ")}: <strong>{formatAdminCurrency(preview.reduce((total, selection) => total + selection.refundAmount, 0))}</strong></p> : null}
-        {!isExchange && (razorpayPaymentId ? <p className="online-refund-payment-id">Razorpay payment ID: <code>{razorpayPaymentId}</code></p> : localTestOrder ? <p className="online-refund-preview">Local test order: complete a simulated refund to verify return status and stock. Razorpay will not be contacted.</p> : <p className="return-alert return-alert-error">The original Razorpay payment ID is missing, so this refund cannot be sent through Razorpay.</p>)}
+        {!isExchange && (codOrder ? <p className="online-refund-preview">{isLocalManualCodPayout ? "Cash on delivery return. After inspection, make the payout manually in RazorpayX Test Mode and record its ID here." : "Cash on delivery return. After inspection, send the refund to the chosen UPI ID or bank account through RazorpayX."}</p> : razorpayPaymentId ? <p className="online-refund-payment-id">Razorpay payment ID: <code>{razorpayPaymentId}</code></p> : localTestRefundSimulation ? <p className="online-refund-preview">Local test order: complete a simulated refund to verify return status and stock. Razorpay will not be contacted.</p> : <p className="return-alert return-alert-error">The original Razorpay payment ID is missing, so this refund cannot be sent through Razorpay.</p>)}
       </div>}
       {savedSelections.length > 0 && <p className="online-refund-preview">Selected {isExchange ? "exchange" : "return"}: {savedSelections.map((selection) => `${selection.quantity} × ${selection.productName}${selection.variantName ? ` · ${selection.variantName}` : ""}${selection.size ? ` · Size ${selection.size}` : ""}`).join(", ")}{isExchange ? "" : ` · ${formatAdminCurrency(savedSelections.reduce((total, selection) => total + selection.refundAmount, 0))}`}</p>}
       {isExchange && exchangeDetails && <section className="exchange-request-details">
         <div><small>Customer reason</small><strong>{exchangeDetails.reason}</strong>{exchangeDetails.reasonNote && <span>{exchangeDetails.reasonNote}</span>}</div>
         <div><small>Requested replacement</small><strong>{exchangeDetails.replacement ? [exchangeDetails.replacement.productName, exchangeDetails.replacement.variantName, exchangeDetails.replacement.size ? `Size ${exchangeDetails.replacement.size}` : ""].filter(Boolean).join(" · ") : "To be confirmed"}</strong>{exchangeDetails.replacement && <span>{exchangeDetails.replacement.stock} available when requested</span>}</div>
-        {exchangeDetails.evidenceImages?.length ? <div className="exchange-evidence"><small>Customer images</small><span>{exchangeDetails.evidenceImages.map((image, index) => <a href={image} key={image} target="_blank" rel="noreferrer"><img src={image} alt={`Customer exchange evidence ${index + 1}`} /></a>)}</span></div> : null}
+        {exchangeDetails.evidenceImages?.length ? <div className="exchange-evidence"><small>Customer images</small><span>{exchangeDetails.evidenceImages.map((image, index) => <a href={image} key={image} target="_blank" rel="noreferrer"><img src={localPreviewImageSource(image)} alt={`Customer exchange evidence ${index + 1}`} /></a>)}</span></div> : null}
       </section>}
       {isExchange && request.exchangeShipment && <section className="exchange-request-details">
         <div><small>Replacement shipment</small><strong>{request.exchangeShipment.awb || (request.exchangeShipment.status === "pending" ? "Creating shipment" : "Shipment needs attention")}</strong><span>{request.exchangeShipment.awb ? `Delhivery AWB · ${request.exchangeShipment.awb}` : request.exchangeShipment.error || "Awaiting a Delhivery AWB"}</span></div>
         <div><small>Live delivery status</small><strong>{request.exchangeShipment.liveStatus || (request.exchangeShipment.status === "created" ? "Manifested" : "Waiting")}</strong><span>{request.exchangeShipment.liveLocation || (request.exchangeShipment.pickupRequestStatus === "created" ? "Pickup scheduled" : request.exchangeShipment.pickupRequestError || "Tracking will update from Delhivery")}</span></div>
       </section>}
+      {!isExchange && request.returnJourney && <section className="exchange-request-details" aria-label="Return progress">
+        <div><small>Return ID</small><strong>{request.returnJourney.returnId}</strong><span>Dispatch deadline: {new Date(request.returnJourney.dispatchDeadline).toLocaleDateString("en-IN")}</span></div>
+        <div><small>Courier</small><strong>{request.returnJourney.courierName || "Awaiting customer dispatch"}</strong><span>{request.returnJourney.trackingNumber || "Tracking number not submitted"}{request.returnJourney.dispatchedOn ? ` · Dispatched ${request.returnJourney.dispatchedOn}` : ""}</span></div>
+        <div><small>Warehouse</small><strong>{request.returnJourney.inspectionResult === "accepted" ? "Inspection passed" : request.returnJourney.inspectionResult === "rejected" ? "Inspection failed" : request.returnJourney.receivedAt ? "Received, awaiting inspection" : request.returnJourney.shipmentVerifiedAt ? "Shipment verified" : "Awaiting shipment verification"}</strong></div>
+      </section>}
+      {!isExchange && request.status === "Approved" && <p className="online-refund-preview">
+        {returnReadyForResolution(request.returnJourney)
+          ? codOrder ? isLocalManualCodPayout ? "Product received and checked. Make the payout manually in RazorpayX Test Mode, then record its ID." : "Product received and checked. Verify the customer payout destination, then send or check the RazorpayX payout."
+            : razorpayPaymentId ? "Product received and checked. Open the original payment in Razorpay, issue the refund there, then verify its refund ID here."
+              : localTestRefundSimulation ? "Product received and checked. Complete the local simulated refund; Razorpay will not be contacted."
+                : "Product received and checked, but the original Razorpay payment ID is missing."
+          : request.returnJourney?.shipmentVerifiedAt
+            ? "Tracking verified. Receive and inspect the returned product before issuing a refund."
+            : "Approve the return and verify the customer's courier tracking before receiving the product."}
+      </p>}
+      {!isExchange && request.status === "Approved" && returnReadyForResolution(request.returnJourney) && !codOrder && Boolean(razorpayPaymentId) && (
+        <form className="cancelled-order-refund-form" onSubmit={(event) => {
+          event.preventDefault();
+          void verifyReturnRefund(request, request.refundReference || returnRefundIds[request.id] || "");
+        }}>
+          <p>{request.refundReference
+            ? "Razorpay has this refund. Check its status again after it finishes processing."
+            : `Refund ${formatAdminCurrency(previewAmount)} to the original payment in Razorpay Dashboard, then enter its refund ID below.`}</p>
+          <label>Razorpay payment ID<input type="text" readOnly value={razorpayPaymentId} onFocus={(event) => event.currentTarget.select()} /></label>
+          <a className="module-primary" href={razorpayPaymentDashboardUrl(razorpayPaymentId)} target="_blank" rel="noopener noreferrer">Open payment in Razorpay ↗</a>
+          <label>{request.refundReference ? "Razorpay refund ID" : "Refund ID from Razorpay"}
+            <input type="text" autoComplete="off" placeholder="rfnd_..." value={request.refundReference || returnRefundIds[request.id] || ""}
+              readOnly={Boolean(request.refundReference)}
+              onChange={(event) => setReturnRefundIds((current) => ({ ...current, [request.id]: event.target.value }))} />
+          </label>
+          <button className="module-secondary" type="submit" disabled={busyId !== null || !(request.refundReference || returnRefundIds[request.id] || "").trim()}>
+            {busyId === request.id ? "Checking refund…" : request.refundReference ? "Check Razorpay status" : "Verify Razorpay refund"}
+          </button>
+        </form>
+      )}
       <div className="refund-request-actions">
-        {request.status === "Requested" && (isExchange ? <><button className="module-primary" type="button" disabled={busyId !== null || !requestedChoices.length} onClick={() => openExchangeApproval(request)}>Review &amp; approve</button><button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Rejected")}>Reject</button></> : <><button className="module-primary" type="button" disabled={busyId !== null || !preview?.length || (!razorpayPaymentId && !localTestOrder)} onClick={() => void updateStatus(request, "Refunded")}>{busyId === request.id ? "Issuing refund…" : localTestOrder ? "Complete local test refund" : "Issue refund in Razorpay"}</button><button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Rejected")}>Reject</button></>)}
-        {request.status === "Approved" && (isExchange ? request.exchangeShipment?.awb ? <span className="refund-request-closed">Replacement shipment created · Delhivery will update delivery automatically</span> : <><span className="refund-request-closed">Exchange approved · create the replacement shipment</span><button className="module-primary" type="button" disabled={busyId !== null || exchangePickupLoading || Boolean(exchangePickupConfigError)} onClick={() => openExchangeShipment(request)}>Create Delhivery replacement</button></> : <button className="module-primary" type="button" disabled={busyId !== null || (!razorpayPaymentId && !localTestOrder)} onClick={() => void updateStatus(request, "Refunded")}>{busyId === request.id ? "Issuing refund…" : localTestOrder ? "Complete local test refund" : "Issue refund in Razorpay"}</button>)}
+        {request.status === "Requested" && (isExchange ? <><button className="module-primary" type="button" disabled={busyId !== null || !requestedChoices.length} onClick={() => openExchangeApproval(request)}>Review &amp; approve</button><button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Rejected")}>Reject</button></> : <><button className="module-primary" type="button" disabled={busyId !== null || !preview?.length} onClick={() => void updateStatus(request, "Approved")}>Approve return</button><button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Rejected")}>Reject</button></>)}
+        {request.status === "Approved" && (isExchange ? request.exchangeShipment?.awb ? <span className="refund-request-closed">Replacement shipment created · Delhivery will update delivery automatically</span> : <><span className="refund-request-closed">Exchange approved · create the replacement shipment</span><button className="module-primary" type="button" disabled={busyId !== null || exchangePickupLoading || Boolean(exchangePickupConfigError)} onClick={() => openExchangeShipment(request)}>Create Delhivery replacement</button></> : !request.returnJourney ? <button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Approved")}>Start return shipment</button> : request.returnJourney.inspectionResult === "rejected" ? <span className="refund-request-closed">Warehouse inspection failed · contact customer</span> : !request.returnJourney.trackingNumber ? <span className="refund-request-closed">Waiting for customer courier tracking</span> : !request.returnJourney.shipmentVerifiedAt ? <button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void advanceReturn(request, "verify")}>Verify shipment and dispatch date</button> : !request.returnJourney.receivedAt ? <button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void advanceReturn(request, "receive")}>Mark received by warehouse</button> : !request.returnJourney.inspectedAt ? <><button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void advanceReturn(request, "accept")}>Inspection passed</button><button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => void advanceReturn(request, "reject")}>Inspection failed</button></> : <>{(codOrder || localTestRefundSimulation) && <button className="module-primary" type="button" disabled={busyId !== null || (codOrder && !preview?.length)} onClick={() => codOrder ? void openCodRefund(request, previewAmount) : void updateStatus(request, "Refunded")}>{busyId === request.id ? "Processing…" : codOrder ? "Record manual payout" : "Complete local test refund"}</button>}<button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => openExchangeApproval(request)}>Arrange exchange</button></>)}
         {request.status === "Rejected" && <span className="refund-request-closed">No further action</span>}
         {request.status === "Delivered" && isExchange && <span className="refund-request-closed">Replacement delivered by Delhivery</span>}
-        {request.status === "Refunded" && <span className="refund-request-closed">{isExchange ? "Exchange completed" : "Refund completed"}</span>}
+        {request.status === "Refunded" && <span className="refund-request-closed">{isExchange ? "Exchange completed" : request.codPayout?.status === "manual_test_recorded" ? `Manual Test Mode payout recorded · ${request.codPayout.id}` : request.codPayout ? `RazorpayX payout processed · ${request.codPayout.id}` : "Refund completed"}</span>}
       </div>
     </article>;
   };
@@ -8579,9 +8859,45 @@ function RefundRequestsWorkspace({
         <div className="refund-request-notice"><strong>POS refund</strong><span>Search for the original POS sale, then record the returned item, inventory outcome, and refund payment details.</span></div>
         <PosRefundsWorkspace onNotify={onNotify} embedded />
       </> : <>
-        <div className="refund-request-notice"><strong>{isExchangeWorkspace ? "Exchange fulfilment" : "Online returns"}</strong><span>{isExchangeWorkspace ? "Approving an exchange never triggers a Razorpay refund. Arrange the replacement fulfilment after approval." : "Returns are verified before a Razorpay refund is issued."}</span></div>
+        <div className="refund-request-notice"><strong>{isExchangeWorkspace ? "Exchange fulfilment" : "Online returns"}</strong><span>{isExchangeWorkspace ? "Approving an exchange never triggers a Razorpay refund. Arrange the replacement fulfilment after approval." : isLocalManualCodPayout ? "After inspection, refund online payments in Razorpay Dashboard and verify the refund ID here. Make COD payouts manually in RazorpayX Test Mode, then record the payout ID." : "After tracking verification, receive and inspect the returned product. Refund online payments in Razorpay Dashboard and verify the refund ID here; send collected COD refunds to the customer's UPI or bank account through RazorpayX."}</span></div>
         {loading ? <div className="refund-request-empty">Loading {isExchangeWorkspace ? "exchange" : "refund"} requests…</div> : visibleRequests.length ? <div className="refund-request-list">{visibleRequests.map(renderOnlineRequest)}</div> : <div className="refund-request-empty"><strong>No {isExchangeWorkspace ? "exchange" : "refund"} requests yet</strong><span>Requests from delivered customer orders will appear here.</span></div>}
       </>}
+      {codRefundPreview && (
+        <div className="product-modal-backdrop exchange-approval-backdrop" onClick={closeCodRefund}>
+          <section className="product-detail-card exchange-approval-modal" role="dialog" aria-modal="true" aria-labelledby="cod-refund-title" onClick={(event) => event.stopPropagation()}>
+            <button className="product-modal-close" type="button" onClick={closeCodRefund} disabled={busyId === codRefundPreview.request.id} aria-label="Close COD refund">×</button>
+            <div className="product-detail-copy">
+              <p className="eyebrow">MANUAL RAZORPAYX TEST PAYOUT</p>
+              <h3 id="cod-refund-title">Record manual COD refund</h3>
+              <p className="exchange-approval-intro">Open RazorpayX, switch to Test Mode, and make the payout there. When its status is processed, enter the payout ID below. Fanzzy does not initiate the payout.</p>
+              <div className="exchange-approval-reference">
+                <span><small>Return request</small><strong>{codRefundPreview.request.id}</strong></span>
+                <span><small>Original order</small><strong>{codRefundPreview.request.orderId}</strong></span>
+                <span><small>Amount to return</small><strong>{formatAdminCurrency(codRefundPreview.amount)}</strong></span>
+              </div>
+              <a className="module-secondary manual-cod-dashboard-link" href="https://x.razorpay.com/auth" target="_blank" rel="noopener noreferrer">Open RazorpayX Test Mode ↗</a>
+              <form className="exchange-approval-form" onSubmit={(event) => { event.preventDefault(); void recordCodRefund(); }}>
+                {codDestinationLoading ? <p className="exchange-approval-wide">Loading customer&apos;s payout destination…</p> : codDestination ? <div className="manual-cod-destination exchange-approval-wide">
+                  <strong>Customer payout destination</strong>
+                  {codDestination.destination.method === "UPI"
+                    ? <CopyablePayoutDetail label="UPI ID" value={codDestination.destination.upiId} />
+                    : <><CopyablePayoutDetail label="Account holder" value={codDestination.destination.holderName} /><CopyablePayoutDetail label="Account number" value={codDestination.destination.accountNumber} /><CopyablePayoutDetail label="IFSC" value={codDestination.destination.ifsc} /></>}
+                  {codDestination.payoutId && <p>Recorded payout: <code>{codDestination.payoutId}</code> · {codDestination.status}</p>}
+                </div> : <p className="exchange-approval-wide">Waiting for the customer to save a UPI ID or bank account in My orders.</p>}
+                <label className="exchange-approval-wide">Processed payout ID
+                  <input required pattern="pout_[A-Za-z0-9]{6,}" autoComplete="off" placeholder="pout_..." value={codPayoutId} onChange={(event) => setCodPayoutId(event.target.value)} />
+                </label>
+                <label className="cod-refund-check exchange-approval-wide"><input type="checkbox" checked={codProcessedConfirmed} onChange={(event) => setCodProcessedConfirmed(event.target.checked)} /><span>I verified this payout is processed in RazorpayX Test Mode.</span></label>
+                {codRefundError && <p className="exchange-approval-error" role="alert">{codRefundError}</p>}
+                <div className="product-detail-actions exchange-approval-actions">
+                  <button className="module-secondary" type="button" disabled={busyId === codRefundPreview.request.id} onClick={closeCodRefund}>Cancel</button>
+                  <button className="module-primary" type="submit" disabled={busyId === codRefundPreview.request.id || !codProcessedConfirmed || !codDestination || !codPayoutId.trim()}>{busyId === codRefundPreview.request.id ? "Recording…" : "Record manual refund"}</button>
+                </div>
+              </form>
+            </div>
+          </section>
+        </div>
+      )}
       {exchangeApprovalRequest && (
         <div className="product-modal-backdrop exchange-approval-backdrop" onClick={closeExchangeApproval}>
           <section
@@ -8707,7 +9023,13 @@ function OrdersWorkspace({
   searchQuery?: string;
 }) {
   const [orders, setOrders] = useState<OrderRecord[]>(adminOrders);
-  const [filter, setFilter] = useState<OrderDateFilter>("this-month");
+  const localOrderView = resolveLocalOrderView({ environment: process.env.NEXT_PUBLIC_FANZZY_ENV,
+    mode: process.env.NEXT_PUBLIC_FANZZY_DATA_MODE, view: process.env.NEXT_PUBLIC_FANZZY_LOCAL_ORDER_VIEW,
+    pathname: typeof window === "undefined" ? "" : window.location.pathname,
+    search: typeof window === "undefined" ? "" : window.location.search });
+  const copiedLiveOrdersOnly = isLocalTestPreview && localOrderView === "copied-live-only";
+  const includesLocalTestOrders = isLocalTestPreview && localOrderView === "all-local-orders";
+  const [filter, setFilter] = useState<OrderDateFilter>(copiedLiveOrdersOnly || includesLocalTestOrders ? "all-time" : "this-month");
   const [statusFilter, setStatusFilter] = useState<OrderStatusFilter>("all");
   const [fromDate, setFromDate] = useState(() => `${reportDateKey(new Date()).slice(0, 8)}01`);
   const [toDate, setToDate] = useState(() => reportDateKey(new Date()));
@@ -9099,7 +9421,8 @@ function OrdersWorkspace({
   };
   const updateOrderStatus = (status: OrderStatus) => {
     if (!selectedOrder) return;
-    const updated = { ...selectedOrder, status };
+    const updated = { ...selectedOrder, status,
+      deliveredAt: status === "Delivered" ? selectedOrder.deliveredAt || new Date().toISOString() : selectedOrder.deliveredAt };
     setSelectedOrder(updated);
     persistOrders(
       orders.map((order) => (order.id === updated.id ? updated : order)),
@@ -9218,6 +9541,9 @@ function OrdersWorkspace({
         <span>
           <i className="status-light" />
           {filteredOrders.length} orders found
+          {copiedLiveOrdersOnly && " · Copied live orders only"}
+          {includesLocalTestOrders && " · Includes local test orders"}
+          {copiedLiveOrdersOnly && <a href="/admin?local-orders=all"> · Include local test orders</a>}
         </span>
         <span className={`orders-live-status${ordersSyncError ? " is-error" : ""}`} role={ordersSyncError ? "alert" : "status"}>
           <i className="status-light" />
@@ -9340,7 +9666,7 @@ function OrdersWorkspace({
                 return <section className="admin-customer-details admin-delhivery-timeline-card"><p className="eyebrow">LIVE DELIVERY TIMELINE</p><ol className="tracking-stage-list" aria-label="Delhivery delivery progress">{delhiveryTimelineStages.map((stage, index) => { const current = index === currentStage; const completed = index < currentStage; const scan = scans.find((candidate) => stage.match.test(`${candidate.status} ${candidate.instructions || ""}`)); const date = scan?.date || (current ? selectedOrder.delhiveryLiveStatusDate : index === 0 ? selectedOrder.delhiveryShipmentCreatedAt || selectedOrder.createdAt : index === 1 ? selectedOrder.delhiveryPickupRequestDate : ""); const detail = current ? index === 2 && selectedOrder.delhiveryLiveLocation ? `Moving through ${selectedOrder.delhiveryLiveLocation}.` : index === 3 ? "Your parcel is out for delivery today." : index === 4 ? "Your order has been delivered." : index === 1 ? "Pickup has been scheduled with Delhivery." : "Your parcel is being prepared." : completed ? "Completed" : "Waiting for update"; return <li className={`${completed ? "completed " : ""}${current ? "current" : "upcoming"}`} aria-current={current ? "step" : undefined} key={stage.key}><span className="tracking-stage-dot" /><div><strong>{stage.label}</strong><small>{detail}</small>{date && <time>{delhiveryTimelineDate(date)}</time>}</div></li>; })}</ol>{scans.length > 0 && <div className="tracking-scan-summary"><strong>Latest courier scan</strong><span>{scans[0].status}{scans[0].location ? ` · ${scans[0].location}` : ""}</span>{scans[0].date && <time>{delhiveryTimelineDate(scans[0].date)}</time>}</div>}</section>;
               })()}
               <section className="admin-customer-details"><p className="eyebrow">CUSTOMER &amp; ORDER IDS</p><dl><div><dt>Order ID</dt><dd>{selectedOrder.id}</dd></div><div className="admin-customer-account"><dt>Customer Account ID</dt><dd>{selectedOrder.userId || "Legacy / guest order"}</dd></div><div><dt>Name</dt><dd>{selectedOrder.customerName || "Not provided"}</dd></div><div><dt>Login mobile</dt><dd>{selectedOrder.userPhone || selectedOrder.phone || "Not provided"}</dd></div><div><dt>Email</dt><dd>{selectedOrder.email || selectedOrder.userEmail || "Not provided"}</dd></div><div><dt>WhatsApp</dt><dd>{selectedOrder.phone || "Not provided"}</dd></div><div><dt>Fulfilment</dt><dd>{selectedOrder.fulfillmentMethod === "pickup" ? `Pickup from ${selectedOrder.pickupHubName || "hub"}` : "Delivery"}</dd></div><div className="admin-customer-address"><dt>{selectedOrder.fulfillmentMethod === "pickup" ? "Pickup hub / place" : "Delivery address"}</dt><dd>{selectedOrder.fulfillmentMethod === "pickup" ? `${selectedOrder.pickupHubName || "Hub"} · ${selectedOrder.pickupHubPlace || selectedOrder.address || "Place not saved"}` : selectedOrder.address || "Not provided"}</dd></div></dl>{selectedOrder.razorpayPaymentId && <button className="module-secondary admin-restore-payment-details" type="button" onClick={() => void restoreOrderDetailsFromRazorpay()}>Restore delivery details from Razorpay</button>}</section>
-              {Array.isArray(selectedOrder.items) && selectedOrder.items.length ? <section className="admin-order-items"><p className="eyebrow">ITEMS IN THIS ORDER · {selectedOrder.items.length} LINES</p><div>{selectedOrder.items.map((rawItem, itemIndex) => { const item = normalizeOrderItemForDisplay(rawItem, itemIndex); const product = getOrderedProduct(item); const displayName = getOrderedItemDisplayName(item, product); const size = item.size || item.name.match(/(?:^| · )Size (.+)$/i)?.[1] || ""; const variant = item.variantName || (item.name.includes(" · ") ? item.name.split(" · ").slice(1).filter((part) => !/^Size /i.test(part)).join(" · ") : ""); const promotion = item.promotion; const promotionRole = promotion?.role === "free" ? "FREE ITEM" : promotion?.role === "bundle" ? "BUNDLE ITEM" : "PAID ITEM"; const selectedVariant = size ? product?.variants.find((candidate) => String(candidate.size || candidate.name).trim().replace(/^size\s+/i, "").toLowerCase() === size.trim().replace(/^size\s+/i, "").toLowerCase()) : variant ? product?.variants.find((candidate) => candidate.name.trim().toLowerCase() === variant.trim().toLowerCase()) : undefined; const selectionStock = selectedVariant?.stock ?? product?.stock; const displayImage = item.variantImage || selectedVariant?.image || item.image || product?.image; const imageAlt = variant ? `${displayName} variant` : displayName; return <article key={`${selectedOrder.id}-${item.productId || item.name}-${variant}-${size}-${promotion?.groupId || "legacy"}-${itemIndex}`}><>{displayImage ? <button className="admin-order-image-button" type="button" onClick={() => setEnlargedOrderImage({ src: displayImage, alt: imageAlt })} aria-label={`Enlarge ${imageAlt}`}><img src={displayImage} alt={imageAlt} /></button> : <span className="admin-order-item-placeholder" aria-hidden="true">✦</span>}</><span><strong>{displayName}</strong>{promotion && <small className={`admin-order-promotion ${promotion.role === "free" ? "is-free" : ""}`}>{promotionRole} · {promotion.label}</small>}{product ? <><small>{product.category} · SKU {product.sku}</small><small>Current {size ? `size ${size}` : variant ? "variant" : "product"} stock: {selectionStock} · {product.status}</small></> : <small>Product no longer in the catalog</small>}{variant && <small>Selected variant: {variant}{displayImage ? " · Variant image shown" : ""}</small>}{size && <small>Selected size: {size}</small>}{promotion && promotion.regularPrice !== promotion.linePrice && <small>Regular value: {formatAdminCurrency(promotion.regularPrice)} · Allocated price: {item.price}</small>}<em>Quantity ordered: {item.quantity}</em></span><b>{item.price}</b></article>; })}</div></section> : <section className="admin-order-items admin-order-item-repair"><p className="eyebrow">ADD MISSING ORDER DETAILS</p><p>This older paid order has no saved product information. Select the product and variant to restore its order record.</p><div className="admin-order-item-repair-fields"><label>Product<select value={orderItemDraft.productId} onChange={(event) => { const product = catalogProducts.find((candidate) => candidate.id === event.target.value); setOrderItemDraft({ productId: event.target.value, variantName: "", quantity: "1", price: product ? `₹${product.price.toLocaleString("en-IN")}` : "" }); }}><option value="">Select product</option>{catalogProducts.map((product) => <option key={product.id} value={product.id}>{product.name} · {product.sku}</option>)}</select></label>{draftProduct?.variants.length ? <label>Variant<select value={orderItemDraft.variantName} onChange={(event) => setOrderItemDraft((current) => ({ ...current, variantName: event.target.value }))}><option value="">Select variant</option>{draftProduct.variants.map((variant, index) => <option key={`${variant.name}-${index}`} value={variant.name}>{variant.name || `Option ${index + 1}`}</option>)}</select></label> : null}<label>Quantity<input type="number" min="1" value={orderItemDraft.quantity} onChange={(event) => setOrderItemDraft((current) => ({ ...current, quantity: event.target.value }))} /></label><label>Price<input value={orderItemDraft.price} onChange={(event) => setOrderItemDraft((current) => ({ ...current, price: event.target.value }))} placeholder="₹0" /></label></div>{draftProduct && <div className="admin-order-item-repair-preview">{orderItemDraft.variantName && draftProduct.variants.find((variant) => variant.name === orderItemDraft.variantName)?.image ? <img src={draftProduct.variants.find((variant) => variant.name === orderItemDraft.variantName)?.image} alt="Selected variant preview" /> : draftProduct.image ? <img src={draftProduct.image} alt="Selected product preview" /> : null}<span>{orderItemDraft.variantName ? `Selected variant: ${orderItemDraft.variantName}` : "Select a variant if applicable"}</span></div>}<button className="module-primary" type="button" onClick={addMissingOrderItem}>Add to this order</button></section>}
+              {Array.isArray(selectedOrder.items) && selectedOrder.items.length ? <section className="admin-order-items"><p className="eyebrow">ITEMS IN THIS ORDER · {selectedOrder.items.length} LINES</p><div>{selectedOrder.items.map((rawItem, itemIndex) => { const item = normalizeOrderItemForDisplay(rawItem, itemIndex); const product = getOrderedProduct(item); const displayName = getOrderedItemDisplayName(item, product); const size = item.size || item.name.match(/(?:^| · )Size (.+)$/i)?.[1] || ""; const variant = item.variantName || (item.name.includes(" · ") ? item.name.split(" · ").slice(1).filter((part) => !/^Size /i.test(part)).join(" · ") : ""); const promotion = item.promotion; const promotionRole = promotion?.role === "free" ? "FREE ITEM" : promotion?.role === "bundle" ? "BUNDLE ITEM" : "PAID ITEM"; const selectedVariant = size ? product?.variants.find((candidate) => String(candidate.size || candidate.name).trim().replace(/^size\s+/i, "").toLowerCase() === size.trim().replace(/^size\s+/i, "").toLowerCase()) : variant ? product?.variants.find((candidate) => candidate.name.trim().toLowerCase() === variant.trim().toLowerCase()) : undefined; const selectionStock = selectedVariant?.stock ?? product?.stock; const displayImage = item.variantImage || selectedVariant?.image || item.image || product?.image; const imageAlt = variant ? `${displayName} variant` : displayName; return <article key={`${selectedOrder.id}-${item.productId || item.name}-${variant}-${size}-${promotion?.groupId || "legacy"}-${itemIndex}`}><>{displayImage ? <button className="admin-order-image-button" type="button" onClick={() => setEnlargedOrderImage({ src: displayImage, alt: imageAlt })} aria-label={`Enlarge ${imageAlt}`}><img src={localPreviewImageSource(displayImage)} alt={imageAlt} /></button> : <span className="admin-order-item-placeholder" aria-hidden="true">✦</span>}</><span><strong>{displayName}</strong>{promotion && <small className={`admin-order-promotion ${promotion.role === "free" ? "is-free" : ""}`}>{promotionRole} · {promotion.label}</small>}{product ? <><small>{product.category} · SKU {product.sku}</small><small>Current {size ? `size ${size}` : variant ? "variant" : "product"} stock: {selectionStock} · {product.status}</small></> : <small>Product no longer in the catalog</small>}{variant && <small>Selected variant: {variant}{displayImage ? " · Variant image shown" : ""}</small>}{size && <small>Selected size: {size}</small>}{promotion && promotion.regularPrice !== promotion.linePrice && <small>Regular value: {formatAdminCurrency(promotion.regularPrice)} · Allocated price: {item.price}</small>}<em>Quantity ordered: {item.quantity}</em></span><b>{item.price}</b></article>; })}</div></section> : <section className="admin-order-items admin-order-item-repair"><p className="eyebrow">ADD MISSING ORDER DETAILS</p><p>This older paid order has no saved product information. Select the product and variant to restore its order record.</p><div className="admin-order-item-repair-fields"><label>Product<select value={orderItemDraft.productId} onChange={(event) => { const product = catalogProducts.find((candidate) => candidate.id === event.target.value); setOrderItemDraft({ productId: event.target.value, variantName: "", quantity: "1", price: product ? `₹${product.price.toLocaleString("en-IN")}` : "" }); }}><option value="">Select product</option>{catalogProducts.map((product) => <option key={product.id} value={product.id}>{product.name} · {product.sku}</option>)}</select></label>{draftProduct?.variants.length ? <label>Variant<select value={orderItemDraft.variantName} onChange={(event) => setOrderItemDraft((current) => ({ ...current, variantName: event.target.value }))}><option value="">Select variant</option>{draftProduct.variants.map((variant, index) => <option key={`${variant.name}-${index}`} value={variant.name}>{variant.name || `Option ${index + 1}`}</option>)}</select></label> : null}<label>Quantity<input type="number" min="1" value={orderItemDraft.quantity} onChange={(event) => setOrderItemDraft((current) => ({ ...current, quantity: event.target.value }))} /></label><label>Price<input value={orderItemDraft.price} onChange={(event) => setOrderItemDraft((current) => ({ ...current, price: event.target.value }))} placeholder="₹0" /></label></div>{draftProduct && <div className="admin-order-item-repair-preview">{orderItemDraft.variantName && draftProduct.variants.find((variant) => variant.name === orderItemDraft.variantName)?.image ? <img src={localPreviewImageSource(draftProduct.variants.find((variant) => variant.name === orderItemDraft.variantName)?.image)} alt="Selected variant preview" /> : draftProduct.image ? <img src={localPreviewImageSource(draftProduct.image)} alt="Selected product preview" /> : null}<span>{orderItemDraft.variantName ? `Selected variant: ${orderItemDraft.variantName}` : "Select a variant if applicable"}</span></div>}<button className="module-primary" type="button" onClick={addMissingOrderItem}>Add to this order</button></section>}
               {(selectedOrder.status === "Cancelled" || selectedOrder.cancellationRecords?.length) && (
                 <section className="admin-customer-details admin-cancellation-details">
                   <p className="eyebrow">CANCELLATION DETAILS</p>
@@ -9454,7 +9780,7 @@ function OrdersWorkspace({
           </div>
         </div>
       )}
-      {enlargedOrderImage && <div className="product-modal-backdrop admin-order-image-lightbox" onClick={() => setEnlargedOrderImage(null)}><div className="admin-order-image-lightbox-card" onClick={(event) => event.stopPropagation()}><button className="product-modal-close" type="button" aria-label="Close enlarged product image" onClick={() => setEnlargedOrderImage(null)}>×</button><img src={enlargedOrderImage.src} alt={enlargedOrderImage.alt} /></div></div>}
+      {enlargedOrderImage && <div className="product-modal-backdrop admin-order-image-lightbox" onClick={() => setEnlargedOrderImage(null)}><div className="admin-order-image-lightbox-card" onClick={(event) => event.stopPropagation()}><button className="product-modal-close" type="button" aria-label="Close enlarged product image" onClick={() => setEnlargedOrderImage(null)}>×</button><img src={localPreviewImageSource(enlargedOrderImage.src)} alt={enlargedOrderImage.alt} /></div></div>}
     </section>
   );
 }
@@ -9957,7 +10283,7 @@ function HomepageWorkspace({
           <div className="homepage-slide-editor" key={index}>
             <div className="homepage-hero-preview">
               {image ? (
-                <img src={image} alt={`Homepage slider image ${index + 1}`} />
+                <img src={localPreviewImageSource(image)} alt={`Homepage slider image ${index + 1}`} />
               ) : (
                 <span className="empty-hero-preview">No image selected</span>
               )}
@@ -10441,7 +10767,7 @@ function CategoryWorkspace({
             <p className="eyebrow">NEW CATEGORY</p>
             <h3 id="add-category-title">Add a category</h3>
             <div className="product-image-upload category-image-upload">
-              <img src={categoryImage} alt="Category card preview" />
+              <img src={localPreviewImageSource(categoryImage)} alt="Category card preview" />
               <label>
                 <strong>Upload category card image</strong>
                 <small>JPG, PNG or WEBP · click to choose</small>
@@ -10560,9 +10886,9 @@ function CategoryWorkspace({
           <div className="product-image-upload category-image-upload">
             <img
               src={
-                editImage ||
+                localPreviewImageSource(editImage ||
                 defaultCategoryImages[selectedCategory.name] ||
-                ""
+                "")
               }
               alt="Category card preview"
             />
@@ -10798,6 +11124,8 @@ export function PosWorkspace({
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const checkoutBusyRef = useRef(false);
   const [lastSale, setLastSale] = useState<OrderRecord | null>(null);
+  const [saleCompleteOpen, setSaleCompleteOpen] = useState(false);
+  const [pendingPosSale, setPendingPosSale] = useState<OrderRecord | null>(null);
   const [heldBills, setHeldBills] = useState<PosHeldBill[]>([]);
   const [draftsOpen, setDraftsOpen] = useState(false);
   const [viewedDraft, setViewedDraft] = useState<PosHeldBill | null>(null);
@@ -10856,6 +11184,15 @@ export function PosWorkspace({
     window.addEventListener("storage", syncHeldBills);
     return () => window.removeEventListener("storage", syncHeldBills);
   }, []);
+
+  useEffect(() => {
+    if (readOnlyPos) return;
+    let active = true;
+    void prepareBrowserStorage().then(() => {
+      if (active) setPendingPosSale(readPendingPosSale<OrderRecord>());
+    });
+    return () => { active = false; };
+  }, [readOnlyPos]);
 
   const loadRefundOrders = useCallback(async () => {
     setRefundOrdersLoading(true);
@@ -11863,6 +12200,67 @@ export function PosWorkspace({
     return () => window.removeEventListener("keydown", handleEscape);
   }, [paymentPanelOpen, returnToBill]);
 
+  const finishCommittedSale = async (committed: PosSaleResult<OrderRecord>, clearBill: boolean) => {
+    const completedOrder = committed.order;
+    const completedOrders = committed.orders;
+    if (!committed.replayed) {
+      const stockBySku = new Map(committed.products.map((product) => [product.sku, product]));
+      const nextProducts = products.map((product) => {
+        const saved = stockBySku.get(product.sku);
+        return saved ? { ...product, stock: saved.stock, status: saved.status, variants: saved.variants, sizeStock: saved.sizeStock } : product;
+      });
+      setProducts(nextProducts);
+      persistCatalog(nextProducts);
+    }
+    try {
+      browserLocalStorage.setItem(dataCacheKey("fanzzy-orders"), JSON.stringify(completedOrders));
+    } catch {
+      // The server record is authoritative if the browser cache is full.
+    }
+    await prepareBrowserStorage();
+    await persistPosSales([completedOrder, ...readPosSales().filter((candidate) => candidate.id !== completedOrder.id)]);
+    window.dispatchEvent(new Event("fanzzy-orders-updated"));
+    window.dispatchEvent(new Event("fanzzy-products-updated"));
+    setPosSales((current) => [completedOrder, ...current.filter((candidate) => candidate.id !== completedOrder.id)]);
+    setPendingPosSale(null);
+    if (clearBill) {
+      setCart({});
+      setDiscountValue("");
+      setPosCouponCode("");
+      setSplitCashAmount("");
+      setSplitUpiAmount("");
+      setCustomerName("");
+      setCustomerPhone("");
+      setCustomerPhoneInvalid(false);
+      setLastProduct(null);
+      setPosExchangeReceipt(null);
+    }
+    setPaymentPanelOpen(false);
+    setLastSale(completedOrder);
+    setSaleCompleteOpen(true);
+    onNotify(clearBill ? `${completedOrder.id} sale completed` : `${completedOrder.id} confirmed. Check the open bill before making another sale.`);
+  };
+
+  const retrySavedPosSale = async () => {
+    if (readOnlyPos || checkoutBusyRef.current) return;
+    await prepareBrowserStorage();
+    const pending = readPendingPosSale<OrderRecord>();
+    if (!pending) { setPendingPosSale(null); setError("No saved sale needs confirmation."); return; }
+    checkoutBusyRef.current = true;
+    setCheckoutBusy(true);
+    setError("");
+    try {
+      const committed = await commitAtomicPosSale(pending);
+      await finishCommittedSale(committed, false);
+    } catch (saleError) {
+      setPendingPosSale(readPendingPosSale<OrderRecord>());
+      setError(saleError instanceof Error ? saleError.message : "Could not confirm the saved POS sale.");
+    } finally {
+      checkoutBusyRef.current = false;
+      setCheckoutBusy(false);
+    }
+  };
+
   const completeSale = async () => {
     if (readOnlyPos) { setError("Bill preview only. Creating orders and payments is disabled."); return; }
     if (!cartLines.length || checkoutBusy || checkoutBusyRef.current) return;
@@ -11952,49 +12350,12 @@ export function PosWorkspace({
           size: selection.size,
         })),
       };
-      let completedOrder = order;
-      let completedOrders: OrderRecord[] = [order];
-
       // Cash, card, physical UPI, and cash + physical UPI splits use the same
       // local POS transaction. None load or redirect to an online gateway.
       const committed = await commitAtomicPosSale(order);
-      completedOrder = committed.order;
-      completedOrders = committed.orders;
-      const stockBySku = new Map(committed.products.map((product) => [product.sku, product]));
-      const nextProducts = products.map((product) => {
-        const saved = stockBySku.get(product.sku);
-        return saved ? { ...product, stock: saved.stock, status: saved.status, variants: saved.variants, sizeStock: saved.sizeStock } : product;
-      });
-      setProducts(nextProducts);
-      persistCatalog(nextProducts);
-
-      // The server record is authoritative. These two browser copies merely
-      // make the Sale history responsive while it reloads after a refresh.
-      try {
-        browserLocalStorage.setItem(dataCacheKey("fanzzy-orders"), JSON.stringify(completedOrders));
-      } catch {
-        // A full browser cache must not turn a committed sale into an error.
-      }
-      // The durable backup loads asynchronously.  Await it before merging a
-      // new sale so an early checkout can never overwrite older POS history.
-      await prepareBrowserStorage();
-      await persistPosSales([completedOrder, ...readPosSales().filter((candidate) => candidate.id !== completedOrder.id)]);
-      window.dispatchEvent(new Event("fanzzy-orders-updated"));
-      setPosSales((current) => [completedOrder, ...current.filter((candidate) => candidate.id !== completedOrder.id)]);
-      setCart({});
-      setDiscountValue("");
-      setPosCouponCode("");
-      setPaymentPanelOpen(false);
-      setSplitCashAmount("");
-      setSplitUpiAmount("");
-      setCustomerName("");
-      setCustomerPhone("");
-      setCustomerPhoneInvalid(false);
-      setLastProduct(null);
-      setPosExchangeReceipt(null);
-      setLastSale(completedOrder);
-      onNotify(`${completedOrder.id} sale completed`);
+      await finishCommittedSale(committed, true);
     } catch (saleError) {
+      setPendingPosSale(readPendingPosSale<OrderRecord>());
       setError(saleError instanceof Error ? saleError.message : "Could not complete this POS sale.");
     } finally {
       checkoutBusyRef.current = false;
@@ -12010,8 +12371,10 @@ export function PosWorkspace({
       const opened = await printOrderBill(order);
       if (opened) onNotify(`Print dialog opened for ${order.id}.`, 5_000);
       else onNotify("Could not open the print dialog. Allow popups and try again.");
+      return opened;
     } catch {
       onNotify("Could not open the print dialog. Allow popups and try again.");
+      return false;
     }
   };
   const viewedPosSaleItems = (viewedPosSale?.items || []).filter((item) => !item.cancelled);
@@ -12114,7 +12477,7 @@ export function PosWorkspace({
   const renderBillPreviewItems = () => <section className="pos-preview-items" aria-label="Products in bill preview">
     <header><div><small>CURRENT SELECTION</small><h4>{cartUnits} item{cartUnits === 1 ? "" : "s"}</h4></div>{cartUnits > 0 && <button type="button" onClick={clearSale} aria-label="Clear preview bill">Clear</button>}</header>
     {cartLines.length ? cartLines.map(({ selection, quantity }) => <article className="pos-preview-line" key={selection.key}>
-      <img className={selection.image ? undefined : "is-placeholder"} src={selection.image || posProductPlaceholderImage} alt={selection.productName} onError={handlePosProductImageError} />
+      <img className={selection.image ? undefined : "is-placeholder"} src={localPreviewImageSource(selection.image || posProductPlaceholderImage)} alt={selection.productName} onError={handlePosProductImageError} />
       <div className="pos-preview-line-copy"><strong>{selection.productName}</strong><small>{selection.sku}{selection.variantName ? ` · ${selection.variantName}` : selection.size ? ` · Size ${selection.size}` : ""}</small>
         <div className="pos-preview-stepper"><button type="button" onClick={() => updateQuantity(selection, -1)} aria-label={`Decrease bill preview ${selection.productName}`}>−</button><span aria-label={`Quantity for ${selection.productName}`}>{quantity}</span><button type="button" onClick={() => updateQuantity(selection, 1)} disabled={quantity >= selection.stock} aria-label={`Increase bill preview ${selection.productName}`}>+</button></div>
       </div>
@@ -12126,6 +12489,7 @@ export function PosWorkspace({
     <section className="panel module-workspace pos-workspace" aria-labelledby="pos-workspace-title">
       <div className="pos-layout">
         <div className="pos-order-panel">
+          {pendingPosSale && <div className="pos-saved-sale-notice" role="status"><span>Sale {pendingPosSale.id} needs confirmation before another bill can be saved. Retrying uses the same sale reference.</span><button type="button" disabled={checkoutBusy} onClick={() => void retrySavedPosSale()}>{checkoutBusy ? "Checking saved sale…" : "Retry saved sale"}</button></div>}
           <div className="pos-scan-box">
             <Search size={19} aria-hidden="true" />
             <input id="pos-barcode-input" ref={inputRef} value={inputValue} onChange={(event) => handleBarcodeInputChange(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); lookupProduct(inputValue); } }} placeholder={loading ? "Loading product catalogue…" : "Search name, SKU or barcode"} autoComplete="off" spellCheck={false} aria-label="Search an item or scan a barcode" />
@@ -12145,7 +12509,7 @@ export function PosWorkspace({
                 const unavailableReason = product.status === "Draft" || availableStock <= 0 ? "Out of stock" : !hasPricedOption ? "Set sale price in Admin" : "";
                 return <button className={`pos-product-card${inBill ? " is-selected" : ""}`} type="button" key={product.sku} onClick={() => addProduct(product)} disabled={Boolean(unavailableReason)} aria-label={`${product.name}${unavailableReason ? ` · ${unavailableReason}` : ""}`}>
                   <span className="pos-product-image">
-                    <img className={product.image ? undefined : "is-placeholder"} src={product.image || posProductPlaceholderImage} alt={product.name} loading="lazy" onError={handlePosProductImageError} />
+                    <img className={product.image ? undefined : "is-placeholder"} src={localPreviewImageSource(product.image || posProductPlaceholderImage)} alt={product.name} loading="lazy" onError={handlePosProductImageError} />
                     <span className={`pos-product-stock${unavailableReason ? " is-unavailable" : ""}`}>{unavailableReason || `${availableStock} in stock`}</span>
                     {inBill > 0 && <span className="pos-product-selected">In bill: {inBill}</span>}
                   </span>
@@ -12160,7 +12524,7 @@ export function PosWorkspace({
             </div>
           </> : <p className="pos-catalog-empty" role="status">No products match {posCategoryFilter === "All" ? "your search" : `this search in ${posCategoryFilter}`}.</p>}
           {error && <p className="pos-error" role="alert">{error}</p>}
-          {lastProduct && <div className="pos-last-scan"><img src={lastProduct.image} alt="" /><span><small>LAST ITEM ADDED</small><strong>{lastProduct.name}</strong><em>{lastProduct.barcode} · {lastProduct.price}</em></span><b>✓</b></div>}
+          {lastProduct && <div className="pos-last-scan"><img src={localPreviewImageSource(lastProduct.image)} alt="" /><span><small>LAST ITEM ADDED</small><strong>{lastProduct.name}</strong><em>{lastProduct.barcode} · {lastProduct.price}</em></span><b>✓</b></div>}
           <section className="pos-order-sheet" aria-labelledby="pos-workspace-title">
             <header className="pos-order-head"><div><p className="eyebrow">CURRENT ORDER</p><h2 id="pos-workspace-title">Ordered items</h2></div><span>{cartUnits ? `${cartLines.length} line${cartLines.length === 1 ? "" : "s"} · ${cartUnits} item${cartUnits === 1 ? "" : "s"}` : "No items yet"}</span>{cartUnits > 0 && <button type="button" onClick={clearSale}>Clear bill</button>}</header>
             <div className="pos-order-columns" aria-hidden="true"><span>#</span><span>Product</span><span>Unit price</span><span>Quantity</span><span>Amount</span></div>
@@ -12178,7 +12542,7 @@ export function PosWorkspace({
           <div className="pos-totals"><label><span>Subtotal</span><strong>{formatPosPaymentCurrency(subtotal)}</strong></label><label><span>Discount</span><span className="pos-discount-input">₹<input value={discountValue} onChange={(event) => setDiscountValue(normalizeManualPosDiscount(event.target.value))} inputMode="decimal" placeholder="0" aria-label="POS discount" /></span></label>{appliedPosCoupon && <label><span>Coupon applied</span><strong>−{formatPosPaymentCurrency(discount)}</strong></label>}{appliedPosPromotion && <label><span>Offer applied</span><strong>−{formatPosPaymentCurrency(discount)}</strong></label>}<label><span>Tax</span><strong>Included</strong></label><label className="pos-grand-total"><span>Grand total</span><strong>{formatPosPaymentCurrency(total)}</strong></label><small>All prices include applicable taxes. At least {formatPosPaymentCurrency(minimumPosPayment || 1)} must remain payable.</small></div>
           <div className="pos-bill-actions"><button type="button" onClick={holdSale} disabled={readOnlyPos || !cartLines.length || checkoutBusy}>Hold bill</button><button type="button" onClick={openDrafts}>Drafts{heldBills.length ? ` · ${heldBills.length}` : ""}</button><button type="button" disabled={readOnlyPos} onClick={openRefundDialog}>Return / exchange</button><button type="button" onClick={openSaleHistory}>Sale history</button></div>
           {readOnlyPos ? <><button className="pos-pay-button" type="button" aria-haspopup="dialog" aria-expanded={localBillPreviewOpen} disabled={!cartLines.length} onClick={() => setLocalBillPreviewOpen(true)}>Preview bill · {formatPosPaymentCurrency(total)}</button><p className="pos-preview-note" role="status">Temporary preview only. Nothing is saved and no order or payment is created.</p></> : <button className="pos-pay-button" type="button" aria-haspopup="dialog" aria-expanded={paymentPanelOpen} aria-controls="pos-payment-dialog" disabled={!cartLines.length || checkoutBusy || paymentTotal <= 0} onClick={openPaymentPanel}>Continue to payment · {formatPosPaymentCurrency(total)}</button>}
-          {lastSale && <div className="pos-sale-complete"><span>✓</span><div><strong>Sale completed</strong><small>{lastSale.id} · {lastSale.total}</small></div><button type="button" onClick={() => void reprintPosSale(lastSale)}>Print receipt</button></div>}
+          {lastSale && <div className="pos-sale-complete"><span>✓</span><div><strong>Sale completed</strong><small>{lastSale.id} · {lastSale.total}</small></div><button type="button" onClick={() => void reprintPosSale(lastSale)}>Print bill</button></div>}
         </aside>
       </div>
       {readOnlyPos && cartUnits > 0 && !localBillPreviewOpen && !localCartBarDismissed && <aside className="pos-local-cart-bar" aria-label="Temporary bill"><div role="status"><strong>{cartUnits} item{cartUnits === 1 ? "" : "s"} in bill</strong><span>{formatPosPaymentCurrency(total)}</span></div><button type="button" onClick={() => setLocalBillPreviewOpen(true)}>View bill</button><button className="pos-local-cart-close" type="button" aria-label="Dismiss bill bar" title="Dismiss bill bar" onClick={() => setLocalCartBarDismissed(true)}>×</button></aside>}
@@ -12267,6 +12631,7 @@ export function PosWorkspace({
           <footer><button type="button" onClick={closeRefundDialog} disabled={refundSaving}>Cancel</button><button type="button" className="pos-refund-save" onClick={() => void saveRefundDetails()} disabled={Boolean(refundActionDisabledReason)}>{refundSaving ? "Recording…" : refundMode === "Replacement" ? "Record replacement" : refundMode === "Exchange" ? "Start exchange" : refundDamaged ? "Record damaged return" : "Record return & refund"}</button></footer>
         </section>
       </div>}
+      {saleCompleteOpen && lastSale && <PosSaleCompleteDialog order={lastSale} onPrint={() => reprintPosSale(lastSale)} onClose={() => { setSaleCompleteOpen(false); window.requestAnimationFrame(() => inputRef.current?.focus()); }} />}
       {paymentPanelOpen && <div className="pos-payment-modal-backdrop" onClick={() => returnToBill()}>
         <section className="pos-payment-modal" id="pos-payment-dialog" role="dialog" aria-modal="true" aria-labelledby="pos-payment-title" aria-describedby="pos-payment-description" onClick={(event) => event.stopPropagation()}>
           <header className="pos-payment-modal-head">
@@ -12289,10 +12654,11 @@ export function PosWorkspace({
             {!paymentMethodChosen && <p className="pos-payment-choice-help">Choose a payment method to continue.</p>}
           </div>
           {error && <p className="pos-payment-checkout-error" role="alert">{error}</p>}
+          {pendingPosSale && <div className="pos-saved-sale-notice" role="status"><span>Sale {pendingPosSale.id} needs confirmation. The current bill stays open while this saved sale is checked.</span><button type="button" disabled={checkoutBusy} onClick={() => void retrySavedPosSale()}>{checkoutBusy ? "Checking saved sale…" : "Retry saved sale"}</button></div>}
           <footer className="pos-payment-modal-actions"><button type="button" onClick={returnToBill}>Back to bill</button><button type="button" className="pos-payment-confirm" disabled={!paymentMethodChosen || checkoutBusy || paymentTotal <= 0 || paymentMethod === "Split" && !splitPaymentIsComplete} onClick={payPosBill}>{paymentMethodChosen ? posPayLabel : "Confirm payment"}</button></footer>
         </section>
       </div>}
-      {variantPickerProduct && <div className="product-modal-backdrop" onClick={closeVariantPicker}><div className="product-modal-card pos-variant-modal" role="dialog" aria-modal="true" aria-labelledby="pos-variant-title" onClick={(event) => event.stopPropagation()}><button className="product-modal-close" type="button" onClick={closeVariantPicker} aria-label="Close variant selector">×</button><p className="eyebrow">SELECT VARIANT</p><h3 id="pos-variant-title">{variantPickerProduct.name}</h3><p className="field-help">This barcode belongs to a product with multiple stock options. Choose the exact in-stock option with a sale price before adding it to the POS bill.</p><div className="pos-variant-option-grid">{variantPickerOptions.length ? variantPickerOptions.map((selection) => { const hasSalePrice = hasPosSalePrice(selection); const unavailableReason = selection.stock <= 0 ? "Out of stock" : !hasSalePrice ? "Set sale price in Admin" : ""; return <article className="pos-variant-option" key={selection.key}><span className="pos-variant-option-image">{selection.image ? <img src={selection.image} alt="" /> : <i>✦</i>}</span><div><strong>{selection.variantName || (selection.size ? `Size ${selection.size}` : variantPickerProduct.name)}</strong><small>{unavailableReason || `${selection.stock} in stock`} · {selection.price}</small></div><button className="module-primary" type="button" disabled={Boolean(unavailableReason)} onClick={() => addSelection(selection, variantPickerProduct)}>{unavailableReason ? "Unavailable" : "Add"}</button></article>; }) : <p className="variant-empty">No variants are configured for this product.</p>}</div></div></div>}
+      {variantPickerProduct && <div className="product-modal-backdrop" onClick={closeVariantPicker}><div className="product-modal-card pos-variant-modal" role="dialog" aria-modal="true" aria-labelledby="pos-variant-title" onClick={(event) => event.stopPropagation()}><button className="product-modal-close" type="button" onClick={closeVariantPicker} aria-label="Close variant selector">×</button><p className="eyebrow">SELECT VARIANT</p><h3 id="pos-variant-title">{variantPickerProduct.name}</h3><p className="field-help">This barcode belongs to a product with multiple stock options. Choose the exact in-stock option with a sale price before adding it to the POS bill.</p><div className="pos-variant-option-grid">{variantPickerOptions.length ? variantPickerOptions.map((selection) => { const hasSalePrice = hasPosSalePrice(selection); const unavailableReason = selection.stock <= 0 ? "Out of stock" : !hasSalePrice ? "Set sale price in Admin" : ""; return <article className="pos-variant-option" key={selection.key}><span className="pos-variant-option-image">{selection.image ? <img src={localPreviewImageSource(selection.image)} alt="" /> : <i>✦</i>}</span><div><strong>{selection.variantName || (selection.size ? `Size ${selection.size}` : variantPickerProduct.name)}</strong><small>{unavailableReason || `${selection.stock} in stock`} · {selection.price}</small></div><button className="module-primary" type="button" disabled={Boolean(unavailableReason)} onClick={() => addSelection(selection, variantPickerProduct)}>{unavailableReason ? "Unavailable" : "Add"}</button></article>; }) : <p className="variant-empty">No variants are configured for this product.</p>}</div></div></div>}
     </section>
   );
 }
@@ -14978,7 +15344,7 @@ function ProductLibraryWorkspace({
       {selectedProduct && !isEditing && !damageFormOpen && (
         <div className="product-detail-card product-library-detail-card">
           <div className="product-detail-image">
-            {selectedProduct.image ? <img src={selectedProduct.image} alt="" /> : <span className="admin-order-item-placeholder" aria-hidden="true">✦</span>}
+            {selectedProduct.image ? <img src={localPreviewImageSource(selectedProduct.image)} alt="" /> : <span className="admin-order-item-placeholder" aria-hidden="true">✦</span>}
           </div>
           <div className="product-detail-copy">
             <p className="eyebrow">PRODUCT DETAILS</p>

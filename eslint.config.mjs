@@ -18,6 +18,8 @@ const eslintConfig = defineConfig([
     ".sites-*/**",
     ".pnpm-store/**",
     ".wrangler/**",
+    ".local-*/**",
+    ".vite-offline-snapshot/**",
     "next-env.d.ts",
   ]),
 ]);

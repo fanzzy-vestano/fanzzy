@@ -3,14 +3,15 @@
 import { execFileSync } from "node:child_process";
 import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve, relative } from "node:path";
-import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
+import { loadLocalPostgresBinaries, loadLocalPostgresClient } from "./local-postgres-runtime.mjs";
 
 const root = resolve(import.meta.dirname, "..");
-const runtime = resolve(process.env.FANZZY_TEST_PG_RUNTIME || join(root, "../../../payment-audit-2026-10-19/db-test/node_modules"));
-const { initdb, pg_ctl } = await import(pathToFileURL(join(runtime, "@embedded-postgres/windows-x64/dist/index.js")));
-const { default: pg } = await import(pathToFileURL(join(runtime, "pg/lib/index.js")));
+const [{ initdb, pg_ctl }, pg] = await Promise.all([
+  loadLocalPostgresBinaries(),
+  loadLocalPostgresClient(),
+]);
 const data = join(root, "work", `checkout-fixtures-${randomUUID()}`);
 if (relative(root, data).startsWith("..")) throw new Error("Test database must stay inside the workspace");
 await mkdir(data, { recursive: true });

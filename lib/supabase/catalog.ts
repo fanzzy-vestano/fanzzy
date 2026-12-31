@@ -4,6 +4,7 @@ import { countProductsByCategoryKey, mergeCatalogCategories } from "../catalog-c
 import { prepareStoreImage, validateStoreImage } from "../store-image-upload";
 import { filterOrderHistory, type OrderHistoryDeletion } from "../order-history";
 import { adminApiFetch, customerApiFetch, usesExternalSiteApi } from "../site-api-client";
+import { filterLocalOrderView } from "../local-order-view";
 
 export type CatalogStatus = "Published" | "Draft" | "Low stock";
 export type ProductVariantType = "normal" | "size";
@@ -432,7 +433,7 @@ export async function saveStoreSetting(key: keyof typeof settingKeys, value: str
 }
 
 const orderSnapshots = new Map<string, Record<string, unknown>>();
-const editableOrderField = (key: string) => ["status", "customerName", "phone", "email", "address", "returnStatus", "refundStatus", "refundReference", "cancellationRecords"].includes(key) || key.startsWith("delhivery");
+const editableOrderField = (key: string) => ["status", "deliveredAt", "customerName", "phone", "email", "address", "returnStatus", "refundStatus", "refundReference", "cancellationRecords"].includes(key) || key.startsWith("delhivery");
 async function loadAdminOrdersApi() {
   if (typeof window !== "undefined" && window.location.pathname.startsWith("/admin")) return true;
   const session = supabase ? (await supabase.auth.getSession()).data.session : null;
@@ -496,7 +497,15 @@ export async function fetchStoreOrders<T>() {
       const orders = typeof value === "string" ? JSON.parse(value) : value;
       if (!Array.isArray(orders)) throw new Error("Local test orders are unavailable.");
       for (const order of orders) orderSnapshots.set(String(order.id), structuredClone(order));
-      return { data: orders as T[], error: null };
+      const visibleOrders = filterLocalOrderView(orders, {
+        environment: process.env.NEXT_PUBLIC_FANZZY_ENV,
+        mode: process.env.NEXT_PUBLIC_FANZZY_DATA_MODE,
+        view: process.env.NEXT_PUBLIC_FANZZY_LOCAL_ORDER_VIEW,
+        search: typeof window === "undefined" ? "" : window.location.search,
+        copiedIds: process.env.NEXT_PUBLIC_FANZZY_COPIED_ORDER_IDS,
+        pathname: typeof window === "undefined" ? "" : window.location.pathname,
+      });
+      return { data: visibleOrders as T[], error: null };
     }
     const admin = await loadAdminOrdersApi();
     const response = await (admin ? adminApiFetch("/admin/orders", { credentials: "include", cache: "no-store" }) : customerApiFetch("/orders", { credentials: "include", cache: "no-store" }));

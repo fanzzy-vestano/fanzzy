@@ -67,7 +67,15 @@ function runtime(window, options = {}, modules, checkoutCode) {
       saved = saved.map(order => ({ ...order, paymentStatus: "cod_pending", inventoryAdjusted: true }));
       return Response.json({ confirmed: true, order: saved[0] });
     }
-    if (route === "/mock/release-stock") return Response.json({ released: true });
+    if (route === "/mock/release-stock") {
+      if (options.releaseFailure) return Response.json({error:'Payment is still processing. Stock remains held.'},{status:409});
+      if (options.releaseWait) await options.releaseWait;
+      if (options.releasePaid) {
+        saved=saved.map(order=>({...order,paymentStatus:'paid',razorpayPaymentId:'pay_LOCAL',inventoryAdjusted:true}));
+        return Response.json({released:false,order:saved[0]});
+      }
+      return Response.json({ released: true });
+    }
     if (route === "/razorpay/sync-payments") return Response.json({ captured: 0 });
     throw Error("Unmocked network endpoint is forbidden: " + route);
   };
