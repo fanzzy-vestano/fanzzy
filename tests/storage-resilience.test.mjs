@@ -202,9 +202,10 @@ for (const mode of ["full", "blocked"]) {
     let saved = false, updated = false, toast = "", zoomed = false;
     await extractHandler("app/page.tsx", "requestRefund", "Home")({
       window: win, ...storage, authUser: { id: "LOCAL" }, refundRequestForOrder: () => null,
+      getOnlineReturnEligibility: () => ({ eligible: true }),
       setReturnSelectionOrder: noop, setReturnRequestType: noop, setReturnItemQuantities: noop, resetExchangeRequestDetails: noop, onlineRefundChoices: () => [{ id: "local-item", quantity: 1 }], setRefundSubmittingId: noop, fetchStoreSetting: async () => ({ value: "[]" }),
       saveStoreSetting: async () => { saved = true; return null; },
-      setRefundRequests: () => { updated = true; }, announce: value => { toast = value; },
+      setRefundRequests: () => { updated = true; }, setSubmittedReturnRequest: noop, announce: value => { toast = value; },
     })({ id: "#LOCAL", status: "Delivered", total: "₹10" });
     assert(saved && updated);
     assert.match(toast, /Return request sent/);

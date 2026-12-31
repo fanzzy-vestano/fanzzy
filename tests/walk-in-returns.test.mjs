@@ -208,7 +208,20 @@ test("completing an online refund restores only the customer-selected stock", as
     customerName: "Online Customer",
     phone: "9000000000",
     amount: "₹0",
-    status: "Requested",
+    status: "Approved",
+    returnJourney: {
+      returnId: "RET-RFONLINESTOCK1",
+      approvedAt: deliveredAt,
+      dispatchDeadline: new Date(Date.parse(deliveredAt) + 7 * 86_400_000).toISOString(),
+      courierName: "Fixture courier",
+      trackingNumber: "FIXTURE123",
+      dispatchedOn: deliveredAt.slice(0, 10),
+      trackingSubmittedAt: deliveredAt,
+      shipmentVerifiedAt: deliveredAt,
+      receivedAt: deliveredAt,
+      inspectedAt: deliveredAt,
+      inspectionResult: "accepted",
+    },
     reason: "Customer requested a refund",
     createdAt: deliveredAt,
     requestedItems: [{ orderItemId: goldRing.id, quantity: 1 }],
@@ -224,6 +237,30 @@ test("completing an online refund restores only the customer-selected stock", as
     variantTypes: { "RING-1": "normal" },
   };
   const writes = installReturnsApi(t, state);
+
+  delete state.refundRequests[0].returnJourney.shipmentVerifiedAt;
+  await assert.rejects(
+    completeOnlineRefund(request.id, config, { reference: "rfnd_online_fixture", status: "processed" }),
+    /shipment verification/,
+  );
+  assert.equal(writes.length, 0);
+  state.refundRequests[0].returnJourney.shipmentVerifiedAt = deliveredAt;
+
+  delete state.refundRequests[0].returnJourney.receivedAt;
+  await assert.rejects(
+    completeOnlineRefund(request.id, config, { reference: "rfnd_online_fixture", status: "processed" }),
+    /warehouse inspection/,
+  );
+  assert.equal(writes.length, 0);
+  state.refundRequests[0].returnJourney.receivedAt = deliveredAt;
+
+  delete state.refundRequests[0].returnJourney.inspectedAt;
+  await assert.rejects(
+    completeOnlineRefund(request.id, config, { reference: "rfnd_online_fixture", status: "processed" }),
+    /warehouse inspection/,
+  );
+  assert.equal(writes.length, 0);
+  state.refundRequests[0].returnJourney.inspectedAt = deliveredAt;
 
   const result = await completeOnlineRefund(request.id, config, {
     reference: "rfnd_online_fixture",
