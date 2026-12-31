@@ -1711,7 +1711,6 @@ const menu = [
   { label: "Orders", icon: ShoppingBag, section: "Sales" },
   { label: "Cancelled orders", icon: X, section: "Sales" },
   { label: "Refund requests", icon: RotateCcw, section: "Sales" },
-  { label: "Exchange requests", icon: RotateCcw, section: "Sales" },
   { label: "POS", icon: CreditCard, section: "Sales" },
   { label: "Customers", icon: UsersRound, section: "Sales" },
   { label: "Agents", icon: UserRoundPlus, section: "Sales" },
@@ -1986,6 +1985,30 @@ function AdminLoginGate() {
   </section></main>;
 }
 
+function useAdminUnreadItems(storageKey: string, itemIds: string[], ready: boolean) {
+  const [seenIds, setSeenIds] = useState<Set<string> | null>(null);
+  useEffect(() => {
+    if (!ready || seenIds !== null) return;
+    let saved: string[] | null = null;
+    try {
+      const value = browserLocalStorage.getItem(storageKey);
+      const parsed: unknown = value ? JSON.parse(value) : null;
+      if (Array.isArray(parsed) && parsed.every((id) => typeof id === "string")) saved = parsed;
+    } catch { /* Treat a damaged marker as a first visit. */ }
+    const initial = new Set(saved ?? itemIds);
+    setSeenIds(initial);
+    if (!saved) browserLocalStorage.setItem(storageKey, JSON.stringify([...initial]));
+  }, [itemIds, ready, seenIds, storageKey]);
+  const unreadCount = seenIds === null ? 0 : itemIds.filter((id) => !seenIds.has(id)).length;
+  const markRead = () => {
+    if (seenIds === null) return;
+    const next = new Set([...seenIds, ...itemIds]);
+    setSeenIds(next);
+    browserLocalStorage.setItem(storageKey, JSON.stringify([...next]));
+  };
+  return { unreadCount, markRead };
+}
+
 function AdminDashboard() {
   const [active, setActive] = useState("Overview");
   const defaultAdminLogo = `${siteAsset("fanzzy-mark.png")}?v=5c30513b67c2`;
@@ -2050,8 +2073,9 @@ function AdminDashboard() {
   const [dashboardProducts, setDashboardProducts] = useState<AdminProduct[]>(adminProducts);
   const [productFilter, setProductFilter] = useState<ProductFilter>("all");
   const [categoryFilter, setCategoryFilter] = useState("All categories");
-  const [pendingRefundRequestCount, setPendingRefundRequestCount] = useState(0);
-  const [pendingExchangeRequestCount, setPendingExchangeRequestCount] = useState(0);
+  const [dashboardOrdersLoaded, setDashboardOrdersLoaded] = useState(false);
+  const [sidebarRefundRequestIds, setSidebarRefundRequestIds] = useState<string[]>([]);
+  const [sidebarRefundRequestsLoaded, setSidebarRefundRequestsLoaded] = useState(false);
   useEffect(() => {
     const timer = window.setInterval(() => setLiveDate(new Date()), 60 * 1000);
     return () => window.clearInterval(timer);
@@ -2104,14 +2128,28 @@ function AdminDashboard() {
   };
   const visibleMenu = menu.filter((item) => canAccess(item.label));
   const cancelledOrderCount = dashboardOrders.filter(hasRecordedCancellation).length;
+  const cancellationNoticeIds = dashboardOrders.filter(hasRecordedCancellation).flatMap((order) =>
+    order.cancellationRecords?.length
+      ? order.cancellationRecords.map((record) => `${order.id}:${record.id}`)
+      : [order.id],
+  );
+  const { unreadCount: unreadCancellationCount, markRead: markCancellationsRead } = useAdminUnreadItems(
+    "fanzzy-admin-seen-cancellations", cancellationNoticeIds, dashboardOrdersLoaded,
+  );
+  const { unreadCount: unreadRefundCount, markRead: markRefundsRead } = useAdminUnreadItems(
+    "fanzzy-admin-seen-refund-requests", sidebarRefundRequestIds, sidebarRefundRequestsLoaded,
+  );
   const workspaceLabel = visibleMenu.find((item) => item.label === active)?.displayLabel ?? active;
   const roleInitials = activeRole.name.slice(0, 2).toUpperCase();
   const menuCounts: Record<string, number> = {
     Orders: dashboardOrders.length,
     "Cancelled orders": cancelledOrderCount,
-    "Refund requests": pendingRefundRequestCount,
-    "Exchange requests": pendingExchangeRequestCount,
+    "Refund requests": sidebarRefundRequestIds.length,
     Products: dashboardProducts.length,
+  };
+  const menuUnreadCounts: Record<string, number> = {
+    "Cancelled orders": unreadCancellationCount,
+    "Refund requests": unreadRefundCount,
   };
 
   useEffect(() => {
@@ -2187,6 +2225,7 @@ function AdminDashboard() {
         }
       }
       setDashboardOrders(Array.from(merged.values()).filter((order) => order?.date && order?.total && !isDemoOrder(order) && hasConfirmedPayment(order)));
+      setDashboardOrdersLoaded(true);
     };
     void syncDashboardOrders();
     // Customer cancellations happen in a separate browser session, so the
@@ -2206,20 +2245,18 @@ function AdminDashboard() {
 
   useEffect(() => {
     let active = true;
-    const setPendingCount = (requests: RefundRequest[]) => {
+    const setRequestCount = (requests: RefundRequest[]) => {
       if (!active) return;
-      setPendingRefundRequestCount(
-        requests.filter((request) => request.requestType === "Return" && request.status === "Requested").length,
-      );
-      setPendingExchangeRequestCount(
-        requests.filter((request) => request.requestType === "Exchange" && request.status === "Requested").length,
-      );
+      const nextIds = requests.filter((request) => request.requestType === "Return" || request.requestType === "Exchange")
+        .map((request) => request.id).sort();
+      setSidebarRefundRequestIds((current) => current.length === nextIds.length && current.every((id, index) => id === nextIds[index]) ? current : nextIds);
+      setSidebarRefundRequestsLoaded(true);
     };
     const syncRefundRequestCount = async () => {
       const remote = await fetchStoreSetting("refundRequests");
       if (!active) return;
       const localRequests = parseRefundRequests(browserLocalStorage.getItem("fanzzy-refund-requests"));
-      setPendingCount(remote.error ? localRequests : parseRefundRequests(remote.value));
+      setRequestCount(remote.error ? localRequests : parseRefundRequests(remote.value));
     };
     // Do not briefly apply browser-cache data before every server poll. A
     // stale cache made the sidebar count (and the refund list below) flicker.
@@ -2234,7 +2271,7 @@ function AdminDashboard() {
       const incoming = event.data && typeof event.data === "object" && Array.isArray(event.data.requests)
         ? parseRefundRequests(JSON.stringify(event.data.requests))
         : [];
-      if (incoming.length) setPendingCount(incoming);
+      if (incoming.length) setRequestCount(incoming);
       refresh();
     });
     refresh();
@@ -2467,11 +2504,14 @@ function AdminDashboard() {
                         return;
                       }
                       if (item.label === "Products" && active === "Products") scrollWorkspaceToTop();
+                      if (item.label === "Cancelled orders") markCancellationsRead();
+                      if (item.label === "Refund requests") markRefundsRead();
                       setActive(item.label);
                     }}
                   >
                     <item.icon className="nav-icon" aria-hidden="true" />
                     {item.displayLabel || item.label}
+                    {menuUnreadCounts[item.label] > 0 && <span className="admin-nav-unread" role="status" aria-label={`${menuUnreadCounts[item.label]} new ${item.label.toLowerCase()}`} />}
                     {menuCounts[item.label] !== undefined && <b>{menuCounts[item.label]}</b>}
                   </button>
                 ))}
@@ -8192,11 +8232,12 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
 
 function RefundRequestsWorkspace({
   onNotify,
-  requestType = "Return",
+  requestType: initialRequestType = "Return",
 }: {
   onNotify: (message: string) => void;
   requestType?: ReturnRequestKind;
 }) {
+  const [requestType, setRequestType] = useState<ReturnRequestKind>(initialRequestType);
   const [requests, setRequests] = useState<RefundRequest[]>([]);
   const [onlineOrders, setOnlineOrders] = useState<OrderRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -8635,6 +8676,10 @@ function RefundRequestsWorkspace({
             : "Review customer returns, issue online refunds, or process an in-store POS refund."}</p>
         </div>
         <div className="module-summary refund-request-summary"><span><i className="status-light" />{requestedRequestCount} awaiting review</span><span>{visibleRequests.length} total request{visibleRequests.length === 1 ? "" : "s"}</span></div>
+      </div>
+      <div className="refund-customer-options" role="tablist" aria-label="Request type">
+        <button className={requestType === "Return" ? "module-primary" : "module-secondary"} type="button" role="tab" aria-selected={requestType === "Return"} onClick={() => setRequestType("Return")}>Returns · {requests.filter((request) => request.requestType === "Return").length}</button>
+        <button className={requestType === "Exchange" ? "module-primary" : "module-secondary"} type="button" role="tab" aria-selected={requestType === "Exchange"} onClick={() => setRequestType("Exchange")}>Exchanges · {requests.filter((request) => request.requestType === "Exchange").length}</button>
       </div>
       {!isExchangeWorkspace && <div className="refund-customer-options" role="tablist" aria-label="Customer type">
         <button className={customerType === "online" ? "module-primary" : "module-secondary"} type="button" role="tab" aria-selected={customerType === "online"} onClick={() => setCustomerType("online")}>Online customer{requestedRequestCount ? ` · ${requestedRequestCount} pending` : ""}</button>
