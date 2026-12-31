@@ -2343,6 +2343,20 @@
   position: relative;
 }
 
+.admin-nav button .admin-nav-unread {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 8px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: #f2bd70;
+  box-shadow: 0 0 0 3px rgb(242 189 112 / 18%);
+}
+
+.admin-nav button .admin-nav-unread + b {
+  margin-left: 0;
+}
+
 .nav-chevron {
   color: #d6b88a;
   font-family: var(--mono);
