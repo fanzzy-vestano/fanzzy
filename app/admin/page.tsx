@@ -216,7 +216,6 @@ type AdminPermission =
    | "Orders"
    | "Cancelled orders"
    | "Refund requests"
-   | "Exchange requests"
    | "Customers"
   | "Agents"
   | "Offers"
@@ -293,7 +292,6 @@ const allAdminPermissions: AdminPermission[] = [
   "Orders",
   "Cancelled orders",
   "Refund requests",
-  "Exchange requests",
   "Customers",
   "Agents",
   "Offers",
@@ -2251,7 +2249,7 @@ function AdminDashboard() {
     let active = true;
     const setRequestCount = (requests: RefundRequest[]) => {
       if (!active) return;
-      const nextIds = requests.filter((request) => request.requestType === "Return" || request.requestType === "Exchange")
+      const nextIds = requests.filter((request) => request.requestType === "Return")
         .map((request) => request.id).sort();
       setSidebarRefundRequestIds((current) => current.length === nextIds.length && current.every((id, index) => id === nextIds[index]) ? current : nextIds);
       setSidebarRefundRequestsLoaded(true);
@@ -3909,7 +3907,6 @@ function ModuleWorkspace({
   if (module === "Orders") return <OrdersWorkspaceBoundary onNotify={onNotify} searchQuery={searchQuery} />;
   if (module === "Cancelled orders") return <CancelledOrdersWorkspace onNotify={onNotify} />;
   if (module === "Refund requests") return <RefundRequestsWorkspace onNotify={onNotify} />;
-  if (module === "Exchange requests") return <RefundRequestsWorkspace onNotify={onNotify} requestType="Exchange" />;
   if (module === "Homepage") return <HomepageWorkspace onNotify={onNotify} />;
   if (module === "Delivery charge")
     return <DeliveryChargeWorkspace onNotify={onNotify} />;
@@ -8233,12 +8230,10 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
 
 function RefundRequestsWorkspace({
   onNotify,
-  requestType: initialRequestType = "Return",
 }: {
   onNotify: (message: string) => void;
-  requestType?: ReturnRequestKind;
 }) {
-  const [requestType, setRequestType] = useState<ReturnRequestKind>(initialRequestType);
+  const [requestType] = useState<ReturnRequestKind>("Return");
   const [requests, setRequests] = useState<RefundRequest[]>([]);
   const [onlineOrders, setOnlineOrders] = useState<OrderRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -8872,7 +8867,7 @@ function RefundRequestsWorkspace({
       )}
       <div className="refund-request-actions">
         {request.status === "Requested" && (isExchange ? <><button className="module-primary" type="button" disabled={busyId !== null || !requestedChoices.length} onClick={() => openExchangeApproval(request)}>Review &amp; approve</button><button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Rejected")}>Reject</button></> : <><button className="module-primary" type="button" disabled={busyId !== null || !preview?.length} onClick={() => void updateStatus(request, "Approved")}>Approve return</button><button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Rejected")}>Reject</button></>)}
-        {request.status === "Approved" && (isExchange ? request.exchangeShipment?.awb ? <span className="refund-request-closed">Replacement shipment created · Delhivery will update delivery automatically</span> : <><span className="refund-request-closed">Exchange approved · create the replacement shipment</span><button className="module-primary" type="button" disabled={busyId !== null || exchangePickupLoading || Boolean(exchangePickupConfigError)} onClick={() => openExchangeShipment(request)}>Create Delhivery replacement</button></> : !request.returnJourney ? <button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Approved")}>Start return shipment</button> : request.returnJourney.inspectionResult === "rejected" ? <span className="refund-request-closed">Warehouse inspection failed · contact customer</span> : !request.returnJourney.trackingNumber ? <span className="refund-request-closed">Waiting for customer courier tracking</span> : !request.returnJourney.shipmentVerifiedAt ? <button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void advanceReturn(request, "verify")}>Verify shipment and dispatch date</button> : !request.returnJourney.receivedAt ? <button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void advanceReturn(request, "receive")}>Mark received by warehouse</button> : !request.returnJourney.inspectedAt ? <><button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void advanceReturn(request, "accept")}>Inspection passed</button><button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => void advanceReturn(request, "reject")}>Inspection failed</button></> : <>{(codOrder || localTestRefundSimulation) && <button className="module-primary" type="button" disabled={busyId !== null || (codOrder && !preview?.length)} onClick={() => codOrder ? void openCodRefund(request, previewAmount) : void updateStatus(request, "Refunded")}>{busyId === request.id ? "Processing…" : codOrder ? "Record manual payout" : "Complete local test refund"}</button>}<button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => openExchangeApproval(request)}>Arrange exchange</button></>)}
+        {request.status === "Approved" && (isExchange ? request.exchangeShipment?.awb ? <span className="refund-request-closed">Replacement shipment created · Delhivery will update delivery automatically</span> : <><span className="refund-request-closed">Exchange approved · create the replacement shipment</span><button className="module-primary" type="button" disabled={busyId !== null || exchangePickupLoading || Boolean(exchangePickupConfigError)} onClick={() => openExchangeShipment(request)}>Create Delhivery replacement</button></> : !request.returnJourney ? <button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Approved")}>Start return shipment</button> : request.returnJourney.inspectionResult === "rejected" ? <span className="refund-request-closed">Warehouse inspection failed · contact customer</span> : !request.returnJourney.trackingNumber ? <span className="refund-request-closed">Waiting for customer courier tracking</span> : !request.returnJourney.shipmentVerifiedAt ? <button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void advanceReturn(request, "verify")}>Verify shipment and dispatch date</button> : !request.returnJourney.receivedAt ? <button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void advanceReturn(request, "receive")}>Mark received by warehouse</button> : !request.returnJourney.inspectedAt ? <><button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void advanceReturn(request, "accept")}>Inspection passed</button><button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => void advanceReturn(request, "reject")}>Inspection failed</button></> : <>{(codOrder || localTestRefundSimulation) && <button className="module-primary" type="button" disabled={busyId !== null || (codOrder && !preview?.length)} onClick={() => codOrder ? void openCodRefund(request, previewAmount) : void updateStatus(request, "Refunded")}>{busyId === request.id ? "Processing…" : codOrder ? "Record manual payout" : "Complete local test refund"}</button>}</>)}
         {request.status === "Rejected" && <span className="refund-request-closed">No further action</span>}
         {request.status === "Delivered" && isExchange && <span className="refund-request-closed">Replacement delivered by Delhivery</span>}
         {request.status === "Refunded" && <span className="refund-request-closed">{isExchange ? "Exchange completed" : request.codPayout?.status === "manual_test_recorded" ? `Manual Test Mode payout recorded · ${request.codPayout.id}` : request.codPayout ? `RazorpayX payout processed · ${request.codPayout.id}` : "Refund completed"}</span>}
@@ -8885,16 +8880,10 @@ function RefundRequestsWorkspace({
       <div className="module-workspace-head">
         <div>
           <p className="eyebrow">CUSTOMER CARE</p>
-          <h2>{isExchangeWorkspace ? "Exchange requests" : "Return & refund requests"}</h2>
-          <p>{isExchangeWorkspace
-            ? "Review customer exchange requests and arrange replacement fulfilment."
-            : "Review customer returns, issue online refunds, or process an in-store POS refund."}</p>
+          <h2>Return &amp; refund requests</h2>
+          <p>Review customer returns, issue online refunds, or process an in-store POS refund.</p>
         </div>
         <div className="module-summary refund-request-summary"><span><i className="status-light" />{requestedRequestCount} awaiting review</span><span>{visibleRequests.length} total request{visibleRequests.length === 1 ? "" : "s"}</span></div>
-      </div>
-      <div className="refund-customer-options" role="tablist" aria-label="Request type">
-        <button className={requestType === "Return" ? "module-primary" : "module-secondary"} type="button" role="tab" aria-selected={requestType === "Return"} onClick={() => setRequestType("Return")}>Returns · {requests.filter((request) => request.requestType === "Return").length}</button>
-        <button className={requestType === "Exchange" ? "module-primary" : "module-secondary"} type="button" role="tab" aria-selected={requestType === "Exchange"} onClick={() => setRequestType("Exchange")}>Exchanges · {requests.filter((request) => request.requestType === "Exchange").length}</button>
       </div>
       {!isExchangeWorkspace && <div className="refund-customer-options" role="tablist" aria-label="Customer type">
         <button className={customerType === "online" ? "module-primary" : "module-secondary"} type="button" role="tab" aria-selected={customerType === "online"} onClick={() => setCustomerType("online")}>Online customer{requestedRequestCount ? ` · ${requestedRequestCount} pending` : ""}</button>
@@ -8904,8 +8893,8 @@ function RefundRequestsWorkspace({
         <div className="refund-request-notice"><strong>POS refund</strong><span>Search for the original POS sale, then record the returned item, inventory outcome, and refund payment details.</span></div>
         <PosRefundsWorkspace onNotify={onNotify} embedded />
       </> : <>
-        <div className="refund-request-notice"><strong>{isExchangeWorkspace ? "Exchange fulfilment" : "Online returns"}</strong><span>{isExchangeWorkspace ? "Approving an exchange never triggers a Razorpay refund. Arrange the replacement fulfilment after approval." : isLocalManualCodPayout ? "After inspection, refund online payments in Razorpay Dashboard and verify the refund ID here. Make COD payouts manually in RazorpayX Test Mode, then record the payout ID." : "After tracking verification, receive and inspect the returned product. Refund online payments in Razorpay Dashboard and verify the refund ID here; send collected COD refunds to the customer's UPI or bank account through RazorpayX."}</span></div>
-        {loading ? <div className="refund-request-empty">Loading {isExchangeWorkspace ? "exchange" : "refund"} requests…</div> : visibleRequests.length ? <div className="refund-request-list">{visibleRequests.map(renderOnlineRequest)}</div> : <div className="refund-request-empty"><strong>No {isExchangeWorkspace ? "exchange" : "refund"} requests yet</strong><span>Requests from delivered customer orders will appear here.</span></div>}
+        <div className="refund-request-notice"><strong>Online returns</strong><span>{isLocalManualCodPayout ? "After inspection, refund online payments in Razorpay Dashboard and verify the refund ID here. Make COD payouts manually in RazorpayX Test Mode, then record the payout ID." : "After tracking verification, receive and inspect the returned product. Refund online payments in Razorpay Dashboard and verify the refund ID here; send collected COD refunds to the customer's UPI or bank account through RazorpayX."}</span></div>
+        {loading ? <div className="refund-request-empty">Loading refund requests…</div> : visibleRequests.length ? <div className="refund-request-list">{visibleRequests.map(renderOnlineRequest)}</div> : <div className="refund-request-empty"><strong>No refund requests yet</strong><span>Requests from delivered customer orders will appear here.</span></div>}
       </>}
       {codRefundPreview && (
         <div className="product-modal-backdrop exchange-approval-backdrop" onClick={closeCodRefund}>
@@ -12647,7 +12636,7 @@ export function PosWorkspace({
             <label className="pos-refund-wide">Completed POS bill<select value={refundOrderId} onChange={(event) => void selectRefundOrder(event.target.value)} disabled={refundOrdersLoading || refundSaving}><option value="">{refundOrdersLoading ? "Loading POS bills…" : filteredRefundOrders.length ? "Choose a POS bill" : "No completed POS bills match this filter"}</option>{filteredRefundOrders.map((order) => { const refundStatus = refundStatusForSale(order); return <option key={order.id} value={order.id}>{order.id} · {order.customerName ? `${order.customerName} · ` : ""}{formatPosPaymentCurrency(parseMoneyValue(order.total))} · {formatPosOrderDate(order.createdAt || order.date)}{refundStatus.amount ? ` · ${refundStatus.label}` : ""}</option>; })}</select></label>
           </div>
           {refundSummary && <>
-            <div className="pos-return-mode" role="group" aria-label="Return action"><button type="button" className={refundMode === "Refund" ? "active" : ""} onClick={() => { setRefundMode("Refund"); setExchangeProduct(null); setExchangeCart({}); }}>Refund</button><button type="button" className={refundMode === "Exchange" ? "active" : ""} onClick={() => { setRefundMode("Exchange"); setRefundSettlementStatus("Completed"); setExchangeProduct(null); setExchangeCart({}); setExchangeProductFilter(""); }}>Exchange</button><button type="button" className={refundMode === "Replacement" ? "active" : ""} onClick={() => { setRefundMode("Replacement"); setRefundMethod("Cash"); setRefundSettlementStatus("Completed"); setExchangeProduct(null); setExchangeCart({}); }}>Replacement</button></div>
+            <div className="pos-return-mode" role="group" aria-label="Return action"><button type="button" className={refundMode === "Refund" ? "active" : ""} onClick={() => { setRefundMode("Refund"); setExchangeProduct(null); setExchangeCart({}); }}>Refund</button><button type="button" className={refundMode === "Replacement" ? "active" : ""} onClick={() => { setRefundMode("Replacement"); setRefundMethod("Cash"); setRefundSettlementStatus("Completed"); setExchangeProduct(null); setExchangeCart({}); }}>Replacement</button></div>
             <section className="pos-refund-products" aria-label="Returned products"><div><strong>{refundMode === "Exchange" ? "Products being exchanged" : refundMode === "Replacement" ? "Products being replaced" : "Returned products"}</strong><small>Select every product physically returned at the counter.</small>{!hasReturnableRefundLines && <p className="pos-refund-locked-warning" role="alert">This bill has already been refunded. Its products cannot be selected again.</p>}<input value={refundProductFilter} onChange={(event) => setRefundProductFilter(event.target.value)} placeholder="Filter returned product or SKU" disabled={refundSaving} /></div>{filteredRefundLines.length ? filteredRefundLines.map((line) => { const selected = Object.prototype.hasOwnProperty.call(refundSelectedQuantities, line.id); const eligible = line.remainingEligible > 0; return <label className={`${selected ? "selected " : ""}${eligible ? "" : "unavailable"}`} key={line.id}><input type="checkbox" checked={selected} disabled={!eligible || refundSaving} onChange={(event) => setRefundSelectedQuantities((current) => { const next = { ...current }; if (event.target.checked) next[line.id] = "1"; else delete next[line.id]; return next; })} /><span><strong>{line.productName}</strong><small>{line.sku}{line.variantName ? ` · ${line.variantName}` : ""}{line.size ? ` · Size ${line.size}` : ""}</small></span><em className={eligible ? "" : "pos-returned-status"}>{eligible ? `${line.remainingEligible} eligible` : "Already refunded · cannot select again"}</em></label>; }) : <p>{refundProductFilter ? "No returned products match that filter." : "No product lines were saved with this bill."}</p>}</section>
             {selectedRefundLines.length > 0 && <div className="pos-refund-form pos-refund-return-details">
               {selectedRefundLines.map((line) => <label key={line.id}>{line.productName} · Return quantity<input type="number" min="1" max={line.remainingEligible} value={refundSelectedQuantities[line.id] || "1"} onChange={(event) => { setRefundSelectedQuantities((current) => ({ ...current, [line.id]: event.target.value })); setRefundDialogError(""); }} onWheel={(event) => event.currentTarget.blur()} disabled={refundSaving} /></label>)}
