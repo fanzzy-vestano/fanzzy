@@ -548,6 +548,9 @@ type OrderRecord = {
   couponDiscount?: number;
   paymentStatus?: "pending" | "paid" | "cod_pending" | "cod_collected";
   paymentMethod?: "online" | "cod";
+  refundStatus?: string;
+  refundReference?: string;
+  cancelledAt?: string;
   posPaymentMethod?: PosPaymentMethod;
   posSale?: boolean;
   codCharge?: number;
@@ -5911,16 +5914,60 @@ function PromotionOffersWorkspace({ onNotify }: { onNotify: (message: string) =>
 
 function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => void }) {
   const [requests, setRequests] = useState<RefundRequest[]>([]);
+  const [orders, setOrders] = useState<OrderRecord[]>([]);
+  const [walkInReturns, setWalkInReturns] = useState<Array<{
+    id: string;
+    orderId: string;
+    productName: string;
+    quantity: number;
+    refundAmount: number;
+    refundMethod: string;
+    refundReference?: string;
+    refundStatus: string;
+    completedAt?: string;
+    createdAt: string;
+  }>>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  const refundHistory = useMemo(() => {
+    const items: Array<{ id: string; orderId: string; customer: string; source: string; method: string; reference: string; amount: number; date: string }> = [];
+    const refundedOrderIds = new Set<string>();
+    for (const request of requests) {
+      if (request.status !== "Refunded") continue;
+      refundedOrderIds.add(request.orderId);
+      const order = orders.find((item) => item.id === request.orderId);
+      items.push({ id: `request-${request.id}`, orderId: request.orderId, customer: request.customerName || "Online customer", source: "Online return", method: "Online", reference: order?.refundReference || "", amount: parseMoney(request.amount), date: request.updatedAt || request.createdAt });
+    }
+    for (const order of orders) {
+      if (refundedOrderIds.has(order.id) || !["Completed", "Refunded"].includes(order.refundStatus || "")) continue;
+      items.push({ id: `order-${order.id}`, orderId: order.id, customer: order.customerName || "Customer", source: "Order refund", method: order.paymentMethod === "cod" ? "COD" : "Online", reference: order.refundReference || "", amount: parseMoney(order.total), date: order.cancelledAt || order.createdAt || order.date });
+    }
+    for (const record of walkInReturns) {
+      if (record.refundStatus !== "Refund Completed") continue;
+      items.push({ id: `pos-${record.id}`, orderId: record.orderId, customer: "Walk-in customer", source: `POS return · ${record.productName}`, method: record.refundMethod, reference: record.refundReference || "", amount: Number(record.refundAmount) || 0, date: record.completedAt || record.createdAt });
+    }
+    return items.filter((item) => item.amount > 0).sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+  }, [orders, requests, walkInReturns]);
 
   useEffect(() => {
     let active = true;
     const loadRequests = async () => {
-      const remote = await fetchStoreSetting("refundRequests");
+      const [remote, ordersRemote, returnsRemote] = await Promise.all([
+        fetchStoreSetting("refundRequests"),
+        fetchStoreOrders<OrderRecord>(),
+        fetchStoreSetting("walkInReturns"),
+      ]);
       const stored = remote.value || window.localStorage.getItem("fanzzy-refund-requests");
       if (!active) return;
       setRequests(parseRefundRequests(stored));
+      setOrders(ordersRemote.data || []);
+      try {
+        const parsed = JSON.parse(returnsRemote.value || window.localStorage.getItem("fanzzy-walk-in-returns") || "[]") as unknown;
+        setWalkInReturns(Array.isArray(parsed) ? parsed as typeof walkInReturns : []);
+      } catch {
+        setWalkInReturns([]);
+      }
       setLoading(false);
     };
     const refresh = () => { void loadRequests().catch(() => { if (active) setLoading(false); }); };
@@ -5972,6 +6019,13 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
       </div>
       <div className="refund-request-notice"><strong>Manual refund step</strong><span>Approving records your decision only. Complete the actual refund in your payment provider, then mark the request as refunded.</span></div>
       {loading ? <div className="refund-request-empty">Loading refund requests…</div> : requests.length ? <div className="refund-request-list">{requests.map((request) => <article className="refund-request-card" key={request.id}><div className="refund-request-card-head"><div><strong>{request.orderId}</strong><small>{request.id} · {new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(request.createdAt))}</small></div><span className={`status-pill ${request.status.toLowerCase()}`}>{request.status}</span></div><div className="refund-request-details"><div><small>Customer</small><strong>{request.customerName}</strong><span>{request.phone || "Phone not provided"}</span></div><div><small>Refund amount</small><strong>{request.amount}</strong><span>{request.reason}</span></div></div><div className="refund-request-actions">{request.status === "Requested" && <><button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Approved")}>Approve</button><button className="module-secondary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Rejected")}>Reject</button></>}{request.status === "Approved" && <button className="module-primary" type="button" disabled={busyId !== null} onClick={() => void updateStatus(request, "Refunded")}>Mark refunded</button>}{request.status === "Rejected" && <span className="refund-request-closed">No further action</span>}{request.status === "Refunded" && <span className="refund-request-closed">Refund completed</span>}</div></article>)}</div> : <div className="refund-request-empty"><strong>No refund requests yet</strong><span>Requests from delivered customer orders will appear here.</span></div>}
+      {!loading && <section className="admin-refund-history" aria-labelledby="refund-history-title">
+        <div className="report-detail-head"><div><p className="eyebrow">COMPLETED REFUNDS</p><h3 id="refund-history-title">Refund history</h3><span>{refundHistory.length} recorded refund{refundHistory.length === 1 ? "" : "s"}</span></div></div>
+        {refundHistory.length ? <div>{refundHistory.map((item) => <article key={item.id}>
+          <div><strong>{item.orderId}</strong><small>{item.customer} · {item.source} · {item.date ? new Date(item.date).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" }) : "Date unavailable"}</small><span>{item.method}{item.reference ? ` · ${item.reference}` : ""}</span></div>
+          <strong>{formatAdminCurrency(item.amount)}</strong>
+        </article>)}</div> : <p className="admin-refund-history-empty">No completed refunds have been recorded.</p>}
+      </section>}
     </section>
   );
 }
