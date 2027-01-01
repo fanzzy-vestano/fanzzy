@@ -1,5 +1,5 @@
 name: Deploy approved Fanzzy release
-run-name: Checkout scroll stability cbe22bb (manual)
+run-name: Chrome checkout scroll correction 971250c (manual)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_SHA: cbe22bb86c6fd0db5f83aa6baed87e9a2e3126bd
+  RELEASE_SHA: 971250c69f5a3624770147b058070c6674e7d198
   GITHUB_PAGES: "true"
   WRANGLER_SEND_METRICS: "false"
   WRANGLER_WRITE_LOGS: "false"
@@ -79,11 +79,15 @@ jobs:
       - name: Verify the code-only artifact and record the source
         run: |
           node --input-type=module <<'NODE'
-          import { readdirSync, writeFileSync } from 'node:fs';
+          import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
           const files = readdirSync('docs', { recursive: true });
           const forbidden = files.filter(file => file.split('/').some(part => part.startsWith('.env') || part.startsWith('.local') || part.startsWith('snapshot')) || ['.sql', '.csv', '.sqlite', '.sqlite3', '.db', '.dump', '.backup', '.tar', '.tar.gz', '.zip'].some(extension => file.endsWith(extension)));
           if (forbidden.length) throw new Error('Runtime data found in the static artifact');
-          writeFileSync('docs/_release.json', JSON.stringify({ source_commit: process.env.RELEASE_SHA, base_source_commit: '75970394a0e6c116974ba93776ac611bfcaa6516', local_data_imported: false, database_migrations_run: false }));
+          const css = files.filter(file => file.endsWith('.css')).map(file => readFileSync(`docs/${file}`, 'utf8')).join('\n');
+          const backdropRules = [...css.matchAll(/\.checkout-backdrop\{([^}]*)\}/g)];
+          if (!backdropRules.some(([, body]) => /(?:^|;)backdrop-filter:none(?:;|$)/.test(body)))
+            throw new Error('Built checkout CSS is missing the standard Chrome backdrop override');
+          writeFileSync('docs/_release.json', JSON.stringify({ source_commit: process.env.RELEASE_SHA, base_source_commit: 'cbe22bb86c6fd0db5f83aa6baed87e9a2e3126bd', local_data_imported: false, database_migrations_run: false }));
           NODE
       - name: Configure the existing GitHub Pages site
         uses: actions/configure-pages@v5
