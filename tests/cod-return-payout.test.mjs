@@ -12,7 +12,7 @@ const returnRequest = { id: requestId, orderId, userId: "phone:919000000001", cu
   phone: "919000000001", status: "Approved", returnJourney: { returnId: "RET-FIXTURE" } };
 const order = { id: orderId, paymentMethod: "cod", status: "Delivered", posSale: false };
 
-function fixture({ simulate = false, databaseUrl = "", live = false } = {}) {
+function fixture({ simulate = false, databaseUrl = "", live = false, explicitEncoding = false } = {}) {
   const state = { row: null, providerCalls: [], completed: [], patches: [], ready: false, trackingSubmitted: false,
     refundSettingRead: false };
   const env = live
@@ -25,7 +25,17 @@ function fixture({ simulate = false, databaseUrl = "", live = false } = {}) {
     ? "https://pdrcrkxeyqxqgpwfxqpu.supabase.co"
     : simulate ? "http://127.0.0.1:3038/local-db" : config.supabaseUrl) };
   const imports = {
-    "node:crypto": crypto,
+    "node:crypto": { ...crypto, createCipheriv: (...args) => {
+      const cipher = crypto.createCipheriv(...args);
+      if (explicitEncoding) {
+        const update = cipher.update.bind(cipher);
+        cipher.update = (value, encoding) => {
+          if (typeof value === "string") assert.equal(encoding, "utf8", "Worker requires string input encoding");
+          return update(value, encoding);
+        };
+      }
+      return cipher;
+    } },
     "./online-refunds": {
       refundRequestSettingKey: "refund_requests",
       previewOnlineRefund: async () => {
@@ -173,4 +183,10 @@ test("live private payout storage refuses a missing service role key or wrong pr
   const wrongProject = fixture({ live: true, databaseUrl: "https://unrelated.supabase.co" });
   await assert.rejects(wrongProject.saveCustomerCodDestination(requestId, returnRequest.userId,
     { method: "UPI", upiId: "fixture@bank" }), /not configured/);
+});
+
+test("customer payout submission supplies UTF-8 for the Worker cipher", async () => {
+  const app = fixture({ live: true, explicitEncoding: true });
+  await app.saveCustomerCodDestination(requestId, returnRequest.userId, { method: "UPI", upiId: "fixture@bank" });
+  assert.equal((await app.codDestinationStatus(requestId)).destination.upiId, "fixture@bank");
 });

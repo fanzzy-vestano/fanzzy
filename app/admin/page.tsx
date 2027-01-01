@@ -8277,6 +8277,8 @@ function RefundRequestsWorkspace({
   const [requestType] = useState<ReturnRequestKind>("Return");
   const [requests, setRequests] = useState<RefundRequest[]>([]);
   const [onlineOrders, setOnlineOrders] = useState<OrderRecord[]>([]);
+  const [walkInReturns, setWalkInReturns] = useState<WalkInReturnRecord[]>([]);
+  const [posRefundHistory, setPosRefundHistory] = useState<PosRefundRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [returnRefundIds, setReturnRefundIds] = useState<Record<string, string>>({});
@@ -8306,6 +8308,31 @@ function RefundRequestsWorkspace({
   const isExchangeWorkspace = requestType === "Exchange";
   const visibleRequests = requests.filter((request) => request.requestType === requestType);
   const requestedRequestCount = visibleRequests.filter((request) => request.status === "Requested").length;
+  const refundHistory = useMemo(() => {
+    type HistoryItem = { id: string; orderId: string; customerName: string; amount: number; method: string; reference: string; createdAt: string; source: string };
+    const items: HistoryItem[] = [];
+    for (const request of requests) {
+      if (request.requestType !== "Return" || request.status !== "Refunded") continue;
+      items.push({ id: `return-${request.id}`, orderId: request.orderId, customerName: request.customerName || "Online customer", amount: parseMoneyValue(request.amount), method: request.codPayout ? "COD payout" : "Online", reference: request.refundReference || request.codPayout?.id || "", createdAt: request.updatedAt || request.createdAt, source: "Online return" });
+    }
+    for (const order of onlineOrders) {
+      const completedCancellations = (order.cancellationRecords || []).filter((record) => record.refundStatus === "Completed");
+      for (const record of completedCancellations) {
+        items.push({ id: `cancel-${order.id}-${record.id}`, orderId: order.id, customerName: order.customerName || "Customer", amount: record.refundAmount, method: "Online cancellation", reference: record.refundReference || "", createdAt: record.createdAt, source: "Cancellation refund" });
+      }
+      if (!completedCancellations.length && (order.refundStatus === "Completed" || order.refundStatus === "Refunded")) {
+        items.push({ id: `order-refund-${order.id}`, orderId: order.id, customerName: order.customerName || "Customer", amount: parseMoneyValue(order.total), method: order.paymentMethod === "cod" ? "COD" : "Online", reference: order.refundReference || "", createdAt: order.cancelledAt || order.date, source: "Order refund" });
+      }
+    }
+    for (const record of walkInReturns) {
+      if (record.refundStatus !== "Refund Completed" || record.returnMode === "Exchange" || record.returnMode === "Replacement") continue;
+      items.push({ id: `walk-in-${record.id}`, orderId: record.orderId, customerName: "Walk-in customer", amount: record.refundAmount, method: record.refundMethod, reference: record.refundReference || "", createdAt: record.completedAt || record.createdAt, source: "POS return" });
+    }
+    for (const record of posRefundHistory) {
+      items.push({ id: `pos-${record.id}`, orderId: record.orderId, customerName: record.customerName || "Walk-in customer", amount: record.amount, method: record.paymentMethod, reference: "", createdAt: record.createdAt, source: "POS refund" });
+    }
+    return items.filter((item) => item.amount > 0).sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
+  }, [onlineOrders, posRefundHistory, requests, walkInReturns]);
   const closeCodRefund = () => {
     if (busyId === codRefundPreview?.request.id) return;
     setCodRefundPreview(null);
@@ -8403,12 +8430,26 @@ function RefundRequestsWorkspace({
       setOnlineOrders((current) => JSON.stringify(current) === JSON.stringify(next) ? current : next);
     };
     const loadRequests = async () => {
-      const [remote, ordersRemote] = await Promise.all([fetchStoreSetting("refundRequests"), fetchStoreOrders<OrderRecord>()]);
+      const [remote, ordersRemote, returnsRemote, terminalResponse] = await Promise.all([
+        fetchStoreSetting("refundRequests"),
+        fetchStoreOrders<OrderRecord>(),
+        fetchStoreSetting("walkInReturns"),
+        adminApiFetch("/admin/pos-refunds").catch(() => null),
+      ]);
       if (!active) return;
       const localRequests = parseRefundRequests(browserLocalStorage.getItem("fanzzy-refund-requests"));
       const remoteRequests = parseRefundRequests(remote.value);
       updateRequestsIfChanged(remote.error ? localRequests : remoteRequests);
       updateOnlineOrdersIfChanged(ordersRemote.data?.filter((order) => !order.posSale) || []);
+      try {
+        const parsed = JSON.parse(returnsRemote.value || "[]") as unknown;
+        const next = Array.isArray(parsed) ? parsed as WalkInReturnRecord[] : [];
+        setWalkInReturns((current) => JSON.stringify(current) === JSON.stringify(next) ? current : next);
+      } catch { setWalkInReturns((current) => current.length ? [] : current); }
+      const terminalResult = terminalResponse ? await terminalResponse.json().catch(() => null) as { refunds?: unknown } | null : null;
+      const nextPosRefundHistory = Array.isArray(terminalResult?.refunds) ? readPosRefundRecords(JSON.stringify(terminalResult.refunds)) : [];
+      setPosRefundHistory((current) => JSON.stringify(current) === JSON.stringify(nextPosRefundHistory) ? current : nextPosRefundHistory);
+      if (!active) return;
       setLoading(false);
     };
     // The server is authoritative. Re-applying a stale local cache before
@@ -8937,6 +8978,13 @@ function RefundRequestsWorkspace({
         <div className="refund-request-notice"><strong>Online returns</strong><span>After inspection, refund online payments in Razorpay Dashboard and verify the refund ID here. Make COD payouts manually in RazorpayX {codPayoutModeLabel}, then record the payout ID.</span></div>
         {loading ? <div className="refund-request-empty">Loading refund requests…</div> : visibleRequests.length ? <div className="refund-request-list">{visibleRequests.map(renderOnlineRequest)}</div> : <div className="refund-request-empty"><strong>No refund requests yet</strong><span>Requests from delivered customer orders will appear here.</span></div>}
       </>}
+      {!loading && <section className="admin-refund-history refund-workspace-history" aria-labelledby="refund-workspace-history-title">
+        <div className="report-detail-head"><div><p className="eyebrow">COMPLETED PAYMENTS</p><h3 id="refund-workspace-history-title">Refund history</h3><span>{refundHistory.length} Fanzzy-recorded refund{refundHistory.length === 1 ? "" : "s"} across online returns, cancellations, and POS</span></div></div>
+        {refundHistory.length ? <div>{refundHistory.map((item) => <article key={item.id}>
+          <div><strong>{item.orderId}</strong><small>{item.customerName} · {item.source} · {new Date(item.createdAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}</small><span>{item.method}{item.reference ? ` · ${item.reference}` : ""}</span></div>
+          <strong>{formatAdminCurrency(item.amount)}</strong>
+        </article>)}</div> : <p className="admin-refund-history-empty">No completed refunds have been recorded.</p>}
+      </section>}
       {codRefundPreview && (
         <div className="product-modal-backdrop exchange-approval-backdrop" onClick={closeCodRefund}>
           <section className="product-detail-card exchange-approval-modal" role="dialog" aria-modal="true" aria-labelledby="cod-refund-title" onClick={(event) => event.stopPropagation()}>

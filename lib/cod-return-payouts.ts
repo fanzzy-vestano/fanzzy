@@ -33,7 +33,7 @@ const key = () => {
 const seal = (details: Destination) => {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key(), iv);
-  const data = Buffer.concat([cipher.update(JSON.stringify(details)), cipher.final()]);
+  const data = Buffer.concat([cipher.update(JSON.stringify(details), "utf8"), cipher.final()]);
   return [iv, cipher.getAuthTag(), data].map((part) => part.toString("base64url")).join(".");
 };
 const unseal = (value: string): Destination => {
