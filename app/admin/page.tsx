@@ -1144,6 +1144,7 @@ const normalizeOrderRecordForDisplay = (value: unknown): OrderRecord | null => {
     invoiceNumber: safeOrderString(source.invoiceNumber) || undefined,
     date: safeOrderString(source.date, new Date().toISOString().slice(0, 10)),
     createdAt: safeOrderString(source.createdAt) || undefined,
+    deliveredAt: safeOrderString(source.deliveredAt) || undefined,
     status: safeOrderStatus(source.status),
     returnStatus: source.returnStatus === "Refunded" || source.returnStatus === "Returned" || source.returnStatus === "Partially refunded" || source.returnStatus === "Partially returned" ? "Refunded" : undefined,
     refundStatus: safeOrderString(source.refundStatus) || undefined,
