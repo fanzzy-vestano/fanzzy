@@ -9109,6 +9109,7 @@ function OrdersWorkspace({
   const [toDate, setToDate] = useState(() => reportDateKey(new Date()));
   const [selectedOrder, setSelectedOrder] = useState<OrderRecord | null>(null);
   const [deliveryDateDraft, setDeliveryDateDraft] = useState("");
+  const [deliveryDateMax, setDeliveryDateMax] = useState("");
   const [printingBillId, setPrintingBillId] = useState<string | null>(null);
   const [enlargedOrderImage, setEnlargedOrderImage] = useState<{ src: string; alt: string } | null>(null);
   const [phone, setPhone] = useState("");
@@ -9365,9 +9366,10 @@ function OrdersWorkspace({
     const date = new Date(value);
     return Number.isNaN(date.getTime()) ? "" : new Intl.DateTimeFormat("en-IN", { hour: "2-digit", minute: "2-digit" }).format(date);
   };
-  const openOrder = (order: OrderRecord) => {
+  const openOrder = (order: OrderRecord, today: string) => {
     setSelectedOrder(order);
-    setDeliveryDateDraft(new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10));
+    setDeliveryDateDraft(today);
+    setDeliveryDateMax(today);
     setPhone(typeof order.phone === "string" ? order.phone : "");
     setShipmentWeight(order.delhiveryWeightGrams ? String(order.delhiveryWeightGrams) : "");
     setShipmentPickupLocation(order.delhiveryPickupLocation || delhiveryPickupLocations[0] || "");
@@ -9660,7 +9662,7 @@ function OrdersWorkspace({
       </div>
       <div className="order-list">
         {filteredOrders.map((order) => (
-          <button key={order.id} onClick={() => openOrder(order)}>
+          <button key={order.id} onClick={() => openOrder(order, new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10))}>
             <span>
               <strong>{order.id}</strong>
               <small>{formatOrderDate(order.date)}{formatOrderTime(order.createdAt) ? ` · ${formatOrderTime(order.createdAt)}` : ""}</small>
@@ -9839,7 +9841,7 @@ function OrdersWorkspace({
                   <div className="admin-delivery-date-repair">
                     <label>Actual delivery date
                       <input type="date" value={deliveryDateDraft}
-                        max={new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10)}
+                        max={deliveryDateMax}
                         onChange={(event) => setDeliveryDateDraft(event.target.value)} />
                     </label>
                     <button className="module-secondary" type="button" onClick={() => void recordDeliveryDate()}>
