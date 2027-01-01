@@ -1,5 +1,5 @@
 name: Deploy approved Fanzzy release
-run-name: Restore approved customer return inputs 89b80a8 (manual)
+run-name: Latest admin, refund history and return inputs f8476f0 (manual)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_SHA: 89b80a8172a69d409093e1922b4d727dfadc112a
+  RELEASE_SHA: f8476f0a0016d766c2ec5e1677ec9892d9e19b47
   GITHUB_PAGES: "true"
   WRANGLER_SEND_METRICS: "false"
   WRANGLER_WRITE_LOGS: "false"
