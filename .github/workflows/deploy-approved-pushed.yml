@@ -1,5 +1,5 @@
 name: Deploy approved Fanzzy release
-run-name: Deploy Fanzzy COD returns 5c1fab0 (manual)
+run-name: Deploy Fanzzy COD returns bf3f374 (manual)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_SHA: 5c1fab041ea70e4e1658b944e5758d9aac67de7e
+  RELEASE_SHA: bf3f374b3fdefc11c7f1a91c252e1e61aff66a84
   GITHUB_PAGES: "true"
   WRANGLER_SEND_METRICS: "false"
   WRANGLER_WRITE_LOGS: "false"
