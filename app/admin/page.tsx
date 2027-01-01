@@ -7035,7 +7035,7 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
       }
     }
     for (const record of walkInReturns) {
-      if (record.refundStatus !== "Completed") continue;
+      if (record.refundStatus !== "Refund Completed") continue;
       items.push({ id: `walk-in-${record.id}`, orderId: record.orderId, customerName: "Walk-in customer", amount: record.refundAmount, method: record.refundMethod, reference: record.refundReference || "", createdAt: record.completedAt || record.createdAt, source: "POS return" });
     }
     return items.filter((item) => item.amount > 0).sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
