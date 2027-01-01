@@ -32,6 +32,7 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: 24
+          package-manager-cache: false
       - name: Verify release guard regressions
         run: node --test .github/scripts/check-release-base.test.mjs
       - name: Require the current live and approved admin source
@@ -111,6 +112,7 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: 24
+          package-manager-cache: false
       - name: Recheck the live release immediately before publishing
         run: node .github/scripts/check-release-base.mjs
       - name: Deploy the approved application artifact
