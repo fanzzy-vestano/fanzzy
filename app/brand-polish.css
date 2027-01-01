@@ -67,7 +67,6 @@
   /* A live blurred backdrop repaints beneath Chrome's nested form scroller.
      Keep the existing dimming layer without sampling the moving storefront. */
   backdrop-filter: none;
-  -webkit-backdrop-filter: none;
   box-sizing: border-box;
   overflow: hidden;
   overscroll-behavior: none;
