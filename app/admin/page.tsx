@@ -7010,10 +7010,36 @@ function CancelledOrdersWorkspace({ onNotify }: { onNotify: (message: string) =>
 function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => void }) {
   const [requests, setRequests] = useState<RefundRequest[]>([]);
   const [onlineOrders, setOnlineOrders] = useState<OrderRecord[]>([]);
+  const [walkInReturns, setWalkInReturns] = useState<WalkInReturnRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [customerType, setCustomerType] = useState<"online" | "walk-in">("online");
   const requestedRefundCount = requests.filter((request) => request.status === "Requested").length;
+  const refundHistory = useMemo(() => {
+    type HistoryItem = { id: string; orderId: string; customerName: string; amount: number; method: string; reference: string; createdAt: string; source: string };
+    const items: HistoryItem[] = [];
+    const refundedReturnOrderIds = new Set<string>();
+    for (const request of requests) {
+      if (request.status !== "Refunded") continue;
+      refundedReturnOrderIds.add(request.orderId);
+      const order = onlineOrders.find((candidate) => candidate.id === request.orderId);
+      items.push({ id: `return-${request.id}`, orderId: request.orderId, customerName: request.customerName || "Online customer", amount: parseMoneyValue(request.amount), method: "Online return", reference: order?.refundReference || "", createdAt: request.updatedAt || request.createdAt, source: "Online return" });
+    }
+    for (const order of onlineOrders) {
+      const completedCancellations = (order.cancellationRecords || []).filter((record) => record.refundStatus === "Completed");
+      for (const record of completedCancellations) {
+        items.push({ id: `cancel-${order.id}-${record.id}`, orderId: order.id, customerName: order.customerName || "Customer", amount: record.refundAmount, method: "Online cancellation", reference: record.refundReference || "", createdAt: record.createdAt, source: "Cancellation refund" });
+      }
+      if (!completedCancellations.length && !refundedReturnOrderIds.has(order.id) && (order.refundStatus === "Completed" || order.refundStatus === "Refunded")) {
+        items.push({ id: `order-refund-${order.id}`, orderId: order.id, customerName: order.customerName || "Customer", amount: parseMoneyValue(order.total), method: order.paymentMethod === "cod" ? "COD" : "Online", reference: order.refundReference || "", createdAt: order.cancelledAt || order.date, source: "Order refund" });
+      }
+    }
+    for (const record of walkInReturns) {
+      if (record.refundStatus !== "Completed") continue;
+      items.push({ id: `walk-in-${record.id}`, orderId: record.orderId, customerName: "Walk-in customer", amount: record.refundAmount, method: record.refundMethod, reference: record.refundReference || "", createdAt: record.completedAt || record.createdAt, source: "POS return" });
+    }
+    return items.filter((item) => item.amount > 0).sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
+  }, [onlineOrders, requests, walkInReturns]);
   const refundItemQuantities = (
     request: RefundRequest,
     choices: ReturnType<typeof onlineRefundChoices>,
@@ -7051,12 +7077,17 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
       setOnlineOrders((current) => JSON.stringify(current) === JSON.stringify(next) ? current : next);
     };
     const loadRequests = async () => {
-      const [remote, ordersRemote] = await Promise.all([fetchStoreSetting("refundRequests"), fetchStoreOrders<OrderRecord>()]);
+      const [remote, ordersRemote, returnsRemote] = await Promise.all([fetchStoreSetting("refundRequests"), fetchStoreOrders<OrderRecord>(), fetchStoreSetting("walkInReturns")]);
       if (!active) return;
       const localRequests = parseRefundRequests(browserLocalStorage.getItem("fanzzy-refund-requests"));
       const remoteRequests = parseRefundRequests(remote.value);
       updateRequestsIfChanged(remote.error ? localRequests : remoteRequests);
       updateOnlineOrdersIfChanged(ordersRemote.data?.filter((order) => !order.posSale) || []);
+      try {
+        const parsed = JSON.parse(returnsRemote.value || browserLocalStorage.getItem("fanzzy-walk-in-returns") || "[]") as unknown;
+        const next = Array.isArray(parsed) ? parsed as WalkInReturnRecord[] : [];
+        setWalkInReturns((current) => JSON.stringify(current) === JSON.stringify(next) ? current : next);
+      } catch { setWalkInReturns((current) => current.length ? [] : current); }
       setLoading(false);
     };
     // The server is authoritative. Re-applying a stale local cache before
@@ -7222,6 +7253,13 @@ function RefundRequestsWorkspace({ onNotify }: { onNotify: (message: string) => 
         <div className="refund-request-notice"><strong>Secure Razorpay refund</strong><span>The selected item amount and original payment are verified on the server. Issuing the refund sends it to Razorpay, records its reference, and restores stock.</span></div>
         {loading ? <div className="refund-request-empty">Loading refund requests…</div> : requests.length ? <div className="refund-request-list">{requests.map(renderOnlineRequest)}</div> : <div className="refund-request-empty"><strong>No refund requests yet</strong><span>Requests from delivered customer orders will appear here.</span></div>}
       </>}
+      {!loading && <section className="admin-refund-history" aria-labelledby="refund-history-title">
+        <div className="report-detail-head"><div><p className="eyebrow">COMPLETED REFUNDS</p><h3 id="refund-history-title">Refund history</h3><span>{refundHistory.length} recorded refund{refundHistory.length === 1 ? "" : "s"}</span></div></div>
+        {refundHistory.length ? <div>{refundHistory.map((item) => <article key={item.id}>
+          <div><strong>{item.orderId}</strong><small>{item.customerName} · {item.source} · {new Date(item.createdAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}</small><span>{item.method}{item.reference ? ` · ${item.reference}` : ""}</span></div>
+          <strong>{formatAdminCurrency(item.amount)}</strong>
+        </article>)}</div> : <p className="admin-refund-history-empty">No completed refunds have been recorded.</p>}
+      </section>}
     </section>
   );
 }
