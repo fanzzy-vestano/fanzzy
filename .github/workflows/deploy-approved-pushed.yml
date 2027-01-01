@@ -1,5 +1,5 @@
 name: Deploy approved Fanzzy release
-run-name: Deploy Fanzzy COD delivery date 0a0a9f9 (manual)
+run-name: Deploy Fanzzy refund history (manual)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_SHA: 0a0a9f95a1a48bdb30005baf288c6681709f9b8a
+  RELEASE_SHA: 0e81b65b4260c308d9ac8f00d4b1a890eaf5d00a
   GITHUB_PAGES: "true"
   WRANGLER_SEND_METRICS: "false"
   WRANGLER_WRITE_LOGS: "false"
