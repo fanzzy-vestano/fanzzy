@@ -3,6 +3,8 @@ main = "worker/site-api.ts"
 compatibility_date = "2026-08-17"
 compatibility_flags = ["nodejs_compat", "nodejs_compat_populate_process_env"]
 workers_dev = true
+# Preserve dashboard variables when shipping application code.
+keep_vars = true
 
 [[ratelimits]]
 name = "POS_LOGIN_LIMIT"
@@ -11,6 +13,8 @@ simple = { limit = 10, period = 60 }
 
 [vars]
 NODE_ENV = "production"
+# Restore the production switch enabled in the verified December deployment.
+FANZZY_LIVE_PAYMENTS_ENABLED = "true"
 ADMIN_LOGIN_EMAIL = "fanzzy@vestanoretail.com"
 NEXT_PUBLIC_SUPABASE_URL = "https://pdrcrkxeyqxqgpwfxqpu.supabase.co"
 NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = "sb_publishable_OTSfS6G2tlrAGINfyY3VGA_yi_3BPAV"
