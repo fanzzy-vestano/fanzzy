@@ -54,7 +54,7 @@ jobs:
           # This release excludes the POS suite that executes SQL migrations.
           NODE_OPTIONS="--test-skip-pattern=^atomic.POS.migration.against.local.PostgreSQL$" pnpm test:unit
           pnpm lint
-          NODE_OPTIONS="--require $GITHUB_WORKSPACE/scripts/live-readonly-network.cjs" pnpm build:pages
+          pnpm build:pages
           pnpm test:rendered
       - name: Verify the code-only artifact and record the source
         run: |
