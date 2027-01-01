@@ -19,7 +19,26 @@ env:
   WRANGLER_WRITE_LOGS: "false"
 
 jobs:
+  release-base:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor_id == '314565132' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out deployment policy and complete release ancestry
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Verify release guard regressions
+        run: node --test .github/scripts/check-release-base.test.mjs
+      - name: Require the current live and approved admin source
+        run: node .github/scripts/check-release-base.mjs
+
   verify:
+    needs: release-base
     # Start a fresh manual run from the owner's account on the default branch.
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor_id == '314565132' && github.run_attempt == 1
     runs-on: ubuntu-latest
@@ -83,6 +102,17 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Check out the deployment policy and release ancestry
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Recheck the live release immediately before publishing
+        run: node .github/scripts/check-release-base.mjs
       - name: Deploy the approved application artifact
         id: deployment
         uses: actions/deploy-pages@v4
