@@ -9109,6 +9109,7 @@ function OrdersWorkspace({
   const [fromDate, setFromDate] = useState(() => `${reportDateKey(new Date()).slice(0, 8)}01`);
   const [toDate, setToDate] = useState(() => reportDateKey(new Date()));
   const [selectedOrder, setSelectedOrder] = useState<OrderRecord | null>(null);
+  const [statusSaving, setStatusSaving] = useState(false);
   const [deliveryDateDraft, setDeliveryDateDraft] = useState("");
   const [deliveryDateMax, setDeliveryDateMax] = useState("");
   const [printingBillId, setPrintingBillId] = useState<string | null>(null);
@@ -9315,10 +9316,11 @@ function OrdersWorkspace({
     browserLocalStorage.setItem(dataCacheKey("fanzzy-orders"), JSON.stringify(next));
     // Retain pending payments while an admin updates an order.
     const remote = await fetchStoreOrders<OrderRecord>();
+    if (remote.error) return remote.error;
     const allOrders = new Map<string, OrderRecord>();
     remote.data?.forEach((order) => { if (order?.id) allOrders.set(order.id, order); });
     next.forEach((order) => allOrders.set(order.id, order));
-    await saveStoreOrders(Array.from(allOrders.values()));
+    return saveStoreOrders(Array.from(allOrders.values()));
   };
 
   const filteredOrders = useMemo(() => {
@@ -9498,15 +9500,34 @@ function OrdersWorkspace({
     onNotify(`${updated.id} saved`);
     return true;
   };
-  const updateOrderStatus = (status: OrderStatus) => {
-    if (!selectedOrder) return;
+  const updateOrderStatus = async (status: OrderStatus) => {
+    if (!selectedOrder || statusSaving) return;
+    const previousOrders = orders;
+    const previousOrder = orders.find((order) => order.id === selectedOrder.id) || selectedOrder;
     const updated = { ...selectedOrder, status,
       deliveredAt: status === "Delivered" ? selectedOrder.deliveredAt || new Date().toISOString() : selectedOrder.deliveredAt };
     setSelectedOrder(updated);
-    persistOrders(
-      orders.map((order) => (order.id === updated.id ? updated : order)),
-    );
-    onNotify(`${updated.id} marked ${status}`);
+    setStatusSaving(true);
+    try {
+      const error = await persistOrders(
+        orders.map((order) => (order.id === updated.id ? updated : order)),
+      );
+      if (error) {
+        setOrders(previousOrders);
+        browserLocalStorage.setItem(dataCacheKey("fanzzy-orders"), JSON.stringify(previousOrders));
+        setSelectedOrder(previousOrder);
+        onNotify(`Could not save status: ${error.message}`);
+        return;
+      }
+      onNotify(`${updated.id} marked ${status}`);
+    } catch (error) {
+      setOrders(previousOrders);
+      browserLocalStorage.setItem(dataCacheKey("fanzzy-orders"), JSON.stringify(previousOrders));
+      setSelectedOrder(previousOrder);
+      onNotify(`Could not save status: ${error instanceof Error ? error.message : "Please try again."}`);
+    } finally {
+      setStatusSaving(false);
+    }
   };
   const recordDeliveryDate = async () => {
     if (!selectedOrder || selectedOrder.status !== "Delivered" || selectedOrder.deliveredAt) return;
@@ -9827,9 +9848,8 @@ function OrdersWorkspace({
                   Status
                   <select
                     value={selectedOrder.status}
-                    onChange={(event) =>
-                      updateOrderStatus(event.target.value as OrderStatus)
-                    }
+                    disabled={statusSaving}
+                    onChange={(event) => void updateOrderStatus(event.target.value as OrderStatus)}
                   >
                     <option>Processing</option>
                     <option>Packed</option>
